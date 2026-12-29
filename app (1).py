@@ -612,7 +612,7 @@ st.caption(
 
 n_test = st.selectbox(
     "Number of recent matches to test",
-    [25, 50, 100, 200],
+    [25, 50, 100, 200, 500],
     index=1
 )
 
