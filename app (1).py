@@ -4,8 +4,8 @@ import numpy as np
 import math
 from data_loader import LEAGUES, load_results
 
-st.set_page_config(page_title="Football Matchup Lab V5", layout="wide")
-st.title("⚽ Football Matchup Lab V5")
+st.set_page_config(page_title="Football Matchup Lab V6", layout="wide")
+st.title("⚽ Football Matchup Lab V6")
 st.caption("Chronological research model • Historical simulation only")
 
 CODES = {"Premier League":"E0", "La Liga":"SP1", "Bundesliga":"D1", "Serie A":"I1", "Ligue 1":"F1"}
@@ -163,7 +163,7 @@ for col, name, part in zip(st.columns(3),["Training","Validation","Final test"],
     col.metric(name,len(part))
     col.caption(f"{part.Date.min().date()} to {part.Date.max().date()}")
 
-st.sidebar.header("V5 simulation")
+st.sidebar.header("V6 simulation")
 book = st.sidebar.selectbox("Historical bookmaker odds", list(ODDS))
 threshold = st.sidebar.slider("Minimum estimated EV",0.,.30,.05,.01,format="%.2f")
 st.sidebar.caption("0.05 = 5% estimated EV; hypothetical only.")
@@ -187,46 +187,79 @@ def walk(part, half, prior, include_v3=False):
             rows.append(rec)
     return rows
 
-st.subheader("Train, validate and test")
-st.caption("Training history seeds ratings. Validation selects half-life, shrinkage and temperature. Ratings update using only earlier results during testing.")
-if st.button("Run V5 backtest",type="primary"):
-    with st.spinner("Evaluating validation candidates..."):
-        candidates = []
+st.subheader("Walk-forward validation and final test")
+st.caption("Ratings use only earlier dates. Parameters and market blend are selected on validation dates only. Previously inspected test periods are not fresh holdouts.")
+
+def blend(p, mp, weight):
+    return (1-weight)*p + weight*mp
+
+if st.button("Run V6 backtest", type="primary"):
+    candidates = []
+    with st.spinner("Validating model parameters and market blends..."):
         for half in [60,120,240]:
             for prior in [5,10,20]:
-                rows = walk(val,half,prior)
-                if not rows:
+                vr = walk(val,half,prior)
+                if not vr:
                     continue
-                p = np.array([r["p"] for r in rows])
-                y = np.array([r["y"] for r in rows])
+                p = np.array([r["p"] for r in vr])
+                y = np.array([r["y"] for r in vr])
+                pairs = [(i,market(df.loc[r["index"]],ODDS[book])[1]) for i,r in enumerate(vr)]
+                ix = [i for i,m in pairs if m is not None]
+                mp = np.array([m for i,m in pairs if m is not None])
                 for temp in [.8,1.,1.2,1.5]:
-                    m = metrics(calibrate(p,temp),y)
-                    candidates.append((m["Log loss"],half,prior,temp,m["Brier"]))
+                    q = calibrate(p,temp)
+                    rawloss = metrics(q,y)["Log loss"]
+                    candidates.append((rawloss,half,prior,temp,0.))
+                    # Compare blends on identical validation matches with valid odds.
+                    if len(ix)>=30:
+                        for weight in [.25,.5,.75]:
+                            loss = metrics(blend(q[ix],mp,weight),y[ix])["Log loss"]
+                            # Rank all candidates on the same odds subset when available.
+                            candidates.append((loss,half,prior,temp,weight))
         if not candidates:
             st.error("No validation predictions available.")
             st.stop()
+        # Re-score all candidates on the same validation odds subset if available.
+        # Otherwise use all validation matches, with no market blend.
+        val_odds = sum(market(row,ODDS[book])[1] is not None for _,row in val.iterrows())
+        if val_odds >= 30:
+            rescored = []
+            for half in [60,120,240]:
+                for prior in [5,10,20]:
+                    vr = walk(val,half,prior)
+                    pairs = [(r,market(df.loc[r["index"]],ODDS[book])[1]) for r in vr]
+                    pairs = [(r,m) for r,m in pairs if m is not None]
+                    if not pairs:
+                        continue
+                    p = np.array([r["p"] for r,m in pairs]); y = np.array([r["y"] for r,m in pairs]); mp = np.array([m for r,m in pairs])
+                    for temp in [.8,1.,1.2,1.5]:
+                        for weight in [0.,.25,.5,.75]:
+                            q = blend(calibrate(p,temp),mp,weight)
+                            rescored.append((metrics(q,y)["Log loss"],half,prior,temp,weight))
+            candidates = rescored
+        else:
+            candidates = [c for c in candidates if c[4]==0]
+        if not candidates:
+            st.error("No eligible validation matches."); st.stop()
         candidates.sort()
-        loss,half,prior,temp,_ = candidates[0]
-    st.subheader("Selected settings")
-    c1,c2,c3,c4 = st.columns(4)
-    c1.metric("Half-life (days)",half)
-    c2.metric("Shrinkage",prior)
-    c3.metric("Temperature",temp)
-    c4.metric("Validation log loss",f"{loss:.3f}")
-    st.dataframe(pd.DataFrame(candidates,columns=["Validation log loss","Half-life","Shrinkage","Temperature","Brier"]),use_container_width=True)
+        loss,half,prior,temp,weight = candidates[0]
+    st.subheader("Selected validation settings")
+    for col,label,v in zip(st.columns(4),["Half-life","Shrinkage","Temperature","Market weight"],[half,prior,temp,weight]):
+        col.metric(label,v)
+    st.caption(f"Validation log loss: {loss:.4f}. Market weight is used only when all three odds are present. Validation selection uses odds-matched matches if at least 30 are available.")
     with st.spinner("Evaluating final test period..."):
         rows = walk(test,half,prior,True)
     if not rows:
-        st.error("No test predictions available.")
-        st.stop()
+        st.error("No test predictions available."); st.stop()
     records = []
     for r in rows:
         match = df.loc[r["index"]]
-        p = calibrate(r["p"],temp)
+        raw = calibrate(r["p"],temp)
         odds,mp = market(match,ODDS[book])
+        p = blend(raw,mp,weight) if mp is not None else raw
         rec = {"Date":match.Date,"Home":match.HomeTeam,"Away":match.AwayTeam,
                "Score":f"{int(match.FTHG)}-{int(match.FTAG)}","Actual":r["y"],
-               "V5":p,"Uncalibrated":r["p"],"Baseline":r["baseline"],"V3":r["v3"],
+               "V6":p,"Raw":raw,"Uncalibrated":r["p"],"Baseline":r["baseline"],"V3":r["v3"],
                "Market":mp,"Odds":odds,"Profit":0.,"Selection":"","EV":None}
         if odds is not None:
             ev = p*odds-1
@@ -244,41 +277,48 @@ if st.button("Run V5 backtest",type="primary"):
                 out.append({"Method":name,"Matches":len(valid),**metrics([r[key] for r in valid],[r["Actual"] for r in valid])})
         return pd.DataFrame(out)
     st.subheader("Final test — all eligible matches")
-    st.dataframe(compare(records,[("V5 calibrated","V5"),("V5 raw","Uncalibrated"),("League baseline","Baseline")]),use_container_width=True)
+    st.dataframe(compare(records,[("V6 blended","V6"),("V6 calibrated, no market","Raw"),("V6 uncalibrated","Uncalibrated"),("League baseline","Baseline")]),use_container_width=True)
     common = [r for r in records if r["V3"] is not None]
     if common:
-        st.subheader("V3 vs V5 — same matches")
-        st.dataframe(compare(common,[("V3","V3"),("V5","V5"),("V5 raw","Uncalibrated"),("Baseline","Baseline")]),use_container_width=True)
-    matched = [r for r in common if r["Market"] is not None]
-    st.subheader(f"Model vs {book} — same matches")
-    st.write(f"Comparable matches: **{len(matched)}**")
+        st.subheader("V3 vs V6 — same matches")
+        st.dataframe(compare(common,[("V3","V3"),("V6","V6"),("V6 no market","Raw"),("Baseline","Baseline")]),use_container_width=True)
+    matched = [r for r in records if r["Market"] is not None]
+    st.subheader(f"Model vs {book} — identical odds matches")
+    st.write(f"Valid odds: {len(matched)} / {len(records)}")
     if matched:
-        st.dataframe(compare(matched,[("V3","V3"),("V5","V5"),("V5 raw","Uncalibrated"),(book,"Market"),("Baseline","Baseline")]),use_container_width=True)
+        st.dataframe(compare(matched,[("V6","V6"),("V6 no market","Raw"),("V6 uncalibrated","Uncalibrated"),(book,"Market"),("Baseline","Baseline")]),use_container_width=True)
+        common_odds = [r for r in matched if r["V3"] is not None]
+        if common_odds:
+            st.caption("All methods including V3, on the same odds matches:")
+            st.dataframe(compare(common_odds,[("V3","V3"),("V6","V6"),("V6 no market","Raw"),(book,"Market"),("Baseline","Baseline")]),use_container_width=True)
     else:
         st.info("No comparable odds in this test period.")
-    st.caption("Higher accuracy is better; lower Brier and log loss are better. Brier is the sum across three outcomes.")
+    st.caption("Higher accuracy is better; lower Brier and log loss are better. Brier sums three outcomes. Market probabilities use proportional margin removal.")
+    st.subheader("Odds diagnostics")
+    if matched:
+        margins = [sum(1/r["Odds"])-1 for r in matched]
+        st.metric("Average bookmaker overround",f"{np.mean(margins):.2%}")
+        st.metric("Matches flagged",f"{sum(bool(r['Selection']) for r in matched)} / {len(matched)}")
     st.subheader("Historical return simulation")
     selected = [r for r in records if r["Selection"]]
     profit = sum(r["Profit"] for r in selected)
     c1,c2,c3 = st.columns(3)
-    c1.metric("Selections",len(selected))
-    c2.metric("Net units",f"{profit:.2f}")
-    c3.metric("ROI",f"{profit/len(selected):.1%}" if selected else "N/A")
+    c1.metric("Selections",len(selected)); c2.metric("Net units",f"{profit:.2f}"); c3.metric("ROI",f"{profit/len(selected):.1%}" if selected else "N/A")
     if selected:
         curve = pd.Series([0.]+np.cumsum([r["Profit"] for r in selected]).tolist())
         st.metric("Maximum drawdown (units)",f"{(curve.cummax()-curve).max():.2f}")
         st.line_chart(curve)
-    st.caption("Flat one-unit simulation; historical odds may not have been available at decision time. No costs or limits included.")
+    st.caption("One unit per selection, at most one per match. Historical odds may not have been available at decision time; no costs or limits included. Blending with market odds is not independent evidence of value.")
     st.subheader("Calibration diagnostics")
-    cal = pd.DataFrame([{"Probability":float(p),"Occurred":int(k==r["Actual"])} for r in records for k,p in enumerate(r["V5"])])
+    cal = pd.DataFrame([{"Probability":float(p),"Occurred":int(k==r["Actual"])} for r in records for k,p in enumerate(r["V6"])])
     cal["Band"] = pd.cut(cal.Probability,np.linspace(0,1,11),include_lowest=True)
     summary = cal.groupby("Band",observed=True).agg(Count=("Occurred","size"),Mean_probability=("Probability","mean"),Actual_frequency=("Occurred","mean")).reset_index()
     summary["Band"] = summary.Band.astype(str)
     st.dataframe(summary,use_container_width=True)
     st.line_chart(summary.set_index("Band")[["Mean_probability","Actual_frequency"]])
-    export = pd.DataFrame([{**{k:r[k] for k in ["Date","Home","Away","Score","Actual","Selection","EV","Profit"]},**{f"P_{label}":float(p) for label,p in zip(["H","D","A"],r["V5"])}} for r in records])
-    st.download_button("Download V5 test results",export.to_csv(index=False).encode("utf-8"),"backtest_v5.csv","text/csv")
-    st.warning("Do not tune against this final test period. Repeated inspection can turn it into validation data.")
+    export = pd.DataFrame([{**{k:r[k] for k in ["Date","Home","Away","Score","Actual","Selection","EV","Profit"]},**{f"P_{label}":float(p) for label,p in zip(["H","D","A"],r["V6"])}} for r in records])
+    st.download_button("Download V6 test results",export.to_csv(index=False).encode("utf-8"),"backtest_v6.csv","text/csv")
+    st.warning("Do not tune against this final test period. Previously viewed periods are no longer untouched.")
 
 st.divider()
 st.subheader("Current match research")
