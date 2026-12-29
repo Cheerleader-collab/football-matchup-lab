@@ -8,7 +8,34 @@ st.set_page_config(page_title="Football Matchup Lab V9", layout="wide")
 st.title("⚽ Football Matchup Lab V9")
 st.caption("Research and paper tracking only. Historical odds may not have been available at prediction time.")
 
-CODES = {"Premier League":"E0", "La Liga":"SP1", "Bundesliga":"D1", "Serie A":"I1", "Ligue 1":"F1"}
+CODES = 
+CODES = {
+    "Premier League": "E0",
+    "Championship": "E1",
+    "League One": "E2",
+    "League Two": "E3",
+
+    "Scottish Premiership": "SC0",
+    "Scottish Championship": "SC1",
+    "Scottish League One": "SC2",
+    "Scottish League Two": "SC3",
+
+    "LaLiga": "SP1",
+    "LaLiga 2": "SP2",
+
+    "Ligue 1": "F1",
+    "Ligue 2": "F2",
+
+    "Liga Portugal Betclic": "P1",
+
+    "Bundesliga": "D1",
+    "Serie A": "I1",
+    "Eredivisie": "N1",
+    "Belgian Pro League": "B1",
+    "Turkish Super Lig": "T1",
+    "Greek Super League": "G1"
+}
+
 @st.cache_data(ttl=3600)
 def load(code, season):
     url = f"https://www.football-data.co.uk/mmz4281/{season}/{code}.csv"
