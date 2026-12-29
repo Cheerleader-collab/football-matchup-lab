@@ -143,7 +143,42 @@ def paired_ci(d, method, reps):
     return float(a["diff"].mean()), *np.quantile(vals,[.025,.975])
 
 st.sidebar.header("Historical data")
-leagues=st.sidebar.multiselect("Leagues",list(CODES),default=["Premier League"])
+leagues=st.sidebar.multiselect("Leagues",list(
+CODES = {
+    # England
+    "Premier League": "E0",
+    "Championship": "E1",
+    "League One": "E2",
+    "League Two": "E3",
+
+    # Scotland
+    "Scottish Premiership": "SC0",
+    "Scottish Championship": "SC1",
+    "Scottish League One": "SC2",
+    "Scottish League Two": "SC3",
+
+    # Spain
+    "LaLiga": "SP1",
+    "LaLiga 2": "SP2",
+
+    # France
+    "Ligue 1": "F1",
+    "Ligue 2": "F2",
+
+    # Portugal
+    "Liga Portugal Betclic": "P1",
+
+    # Existing leagues
+    "Bundesliga": "D1",
+    "2. Bundesliga": "D2",
+    "Serie A": "I1",
+    "Serie B": "I2",
+    "Eredivisie": "N1",
+    "Belgian Pro League": "B1",
+    "Turkish Super Lig": "T1",
+    "Greek Super League": "G1"
+}
+),default=["Premier League"])
 seasons=st.sidebar.multiselect("Seasons",["2223","2324","2425","2526","2627"],default=["2223","2324","2425","2526","2627"])
 book=st.sidebar.selectbox("Bookmaker",["Bet365","Pinnacle"])
 weight=st.sidebar.slider("Market weight",0.,1.,.5,.05)
