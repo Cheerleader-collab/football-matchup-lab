@@ -8,9 +8,7 @@ st.set_page_config(page_title="Football Matchup Lab V9", layout="wide")
 st.title("⚽ Football Matchup Lab V9")
 st.caption("Research and paper tracking only. Historical odds may not have been available at prediction time.")
 
-CODES = 
-CODES = {
-    "Premier League": "E0",
+CODES = {"Premier League": "E0",
     "Championship": "E1",
     "League One": "E2",
     "League Two": "E3",
@@ -33,9 +31,7 @@ CODES = {
     "Eredivisie": "N1",
     "Belgian Pro League": "B1",
     "Turkish Super Lig": "T1",
-    "Greek Super League": "G1"
-}
-
+    "Greek Super League": "G1"}
 @st.cache_data(ttl=3600)
 def load(code, season):
     url = f"https://www.football-data.co.uk/mmz4281/{season}/{code}.csv"
@@ -170,13 +166,7 @@ def paired_ci(d, method, reps):
     return float(a["diff"].mean()), *np.quantile(vals,[.025,.975])
 
 st.sidebar.header("Historical data")
-
-leagues = st.sidebar.multiselect(
-    "Leagues",
-    options=list(CODES.keys()),
-    default=["Premier League"]
-)
-
+leagues=st.sidebar.multiselect("Leagues",list(CODES),default=["Premier League"])
 seasons=st.sidebar.multiselect("Seasons",["2223","2324","2425","2526","2627"],default=["2223","2324","2425","2526","2627"])
 book=st.sidebar.selectbox("Bookmaker",["Bet365","Pinnacle"])
 weight=st.sidebar.slider("Market weight",0.,1.,.5,.05)
