@@ -1,3 +1,4 @@
+
 import pandas as pd
 import streamlit as st
 
@@ -30,9 +31,5 @@ def load_results(league, season="2627"):
         "home_corners": "HC",
         "away_corners": "AC"
     })
-
-    df["Date"] = pd.to_datetime(
-        df["Date"], errors="coerce"
-    )
 
     return df
