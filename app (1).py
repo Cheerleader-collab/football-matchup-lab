@@ -10,8 +10,11 @@ st.caption("Research and paper tracking only. Historical odds may not have been 
 
 
 CODES = {
-    # England
-    "Premier League": "E0",
+   leagues = st.sidebar.multiselect(
+    "Leagues",
+    list(CODES),
+    default=["Premier League"]
+),
     "Championship": "E1",
     "League One": "E2",
     "League Two": "E3",
