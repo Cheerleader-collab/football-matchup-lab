@@ -38,7 +38,7 @@ import requests
 import streamlit as st
 
 APP_TITLE = "Football Matchup Lab"
-MODEL_VERSION = "F8-data-parser-archive-backtest-hardening"
+MODEL_VERSION = "F9-fetch-routes-season-fallback-diagnostics"
 MACKOLIK_PROGRAM = "https://arsiv.mackolik.com/Program/Program.aspx?st=1"
 MACKOLIK_FEED = "https://vd.mackolik.com/livedata"
 OPENFOOTBALL_RAW = "https://raw.githubusercontent.com/openfootball/football.json/master"
@@ -253,18 +253,28 @@ def openfootball_season_for_code(code, season):
 
 @st.cache_data(ttl=1800,show_spinner=False)
 def fetch_openligadb(day_iso):
-    d=datetime.strptime(day_iso,"%Y-%m-%d").strftime("%Y%m%d")
-    payload=get_json(f"{OPENLIGADB_API}/getmatchdata",{"fromDate":d,"toDate":d})
+    """Fetch German league seasons using OpenLigaDB's documented route, then date-filter."""
+    target=datetime.strptime(day_iso,"%Y-%m-%d").date()
+    season=target.year if target.month>=7 else target.year-1
     rows=[]
-    for m in payload if isinstance(payload,list) else []:
-        hg=num((m.get("matchResults") or [{}])[-1].get("pointsTeam1")) if m.get("matchResults") else np.nan
-        ag=num((m.get("matchResults") or [{}])[-1].get("pointsTeam2")) if m.get("matchResults") else np.nan
-        rows.append(dict(match_id=str(m.get("matchID","")),match_date=iso_date(m.get("matchDateTimeUTC") or m.get("matchDateTime")),
-          kickoff=str(m.get("matchDateTime",""))[-5:],country="Germany",
-          league=(m.get("leagueName") or {}).get("name","") if isinstance(m.get("leagueName"),dict) else str(m.get("leagueName","")),
-          home_team=(m.get("team1") or {}).get("teamName",""),away_team=(m.get("team2") or {}).get("teamName",""),
-          home_goals=hg,away_goals=ag,status="finished" if pd.notna(hg) else "scheduled",
-          source="OpenLigaDB (ODbL)",source_url=f"{OPENLIGADB_API}/getmatchdata/{m.get('matchID')}"))
+    for shortcut,canonical in (("bl1","Germany — Bundesliga"),("bl2","Germany — Bundesliga 2")):
+        url=f"{OPENLIGADB_API}/getmatchdata/{shortcut}/{season}"
+        payload=get_json(url)
+        for m in payload if isinstance(payload,list) else []:
+            dt=iso_date(m.get("matchDateTimeUTC") or m.get("matchDateTime"))
+            if dt != day_iso:
+                continue
+            results=m.get("matchResults") or []
+            final=[r for r in results if str(r.get("resultTypeID","")) in ("2","3") or
+                   str(r.get("resultName","")).lower() in ("end result","final result")]
+            score=(final[-1] if final else (results[-1] if results else {}))
+            hg=num(score.get("pointsTeam1")); ag=num(score.get("pointsTeam2"))
+            rows.append(dict(match_id=str(m.get("matchID","")),match_date=dt,
+              kickoff=str(m.get("matchDateTime",""))[-5:],country="Germany",league=canonical,
+              home_team=(m.get("team1") or {}).get("teamName",""),
+              away_team=(m.get("team2") or {}).get("teamName",""),
+              home_goals=hg,away_goals=ag,status="finished" if pd.notna(hg) and pd.notna(ag) else "scheduled",
+              source="OpenLigaDB (ODbL)",source_url=url))
     return normalize(pd.DataFrame(rows),"OpenLigaDB")
 
 def fetch_football_data_org(day_iso,token):
@@ -331,8 +341,8 @@ def selected_competition_filter(frame, selected_names):
       "Spain — LaLiga 2":["laliga 2","la liga 2","segunda division"],
       "France — Ligue 1":["ligue 1"],"France — Ligue 2":["ligue 2"],
       "Portugal — Liga Portugal Betclic":["primeira liga","liga portugal","liga portugal betclic"],
-      "Germany — Bundesliga":["bundesliga","1 bundesliga","1 bundesliga"],
-      "Germany — Bundesliga 2":["2 bundesliga","bundesliga 2","2 bundesliga"],
+      "Germany — Bundesliga":["bundesliga","1 bundesliga","1 bundesliga","1. bundesliga","bundesliga 1"],
+      "Germany — Bundesliga 2":["2 bundesliga","bundesliga 2","2 bundesliga","2. bundesliga"],
       "Italy — Serie A":["serie a"],"Italy — Serie B":["serie b"],
       "Netherlands — Eredivisie":["eredivisie"],
       "Belgium — Pro League":["pro league","jupiler pro league","jupiler league"],
@@ -720,29 +730,37 @@ with scan_tab:
                 if task.startswith("OF:"):
                     code=task.split(":",1)[1];status.write(f"Fetching OpenFootball fixtures and historical results for {code}…")
                     actual_open_season=openfootball_season_for_code(code,open_season)
-                    allrows=fetch_openfootball(code,actual_open_season)
                     code_to_name={v:k for k,v in competition_codes.items()}
-                    allrows["league"]=code_to_name.get(code,code)
-                    todays=allrows[allrows.match_date==day].copy();fetched.append(todays)
-                    # Load season history for every selected competition, even when
-                    # it has no fixture on the requested date.
-                    completed_current=allrows[
-                        pd.to_numeric(allrows.home_goals,errors="coerce").notna() &
-                        pd.to_numeric(allrows.away_goals,errors="coerce").notna()
-                    ].copy()
-                    if not completed_current.empty:
-                        history_frames.append(completed_current)
+                    canonical=code_to_name.get(code,code)
+                    todays=pd.DataFrame()
+                    current_error=""
+                    try:
+                        allrows=fetch_openfootball(code,actual_open_season)
+                        allrows["league"]=canonical
+                        todays=allrows[allrows.match_date==day].copy()
+                        fetched.append(todays)
+                        completed_current=allrows[
+                            pd.to_numeric(allrows.home_goals,errors="coerce").notna() &
+                            pd.to_numeric(allrows.away_goals,errors="coerce").notna()
+                        ].copy()
+                        if not completed_current.empty:
+                            history_frames.append(completed_current)
+                    except Exception as exc:
+                        current_error=f"current season {actual_open_season}: {exc}"
+                    # Always attempt historical seasons, even if the selected current
+                    # season file is missing (404) for this competition.
                     hrows,errs=fetch_openfootball_history(code,history_seasons)
                     historical_count=0
                     if not hrows.empty:
-                        hrows["league"]=code_to_name.get(code,code)
+                        hrows["league"]=canonical
                         history_frames.append(hrows)
-                        historical_count=int(hrows.home_goals.notna().mul(hrows.away_goals.notna()).sum())
-                    status_text=(f"fixtures {len(todays)}; completed historical rows {historical_count}; "
-                                 f"seasons with data {len(set(hrows.get('history_season',[]))) if not hrows.empty else 0}; "
-                                 f"dataset issues {errs[:3]}")
-                    diagnostic(task,"OK" if historical_count else "NO HISTORY",
-                               f"requested season {actual_open_season}; parsed fixtures {len(allrows)}; "+status_text)
+                        historical_count=int((hrows.home_goals.notna() & hrows.away_goals.notna()).sum())
+                    season_count=len(set(hrows.get("history_season",[]))) if not hrows.empty else 0
+                    issues=([current_error] if current_error else [])+errs
+                    status_text=(f"fixtures on date {len(todays)}; completed history rows {historical_count}; "
+                                 f"historical seasons available {season_count}; issues {issues[:3]}")
+                    status_label="OK" if len(todays) or historical_count else "NO DATASET"
+                    diagnostic(task,status_label,status_text)
                 elif task=="Mackolik":
                     status.write("Fetching Mackolik additional fixtures…");df=fetch_mackolik(day)
                     # Mackolik uses opaque competition codes in many rows. Reject those
@@ -758,7 +776,11 @@ with scan_tab:
                     df=selected_competition_filter(df,selected_leagues);fetched.append(df)
                     diagnostic(task,"OK" if len(df) else "NO MATCHES",f"{len(df)} selected rows after competition filter")
             except Exception as e:
-                diagnostic(task,"ERROR",e);st.warning(f"{task}: {e}")
+                diagnostic(task,"ERROR",e)
+                if task=="Mackolik" or task=="OpenLigaDB" or task=="football-data.org":
+                    st.warning(f"{task}: {e}")
+                # OpenFootball 404s are normal for competitions/seasons not hosted
+                # by this volunteer dataset; details remain in Source Diagnostics.
             bar.progress((ix+1)/total)
         if history_frames:
             st.session_state.history=build_history(st.session_state.history,*history_frames)
