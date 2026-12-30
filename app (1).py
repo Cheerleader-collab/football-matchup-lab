@@ -1,5 +1,5 @@
 """
-FOOTBALL MATCHUP LAB — worldwide, free-source edition
+FOOTBALL MATCHUP LAB — consolidated, worldwide free-source edition
 Single-file Streamlit application.
 
 Install:
@@ -38,7 +38,7 @@ import requests
 import streamlit as st
 
 APP_TITLE = "Football Matchup Lab"
-MODEL_VERSION = "F10-fast-cache-parallel-fallback"
+MODEL_VERSION = "F13-oddstake-offline-integration"
 MACKOLIK_PROGRAM = "https://arsiv.mackolik.com/Program/Program.aspx?st=1"
 MACKOLIK_FEED = "https://vd.mackolik.com/livedata"
 OPENFOOTBALL_RAW = "https://raw.githubusercontent.com/openfootball/football.json/master"
@@ -220,6 +220,15 @@ def fetch_openfootball(code,season):
     matches=payload.get("matches",[])
     if not isinstance(matches,list):
         raise ValueError(f"OpenFootball matches field is not a list for {season}/{code}")
+    country_by_prefix={
+        "en":"England", "sco":"Scotland", "es":"Spain", "fr":"France",
+        "pt":"Portugal", "de":"Germany", "it":"Italy", "nl":"Netherlands",
+        "be":"Belgium", "tr":"Türkiye", "gr":"Greece", "br":"Brazil",
+        "ar":"Argentina", "mx":"Mexico", "uy":"Uruguay", "pr":"Puerto Rico",
+        "ve":"Venezuela", "cl":"Chile", "co":"Colombia", "cn":"China",
+        "mls":"USA"
+    }
+    country=country_by_prefix.get(code.split(".",1)[0], "")
     rows=[]
     for m in matches:
         if not isinstance(m,dict):
@@ -233,7 +242,7 @@ def fetch_openfootball(code,season):
         if not home or not away or not match_day:
             continue
         rows.append(dict(match_id=m.get("match_id") or "",match_date=match_day,
-          kickoff=m.get("time") or "",country="",league=code,home_team=home,
+          kickoff=m.get("time") or "",country=country,league=code,home_team=home,
           away_team=away,home_goals=hg,away_goals=ag,ht_home_goals=hh,
           ht_away_goals=ha,status="finished" if pd.notna(hg) and pd.notna(ag) else "scheduled",
           source="OpenFootball CC0",source_url=url))
@@ -294,7 +303,6 @@ def fetch_football_data_org(day_iso,token):
 
 
 
-@st.cache_data(ttl=3600,show_spinner=False)
 @st.cache_data(ttl=21600,show_spinner=False)
 def fetch_openfootball_history(code, seasons):
     """Fetch season files concurrently and cache the merged completed results."""
@@ -384,7 +392,7 @@ def merge_source_records(frames):
         return empty_matches()
     x=pd.concat([normalize(f) for f in frames],ignore_index=True,sort=False)
     def key(r):
-        return f"{r.match_date}|{text_key(r.home_team)}|{text_key(r.away_team)}"
+        return f"{r.match_date}|{text_key(r.league)}|{text_key(r.home_team)}|{text_key(r.away_team)}"
     x["_key"]=x.apply(key,axis=1)
     source_priority={"football-data.org":4,"OpenLigaDB (ODbL)":3,"OpenLigaDB":3,
                      "OpenFootball CC0":2,"Mackolik":1}
@@ -637,6 +645,82 @@ def archive_metrics(df):
           "logloss":float(-np.mean(np.log(np.clip(p[np.arange(len(y)),y],1e-9,1))))}
     out["n"]=len(x);return out
 
+
+# -------------------------- Oddstake offline integration --------------------
+def _oddstake_norm(value):
+    import unicodedata
+    value=unicodedata.normalize("NFKD",str(value or "")).encode("ascii","ignore").decode("ascii").casefold()
+    return re.sub(r"[^a-z0-9]+"," ",value).strip()
+
+def _oddstake_valid_price(value):
+    try:
+        v=float(value)
+        return math.isfinite(v) and 1.0 < v < 1000
+    except (TypeError,ValueError):
+        return False
+
+def _oddstake_identity(row):
+    day=str(row.get("match_date","") or "")[:10]
+    league=_oddstake_norm(row.get("league",row.get("competition","")))
+    return day,league,_oddstake_norm(row.get("home_team","")),_oddstake_norm(row.get("away_team",""))
+
+def apply_oddstake_csv(base, records, league_map):
+    """Exact identity only; complete existing 1X2 odds are never overwritten."""
+    out=base.copy().reset_index(drop=True)
+    audit=[]
+    idx={}
+    for i,row in out.iterrows():
+        idx.setdefault(_oddstake_identity(row),[]).append(i)
+    seen=set()
+    for r in records:
+        comp=str(r.get("competition","") or "").strip()
+        league=league_map.get(comp)
+        basic={"match_date":r.get("match_date"),"competition":comp,
+               "home_team":r.get("home_team"),"away_team":r.get("away_team")}
+        if not league:
+            audit.append({**basic,"status":"UNMAPPED_COMPETITION"}); continue
+        key=(str(r.get("match_date",""))[:10],_oddstake_norm(league),
+             _oddstake_norm(r.get("home_team")),_oddstake_norm(r.get("away_team")))
+        if key in seen:
+            audit.append({**basic,"status":"DUPLICATE_ODDSTAKE_ROW"}); continue
+        seen.add(key)
+        prices=[r.get("home_odds"),r.get("draw_odds"),r.get("away_odds")]
+        if not all(_oddstake_valid_price(x) for x in prices):
+            audit.append({**basic,"status":"INVALID_OR_INCOMPLETE_1X2"}); continue
+        hits=idx.get(key,[])
+        if len(hits)!=1:
+            audit.append({**basic,"status":"NO_EXACT_FIXTURE_MATCH" if not hits else "AMBIGUOUS_BASE_FIXTURE"}); continue
+        i=hits[0]
+        old=[out.at[i,c] if c in out.columns else np.nan for c in ("odds_home","odds_draw","odds_away")]
+        if all(_oddstake_valid_price(x) for x in old):
+            audit.append({**basic,"status":"EXISTING_COMPLETE_ODDS_PRESERVED"}); continue
+        for c,v in zip(("odds_home","odds_draw","odds_away"),prices): out.at[i,c]=float(v)
+        out.at[i,"odds_flag"]="1"
+        out.at[i,"odds_source"]="Oddstake"
+        out.at[i,"odds_bookmakers"]=" / ".join(str(r.get(k) or "Unknown") for k in ("home_bookmaker","draw_bookmaker","away_bookmaker"))
+        out.at[i,"odds_source_url"]=r.get("match_url","")
+        audit.append({**basic,"status":"ODDSTAKE_FALLBACK_APPLIED"})
+    return out,pd.DataFrame(audit)
+
+def analyze_oddstake_movement_csv(frame):
+    rows=[]
+    for _,r in frame.iterrows():
+        vals=[]
+        for prefix in ("home","draw","away"):
+            try: old=float(r.get(prefix+"_previous")); new=float(r.get(prefix+"_current"))
+            except (TypeError,ValueError): old=new=float("nan")
+            direction=("SHORTENING" if new<old else "DRIFTING" if new>old else "UNCHANGED") if np.isfinite(old) and np.isfinite(new) else "INVALID"
+            vals.append({"outcome":prefix.upper(),"previous":old,"current":new,
+                         "change_pct":((new/old)-1)*100 if np.isfinite(old) and old>0 and np.isfinite(new) else np.nan,
+                         "movement":direction})
+        rows.append({"match_date":r.get("match_date"),"competition":r.get("competition"),
+                     "home_team":r.get("home_team"),"away_team":r.get("away_team"),
+                     "home_movement":vals[0]["movement"],"draw_movement":vals[1]["movement"],
+                     "away_movement":vals[2]["movement"],
+                     "home_change_pct":vals[0]["change_pct"],"draw_change_pct":vals[1]["change_pct"],
+                     "away_change_pct":vals[2]["change_pct"]})
+    return pd.DataFrame(rows)
+
 # ---------------------------------- UI --------------------------------------
 
 if "fixtures" not in st.session_state:st.session_state.fixtures=empty_matches()
@@ -644,6 +728,9 @@ if "history" not in st.session_state:st.session_state.history=empty_matches()
 if "archive" not in st.session_state:st.session_state.archive=empty_archive()
 if "diagnostics" not in st.session_state:st.session_state.diagnostics=[]
 if "last_source_frames" not in st.session_state:st.session_state.last_source_frames={}
+if "oddstake_audit" not in st.session_state:st.session_state.oddstake_audit=pd.DataFrame()
+if "oddstake_movements" not in st.session_state:st.session_state.oddstake_movements=pd.DataFrame()
+if "oddstake_import_summary" not in st.session_state:st.session_state.oddstake_import_summary={"status":"Not configured","imported":0,"applied":0}
 
 with st.sidebar:
     st.header("Data settings")
@@ -731,75 +818,100 @@ with scan_tab:
         if source_openfootball: tasks.extend(["OF:"+c for c in comp_codes])
         if source_openliga: tasks.append("OpenLigaDB")
         if source_fdorg and fd_token: tasks.append("football-data.org")
-        # Mackolik is only used when OpenFootball is disabled; it must not
-        # delay scans where the primary competition feed is available.
-        if source_mack and not source_openfootball: tasks.append("Mackolik")
         total=max(len(tasks),1)
-        if not tasks:
+        if not tasks and not source_mack:
             st.warning("No data sources are enabled. Enable at least one source in the sidebar.")
-        for ix,task in enumerate(tasks):
+
+        # Fetch independent competition feeds concurrently. Streamlit UI updates
+        # remain on the main thread; workers only perform HTTP/data operations.
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+        of_tasks=[t for t in tasks if t.startswith("OF:")]
+        aux_tasks=[t for t in tasks if not t.startswith("OF:")]
+
+        def load_openfootball_task(task):
+            code=task.split(":",1)[1]
+            actual_open_season=openfootball_season_for_code(code,open_season)
+            code_to_name={v:k for k,v in competition_codes.items()}
+            canonical=code_to_name.get(code,code)
+            todays=empty_matches(); history=[]; messages=[]
+            try:
+                allrows=fetch_openfootball(code,actual_open_season)
+                allrows["league"]=canonical
+                # Strictly enforce the requested date and reject out-of-season
+                # or malformed dates before adding fixtures.
+                todays=allrows[allrows.match_date.eq(day)].copy()
+                completed=allrows[pd.to_numeric(allrows.home_goals,errors="coerce").notna() &
+                                  pd.to_numeric(allrows.away_goals,errors="coerce").notna()].copy()
+                if not completed.empty: history.append(completed)
+            except Exception as exc:
+                messages.append(f"current season {actual_open_season}: {exc}")
+            try:
+                hrows,errs=fetch_openfootball_history(code,history_seasons)
+                if not hrows.empty:
+                    hrows["league"]=canonical
+                    history.append(hrows)
+                messages.extend(errs)
+                historical_count=len(hrows) if not hrows.empty else 0
+                season_count=len(set(hrows.get("history_season",[]))) if not hrows.empty else 0
+            except Exception as exc:
+                historical_count=0;season_count=0;messages.append(f"history: {exc}")
+            return task,todays,history,(f"fixtures on date {len(todays)}; completed history rows {historical_count}; "
+                f"historical seasons available {season_count}; issues {messages[:3]}")
+
+        if of_tasks:
+            status.write(f"Fetching {len(of_tasks)} OpenFootball competitions concurrently…")
+            with ThreadPoolExecutor(max_workers=min(4,len(of_tasks))) as pool:
+                futures=[pool.submit(load_openfootball_task,t) for t in of_tasks]
+                for future in as_completed(futures):
+                    task_started=time.monotonic()
+                    try:
+                        task,todays,hframes,detail=future.result()
+                        fetched.append(todays);history_frames.extend(hframes)
+                        diagnostic(task,"OK" if len(todays) else "NO FIXTURES",detail)
+                    except Exception as exc:
+                        task=f"OpenFootball worker";diagnostic(task,"ERROR",exc)
+                    elapsed=time.monotonic()-task_started
+                    task_timings.append(f"{task}: worker completed")
+                    bar.progress(min(0.8,0.8*len(task_timings)/max(total,1)))
+
+        for task in aux_tasks:
             task_started=time.monotonic()
             try:
-                if task.startswith("OF:"):
-                    code=task.split(":",1)[1];status.write(f"Fetching OpenFootball fixtures and historical results for {code}…")
-                    actual_open_season=openfootball_season_for_code(code,open_season)
-                    code_to_name={v:k for k,v in competition_codes.items()}
-                    canonical=code_to_name.get(code,code)
-                    todays=pd.DataFrame()
-                    current_error=""
-                    try:
-                        allrows=fetch_openfootball(code,actual_open_season)
-                        allrows["league"]=canonical
-                        todays=allrows[allrows.match_date==day].copy()
-                        fetched.append(todays)
-                        completed_current=allrows[
-                            pd.to_numeric(allrows.home_goals,errors="coerce").notna() &
-                            pd.to_numeric(allrows.away_goals,errors="coerce").notna()
-                        ].copy()
-                        if not completed_current.empty:
-                            history_frames.append(completed_current)
-                    except Exception as exc:
-                        current_error=f"current season {actual_open_season}: {exc}"
-                    # Always attempt historical seasons, even if the selected current
-                    # season file is missing (404) for this competition.
-                    hrows,errs=fetch_openfootball_history(code,history_seasons)
-                    historical_count=0
-                    if not hrows.empty:
-                        hrows["league"]=canonical
-                        history_frames.append(hrows)
-                        historical_count=int((hrows.home_goals.notna() & hrows.away_goals.notna()).sum())
-                    season_count=len(set(hrows.get("history_season",[]))) if not hrows.empty else 0
-                    issues=([current_error] if current_error else [])+errs
-                    status_text=(f"fixtures on date {len(todays)}; completed history rows {historical_count}; "
-                                 f"historical seasons available {season_count}; issues {issues[:3]}")
-                    status_label="OK" if len(todays) or historical_count else "NO DATASET"
-                    diagnostic(task,status_label,status_text)
-                elif task=="Mackolik":
-                    status.write("Fetching Mackolik additional fixtures…");df=fetch_mackolik(day)
-                    # Mackolik uses opaque competition codes in many rows. Reject those
-                    # rather than leaking unrelated leagues into selected competition results.
-                    df=selected_competition_filter(df,selected_leagues)
-                    fetched.append(df);diagnostic(task,"OK",f"{len(df)} rows after strict selected-league filter")
-                elif task=="OpenLigaDB":
+                if task=="OpenLigaDB":
                     status.write("Fetching OpenLigaDB…");df=fetch_openligadb(day)
-                    df=selected_competition_filter(df,selected_leagues);fetched.append(df)
-                    diagnostic(task,"OK" if len(df) else "NO MATCHES",f"{len(df)} selected rows after competition filter")
                 else:
                     status.write("Fetching football-data.org…");df=fetch_football_data_org(day,fd_token)
-                    df=selected_competition_filter(df,selected_leagues);fetched.append(df)
-                    diagnostic(task,"OK" if len(df) else "NO MATCHES",f"{len(df)} selected rows after competition filter")
-            except Exception as e:
-                diagnostic(task,"ERROR",e)
-                if task=="Mackolik" or task=="OpenLigaDB" or task=="football-data.org":
-                    st.warning(f"{task}: {e}")
-                # OpenFootball 404s are normal for competitions/seasons not hosted
-                # by this volunteer dataset; details remain in Source Diagnostics.
+                df=selected_competition_filter(df,selected_leagues)
+                # Guard against providers returning adjacent dates/timezone drift.
+                df=df[df.match_date.eq(day)].copy()
+                fetched.append(df)
+                diagnostic(task,"OK" if len(df) else "NO MATCHES",f"{len(df)} selected rows after league/date validation")
+            except Exception as exc:
+                diagnostic(task,"ERROR",exc)
+                st.warning(f"{task}: {exc}")
             elapsed=time.monotonic()-task_started
             task_timings.append(f"{task}: {elapsed:.1f}s")
-            diagnostic(task+" timing","INFO",f"{elapsed:.1f} seconds")
-            bar.progress((ix+1)/total)
+            bar.progress(min(0.9,0.8+0.1*len(task_timings)/max(total,1)))
+
+        # Mackolik is a true last-resort fallback: only call it if the enabled
+        # structured providers produced no selected fixtures. Its opaque array
+        # competition identifiers are not guessed; strict filtering still applies.
+        primary=merge_source_records(fetched)
+        if source_mack and primary.empty:
+            task_started=time.monotonic();status.write("Primary sources returned no selected fixtures; trying Mackolik fallback…")
+            try:
+                mk=selected_competition_filter(fetch_mackolik(day),selected_leagues)
+                mk=mk[mk.match_date.eq(day)].copy()
+                if not mk.empty: fetched.append(mk)
+                diagnostic("Mackolik fallback","OK" if len(mk) else "NO MATCHES",
+                           f"{len(mk)} rows after strict league/date validation; opaque competition codes are rejected")
+            except Exception as exc:
+                diagnostic("Mackolik fallback","ERROR",exc)
+            task_timings.append(f"Mackolik fallback: {time.monotonic()-task_started:.1f}s")
+        bar.progress(1.0)
         diagnostic("Total scan","INFO",
                    f"{time.monotonic()-scan_started:.1f} seconds; "+"; ".join(task_timings))
+        status.empty()
         if history_frames:
             st.session_state.history=build_history(st.session_state.history,*history_frames)
         allf=merge_source_records(fetched)
@@ -842,7 +954,7 @@ with scan_tab:
               "Over 3.5 %":round(p["over35"]*100,1),"Under 3.5 %":round(p["under35"]*100,1),
               "Data":p["quality"]})
         st.dataframe(pd.DataFrame(output),use_container_width=True,hide_index=True)
-        st.caption("Mackolik odds are fetched automatically from match pages when available. Missing markets remain blank; probabilities are model estimates.")
+        st.caption("1X2 bookmaker odds are shown only when a source supplies verified numeric prices. The current Mackolik array feed does not expose a reliably decoded odds schema, so those fields may remain blank. Probabilities are model estimates, not bookmaker odds.")
         if st.button("Archive all visible predictions"):
             old=st.session_state.archive.copy();new=[]
             for _,m in view.iterrows():
@@ -922,13 +1034,25 @@ with analysis_tab:
                 "\n\nHistorical statistics only; not a guarantee."
             )
             with st.container(border=True):
-                st.markdown(f"### ⚽ {m.home_team} – {m.away_team}")
-                st.markdown(f"**In the last {n} available meetings, at least 3 goals were scored in {over25}/{n} ({over25/n:.0%}).**")
-                st.markdown(f"📊 **Over 2.5:** {over25}/{n} ({over25/n:.0%})  \n📊 **Over 3.5:** {over35}/{n} ({over35/n:.0%})  \n📊 **Over 4.5:** {over45}/{n} ({over45/n:.0%})")
-                st.markdown(f"📌 **Average total goals:** {avg:.2f}")
+                st.markdown(f"## ⚽ {m.home_team} – {m.away_team}")
+                st.markdown(f"**In the last {n} available completed meetings, at least 3 goals were scored in {over25}/{n} ({over25/n:.0%}).**")
+                st.divider()
+                stat_cols=st.columns(3)
+                stat_cols[0].metric("📊 Over 2.5",f"{over25}/{n}",f"{over25/n:.0%}")
+                stat_cols[1].metric("📊 Over 3.5",f"{over35}/{n}",f"{over35/n:.0%}")
+                stat_cols[2].metric("📊 Over 4.5",f"{over45}/{n}",f"{over45/n:.0%}")
+                st.markdown(f"### 📌 Average goals: {avg:.2f}")
                 st.markdown(h2h_conclusion)
-                st.markdown(f"**Historical lean:** {h2h_pick}")
-                st.caption("This shareable summary describes previous meetings; it is not a prediction or guarantee.")
+                st.markdown(f"**✅ Main historical lean:** {h2h_pick}")
+                if over35/n >= 0.6:
+                    st.markdown(f"**⚠️ Higher-risk alternative:** Over 3.5 ({over35}/{n}, {over35/n:.0%} historically)")
+                else:
+                    st.caption("Over 3.5 does not have enough historical support to be highlighted as an alternative.")
+                st.markdown("**Recent meetings**")
+                for _, past in h2h5.iterrows():
+                    hg=int(past.home_goals); ag=int(past.away_goals)
+                    st.write(f"⚽ {past.match_date}: **{past.home_team} {hg}–{ag} {past.away_team}** · {hg+ag} goals")
+                st.caption("Historical results describe previous meetings; they are not a forecast or guarantee.")
                 st.text_area("Copy-ready H2H post",share_text,height=250,disabled=True,key=f"h2h_share_{idx}")
             display=h2h5[["match_date","home_team","away_team","home_goals","away_goals"]].copy()
             display.columns=["Date","Home","Away","Home goals","Away goals"]
@@ -1088,6 +1212,58 @@ with data_tab:
 with diag_tab:
     st.subheader("Source diagnostics")
     st.write("This page records each source attempt and whether it returned data. A successful HTTP response does not guarantee every field is present.")
+
+    st.markdown("### Oddstake (offline import; live retrieval disabled)")
+    st.caption("Import authorised, already-collected Oddstake CSV data. This app does not contact or scrape Oddstake. Competition names must map exactly to the app's canonical league labels.")
+    with st.expander("Import Oddstake 1X2 odds", expanded=True):
+        st.markdown("Required CSV columns: `match_date, competition, home_team, away_team, home_odds, draw_odds, away_odds`. Optional: `kickoff_label, home_bookmaker, draw_bookmaker, away_bookmaker, match_url`.")
+        odd_file=st.file_uploader("Oddstake main odds CSV",type=["csv"],key="oddstake_main_csv")
+        if odd_file is not None:
+            try:
+                odd_df=pd.read_csv(odd_file)
+                required={"match_date","competition","home_team","away_team","home_odds","draw_odds","away_odds"}
+                missing=required-set(odd_df.columns)
+                if missing: st.error("Missing columns: "+", ".join(sorted(missing)))
+                else:
+                    comps=sorted(odd_df["competition"].dropna().astype(str).unique().tolist())
+                    st.write(f"Loaded {len(odd_df)} Oddstake rows across {len(comps)} competition labels.")
+                    mapping={}
+                    app_leagues=sorted(set(st.session_state.fixtures.get("league",pd.Series(dtype=str)).dropna().astype(str)))
+                    # Explicit mapping controls: default only exact string matches.
+                    for comp in comps:
+                        default=comp if comp in app_leagues else ""
+                        choices=[""]+app_leagues
+                        mapping[comp]=st.selectbox(f"Map Oddstake competition: {comp}",choices,
+                            index=choices.index(default) if default in choices else 0,key="oddmap_"+re.sub(r"\W+","_",comp))
+                    if st.button("Apply Oddstake odds to current fixtures",key="apply_oddstake_csv"):
+                        updated,audit=apply_oddstake_csv(normalize(st.session_state.fixtures),odd_df.to_dict("records"),mapping)
+                        st.session_state.fixtures=normalize(updated)
+                        st.session_state.oddstake_audit=audit
+                        st.session_state.oddstake_import_summary={"status":"Imported CSV processed","imported":len(odd_df),
+                            "applied":int((audit.status=="ODDSTAKE_FALLBACK_APPLIED").sum()) if not audit.empty else 0}
+                        st.success(f"Processed {len(odd_df)} rows; applied {st.session_state.oddstake_import_summary['applied']} fallback odds sets.")
+            except Exception as exc: st.error(f"Oddstake CSV error: {exc}")
+    with st.expander("Import dropping-odds movements"):
+        st.markdown("Required columns: `match_date, competition, home_team, away_team, home_previous, home_current, draw_previous, draw_current, away_previous, away_current`.")
+        move_file=st.file_uploader("Oddstake dropping odds CSV",type=["csv"],key="oddstake_movement_csv")
+        if move_file is not None:
+            try:
+                move_df=pd.read_csv(move_file)
+                needed={"match_date","competition","home_team","away_team","home_previous","home_current","draw_previous","draw_current","away_previous","away_current"}
+                missing=needed-set(move_df.columns)
+                if missing: st.error("Missing columns: "+", ".join(sorted(missing)))
+                elif st.button("Analyse dropping odds",key="analyse_oddstake_movements"):
+                    st.session_state.oddstake_movements=analyze_oddstake_movement_csv(move_df)
+                    st.success(f"Analysed {len(move_df)} movement rows.")
+            except Exception as exc: st.error(f"Movement CSV error: {exc}")
+    st.write("Oddstake import summary:",st.session_state.oddstake_import_summary)
+    if not st.session_state.oddstake_audit.empty:
+        st.markdown("**Oddstake odds audit**")
+        st.dataframe(st.session_state.oddstake_audit,use_container_width=True,hide_index=True)
+    if not st.session_state.oddstake_movements.empty:
+        st.markdown("**Dropping-odds movement analysis**")
+        st.dataframe(st.session_state.oddstake_movements,use_container_width=True,hide_index=True)
+
     if st.session_state.diagnostics:
         st.dataframe(pd.DataFrame(st.session_state.diagnostics).iloc[::-1],use_container_width=True,hide_index=True)
         if st.button("Clear diagnostics"):st.session_state.diagnostics=[]
