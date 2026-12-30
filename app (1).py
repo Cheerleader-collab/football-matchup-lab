@@ -38,7 +38,7 @@ import requests
 import streamlit as st
 
 APP_TITLE = "Football Matchup Lab"
-MODEL_VERSION = "F4-history-gated-1X2-goals"
+MODEL_VERSION = "F5-history-loader-merge-isolation-1X2-goals"
 MACKOLIK_PROGRAM = "https://arsiv.mackolik.com/Program/Program.aspx?st=1"
 MACKOLIK_FEED = "https://vd.mackolik.com/livedata"
 OPENFOOTBALL_RAW = "https://raw.githubusercontent.com/openfootball/football.json/master"
@@ -294,23 +294,38 @@ def selected_competition_filter(frame, selected_names):
     return frame[frame.apply(ok,axis=1)].copy().reset_index(drop=True)
 
 def merge_source_records(frames):
-    """Merge duplicate fixture records by completeness, then stable source priority."""
+    """Merge overlapping provider rows field-by-field, preferring populated values."""
     frames=[f for f in frames if f is not None and not f.empty]
-    if not frames:return empty_matches()
-    x=pd.concat(frames,ignore_index=True,sort=False)
-    x=normalize(x)
-    def key(r): return f"{r.match_date}|{text_key(r.home_team)}|{text_key(r.away_team)}"
+    if not frames:
+        return empty_matches()
+    x=pd.concat([normalize(f) for f in frames],ignore_index=True,sort=False)
+    def key(r):
+        return f"{r.match_date}|{text_key(r.home_team)}|{text_key(r.away_team)}"
     x["_key"]=x.apply(key,axis=1)
-    def quality(r):
-        q=sum(bool(str(r.get(c,"") or "").strip()) for c in ["match_id","country","league","kickoff"])
-        q+=3*int(pd.notna(r.home_goals) and pd.notna(r.away_goals))
-        q+=2*int(all(pd.notna(r.get(c)) for c in ["odds_home","odds_draw","odds_away"]))
-        q+=int(sum(pd.notna(r.get(c)) for c in ["ht_home_goals","ht_away_goals"])==2)
-        return q
-    x["_q"]=x.apply(quality,axis=1)
-    x["_p"]=x.source.map({"football-data.org":4,"OpenLigaDB (ODbL)":3,"OpenLigaDB":3,"OpenFootball CC0":2,"Mackolik":1}).fillna(0)
-    x=x.sort_values(["_key","_q","_p"],ascending=[True,False,False])
-    return x.drop_duplicates("_key",keep="first").drop(columns=["_key","_q","_p"]).reset_index(drop=True)
+    source_priority={"football-data.org":4,"OpenLigaDB (ODbL)":3,"OpenLigaDB":3,
+                     "OpenFootball CC0":2,"Mackolik":1}
+    def rank(r):
+        populated=sum(pd.notna(r.get(c)) and str(r.get(c)).strip() not in ("","nan")
+                      for c in MATCH_COLS if c not in ("home_goals","away_goals"))
+        populated+=3*int(pd.notna(r.get("home_goals")) and pd.notna(r.get("away_goals")))
+        populated+=2*int(all(pd.notna(r.get(c)) for c in ("odds_home","odds_draw","odds_away")))
+        return populated,source_priority.get(str(r.get("source","")),0)
+    out=[]
+    for _,group in x.groupby("_key",sort=False):
+        group=group.copy()
+        group["_rank"]=group.apply(rank,axis=1)
+        group=group.sort_values("_rank",ascending=False)
+        best=group.iloc[0].drop(labels=["_key","_rank"],errors="ignore").to_dict()
+        # Fill blanks in the best row from other providers, without overwriting it.
+        for _,candidate in group.iloc[1:].iterrows():
+            for col in MATCH_COLS:
+                cur=best.get(col)
+                missing=pd.isna(cur) or str(cur).strip() in ("","nan")
+                val=candidate.get(col)
+                if missing and pd.notna(val) and str(val).strip() not in ("","nan"):
+                    best[col]=val
+        out.append(best)
+    return normalize(pd.DataFrame(out)).reset_index(drop=True)
 
 # --------------------------- histories / features --------------------------
 
@@ -330,11 +345,15 @@ def build_history(*frames):
     h["date_dt"]=pd.to_datetime(h.match_date,errors="coerce")
     return h.dropna(subset=["date_dt"]).sort_values("date_dt").reset_index(drop=True)
 
-def team_form(history,team,before,n=8):
+def team_form(history,team,before,n=8,league=None):
     if history.empty:return None
     cut=pd.to_datetime(before,errors="coerce")
     tk=text_key(team)
-    x=history[(history.date_dt<cut)&((history.home_team.map(text_key)==tk)|(history.away_team.map(text_key)==tk))].tail(n)
+    mask=(history.date_dt<cut)&((history.home_team.map(text_key)==tk)|(history.away_team.map(text_key)==tk))
+    if league:
+        lk=text_key(league)
+        mask &= history.league.map(text_key).eq(lk)
+    x=history[mask].tail(n)
     if x.empty:return None
     pts=gf=ga=w=d=l=0
     for _,r in x.iterrows():
@@ -348,12 +367,15 @@ def team_form(history,team,before,n=8):
     return {"games":len(x),"points":pts,"ppg":pts/len(x),"gf_pg":gf/len(x),"ga_pg":ga/len(x),
             "wins":w,"draws":d,"losses":l}
 
-def h2h_form(history,home,away,before,n=10):
+def h2h_form(history,home,away,before,n=10,league=None):
     if history.empty:return None
     cut=pd.to_datetime(before,errors="coerce")
     hk,ak=text_key(home),text_key(away)
-    x=history[(history.date_dt<cut)&(((history.home_team.map(text_key)==hk)&(history.away_team.map(text_key)==ak))|
-      ((history.home_team.map(text_key)==ak)&(history.away_team.map(text_key)==hk)))].tail(n)
+    mask=(history.date_dt<cut)&(((history.home_team.map(text_key)==hk)&(history.away_team.map(text_key)==ak))|
+      ((history.home_team.map(text_key)==ak)&(history.away_team.map(text_key)==hk)))
+    if league:
+        mask &= history.league.map(text_key).eq(text_key(league))
+    x=history[mask].tail(n)
     if x.empty:return None
     hw=dr=aw=0
     for _,r in x.iterrows():
@@ -374,8 +396,8 @@ def score_matrix(lh,la,max_goals=12):
     return mat/mat.sum()
 
 def derive_lambdas(match,history):
-    home=team_form(history,match.home_team,match.match_date)
-    away=team_form(history,match.away_team,match.match_date)
+    home=team_form(history,match.home_team,match.match_date,league=match.league)
+    away=team_form(history,match.away_team,match.match_date,league=match.league)
     league=history[(history.league.map(text_key)==text_key(match.league))&(history.date_dt<pd.to_datetime(match.match_date))] if not history.empty else history
     prior=history[history.date_dt<pd.to_datetime(match.match_date)] if not history.empty else history
     base_h=float(league.home_goals.mean()) if len(league)>=25 else (float(prior.home_goals.mean()) if len(prior)>=40 else 1.42)
@@ -388,7 +410,7 @@ def derive_lambdas(match,history):
     agf=(a["games"]*a["gf_pg"]+5*base_a)/(a["games"]+5)
     aga=(a["games"]*a["ga_pg"]+5*base_h)/(a["games"]+5)
     lh=max(.15,.5*(hgf+aga)*1.06); la=max(.15,.5*(agf+hga)*.94)
-    h2h=h2h_form(history,match.home_team,match.away_team,match.match_date)
+    h2h=h2h_form(history,match.home_team,match.away_team,match.match_date,league=match.league)
     if h2h and h2h["games"]>=4:
         edge=(h2h["home_team_wins"]-h2h["away_team_wins"])/h2h["games"]
         lh*=float(np.clip(1+.05*edge,.95,1.05));la*=float(np.clip(1-.05*edge,.95,1.05))
@@ -408,11 +430,15 @@ def poisson_tail_over(lam,line):
 def calc_prediction(match,history):
     lh,la,hf,af,h2h,bh,ba=derive_lambdas(match,history)
     prior_n=len(history[history.date_dt<pd.to_datetime(match.match_date)]) if not history.empty else 0
-    if not hf and not af and prior_n<40:
+    league_n=int((history.league.map(text_key).eq(text_key(match.league)) &
+                  (history.date_dt<pd.to_datetime(match.match_date))).sum()) if not history.empty else 0
+    # A large history from unrelated leagues is not a valid substitute for this
+    # competition's baseline or either team's own recent form.
+    if not hf and not af and league_n<25:
         return {"probs":np.array([np.nan,np.nan,np.nan]),"p1":np.nan,"px":np.nan,"p2":np.nan,
           "xgh":np.nan,"xga":np.nan,"form_home":hf,"form_away":af,"h2h":h2h,
           "over15":np.nan,"under15":np.nan,"over25":np.nan,"under25":np.nan,
-          "over35":np.nan,"under35":np.nan,"quality":f"INSUFFICIENT HISTORY — no team form and only {prior_n} prior results",
+          "over35":np.nan,"under35":np.nan,"quality":f"INSUFFICIENT HISTORY — no team form and only {league_n} prior results in this competition",
           "market_used":False,"eligible":False}
     mat=score_matrix(lh,la)
     p1,px,p2=market_probabilities(mat)
@@ -590,6 +616,8 @@ with scan_tab:
       list(competition_codes.keys()),default=list(competition_codes.keys()))
     comp_codes=[competition_codes[name] for name in selected_leagues]
     if st.button("Fetch selected free sources",type="primary"):
+        # Never let a previous scan's fixtures leak into a new date/league selection.
+        st.session_state.fixtures=empty_matches()
         fetched=[];history_frames=[];day=scan_day.isoformat()
         bar=st.progress(0);status=st.empty();tasks=[]
         if source_openfootball: tasks.extend(["OF:"+c for c in comp_codes])
@@ -605,14 +633,16 @@ with scan_tab:
                     code_to_name={v:k for k,v in competition_codes.items()}
                     allrows["league"]=code_to_name.get(code,code)
                     todays=allrows[allrows.match_date==day].copy();fetched.append(todays)
-                    historical_count=0;errs=[]
-                    if not todays.empty:
-                        history_frames.append(allrows)
-                        hrows,errs=fetch_openfootball_history(code,history_seasons)
-                        if not hrows.empty:
-                            hrows["league"]=code_to_name.get(code,code);history_frames.append(hrows)
-                            historical_count=len(hrows)
-                    diagnostic(task,"OK",f"fixtures {len(todays)}; historical completed rows {historical_count}; errors {errs[:2]}")
+                    # Load season history for every selected competition, even when
+                    # it has no fixture on the requested date.
+                    history_frames.append(allrows)
+                    hrows,errs=fetch_openfootball_history(code,history_seasons)
+                    historical_count=0
+                    if not hrows.empty:
+                        hrows["league"]=code_to_name.get(code,code)
+                        history_frames.append(hrows)
+                        historical_count=int(hrows.home_goals.notna().mul(hrows.away_goals.notna()).sum())
+                    diagnostic(task,"OK",f"fixtures {len(todays)}; completed historical rows {historical_count}; season errors {errs[:3]}")
                 elif task=="Mackolik":
                     status.write("Fetching Mackolik additional fixtures…");df=fetch_mackolik(day)
                     # Mackolik uses opaque competition codes in many rows. Reject those
@@ -632,11 +662,15 @@ with scan_tab:
             bar.progress((ix+1)/total)
         if history_frames:
             st.session_state.history=build_history(st.session_state.history,*history_frames)
-        if fetched:
-            allf=merge_source_records(fetched)
-            st.session_state.fixtures=allf
-            st.success(f"Checked {len(tasks)} feeds. Selected {len(allf)} fixtures; loaded {len(st.session_state.history)} completed historical results from enabled sources.")
-        else:st.warning("No selected source returned fixtures. Check Source Diagnostics or import licensed historical results.")
+        allf=merge_source_records(fetched)
+        # Apply the competition allow-list after merging too, so no provider can
+        # reintroduce an unselected or stale competition.
+        allf=selected_competition_filter(allf,selected_leagues)
+        st.session_state.fixtures=allf
+        if not allf.empty:
+            st.success(f"Checked {len(tasks)} feeds. Selected {len(allf)} fixtures; historical database now contains {len(st.session_state.history)} completed results.")
+        else:
+            st.warning("No fixtures matched the selected competitions and date. Previous fixtures were cleared; historical results were still refreshed where available.")
     fixtures=normalize(st.session_state.fixtures)
     if not fixtures.empty:
         f1,f2=st.columns(2)
@@ -651,7 +685,7 @@ with scan_tab:
             p=calc_prediction(m,hist);cal,note=calibrate(p["probs"],st.session_state.archive,m.match_date)
             output.append({"Kickoff":m.kickoff,"Country":m.country,"League":m.league,"Home":m.home_team,"Away":m.away_team,
               "1 %":round(cal[0]*100,1),"X %":round(cal[1]*100,1),"2 %":round(cal[2]*100,1),
-              "xG":f'{p["xgh"]:.2f}-{p["xga"]:.2f}',
+              "xG":(f'{p["xgh"]:.2f}-{p["xga"]:.2f}' if np.isfinite(p["xgh"]) and np.isfinite(p["xga"]) else "—"),
               "Odds 1":m.odds_home,"Odds X":m.odds_draw,"Odds 2":m.odds_away,
               "Over 1.5 %":round(p["over15"]*100,1),"Under 1.5 %":round(p["under15"]*100,1),
               "Over 2.5 %":round(p["over25"]*100,1),"Under 2.5 %":round(p["under25"]*100,1),
@@ -681,7 +715,10 @@ with analysis_tab:
         idx=st.selectbox("Select fixture",range(len(opts)),format_func=lambda i:opts[i])
         m=fixtures.iloc[idx];hist=build_history(st.session_state.history);p=calc_prediction(m,hist)
         if not p.get("eligible",False):
+            team_rows=0 if hist.empty else int(((hist.home_team.map(text_key).isin([text_key(m.home_team),text_key(m.away_team)])) |
+                (hist.away_team.map(text_key).isin([text_key(m.home_team),text_key(m.away_team)]))).sum())
             st.warning(p["quality"]+". Import or fetch completed results for this competition before using a model forecast.")
+            st.caption(f"Historical rows loaded in session: {len(hist)} · rows involving either team: {team_rows}.")
         else:
             cal,cal_note=calibrate(p["probs"],st.session_state.archive,m.match_date)
             c=st.columns(3)
