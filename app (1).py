@@ -38,7 +38,7 @@ import requests
 import streamlit as st
 
 APP_TITLE = "Football Matchup Lab"
-MODEL_VERSION = "F13-oddstake-offline-integration"
+MODEL_VERSION = "F15-full-quality-hardening"
 MACKOLIK_PROGRAM = "https://arsiv.mackolik.com/Program/Program.aspx?st=1"
 MACKOLIK_FEED = "https://vd.mackolik.com/livedata"
 OPENFOOTBALL_RAW = "https://raw.githubusercontent.com/openfootball/football.json/master"
@@ -445,7 +445,7 @@ def team_form(history,team,before,n=8,league=None):
     if league:
         lk=text_key(league)
         mask &= history.league.map(text_key).eq(lk)
-    x=history[mask].tail(n)
+    x=history.loc[mask].sort_values("date_dt",kind="stable").tail(n)
     if x.empty:return None
     pts=gf=ga=w=d=l=0
     for _,r in x.iterrows():
@@ -467,7 +467,7 @@ def h2h_form(history,home,away,before,n=10,league=None):
       ((history.home_team.map(text_key)==ak)&(history.away_team.map(text_key)==hk)))
     if league:
         mask &= history.league.map(text_key).eq(text_key(league))
-    x=history[mask].tail(n)
+    x=history.loc[mask].sort_values("date_dt",kind="stable").tail(n)
     if x.empty:return None
     hw=dr=aw=0
     for _,r in x.iterrows():
@@ -621,6 +621,11 @@ def archive_refresh(archive,results):
             hit=r[r.match_id.astype(str).eq(str(row.match_id))]
         if hit.empty:
             same=(r.match_date==str(row.match_date))
+            # Team/date alone can collide across competitions; require league
+            # agreement when both archive and result rows identify a league.
+            archived_league=text_key(row.league)
+            if archived_league:
+                same &= r.league.map(text_key).eq(archived_league)
             direct=same&(r.home_team.map(text_key)==text_key(row.home_team))&(r.away_team.map(text_key)==text_key(row.away_team))
             reverse=same&(r.home_team.map(text_key)==text_key(row.away_team))&(r.away_team.map(text_key)==text_key(row.home_team))
             hit=r[direct|reverse]
@@ -679,7 +684,7 @@ def apply_oddstake_csv(base, records, league_map):
                "home_team":r.get("home_team"),"away_team":r.get("away_team")}
         if not league:
             audit.append({**basic,"status":"UNMAPPED_COMPETITION"}); continue
-        key=(str(r.get("match_date",""))[:10],_oddstake_norm(league),
+        key=(iso_date(r.get("match_date","")),_oddstake_norm(league),
              _oddstake_norm(r.get("home_team")),_oddstake_norm(r.get("away_team")))
         if key in seen:
             audit.append({**basic,"status":"DUPLICATE_ODDSTAKE_ROW"}); continue
@@ -709,9 +714,10 @@ def analyze_oddstake_movement_csv(frame):
         for prefix in ("home","draw","away"):
             try: old=float(r.get(prefix+"_previous")); new=float(r.get(prefix+"_current"))
             except (TypeError,ValueError): old=new=float("nan")
-            direction=("SHORTENING" if new<old else "DRIFTING" if new>old else "UNCHANGED") if np.isfinite(old) and np.isfinite(new) else "INVALID"
+            valid=np.isfinite(old) and np.isfinite(new) and old>1 and new>1
+            direction=("SHORTENING" if new<old else "DRIFTING" if new>old else "UNCHANGED") if valid else "INVALID"
             vals.append({"outcome":prefix.upper(),"previous":old,"current":new,
-                         "change_pct":((new/old)-1)*100 if np.isfinite(old) and old>0 and np.isfinite(new) else np.nan,
+                         "change_pct":((new/old)-1)*100 if valid else np.nan,
                          "movement":direction})
         rows.append({"match_date":r.get("match_date"),"competition":r.get("competition"),
                      "home_team":r.get("home_team"),"away_team":r.get("away_team"),
@@ -953,7 +959,20 @@ with scan_tab:
               "Over 2.5 %":round(p["over25"]*100,1),"Under 2.5 %":round(p["under25"]*100,1),
               "Over 3.5 %":round(p["over35"]*100,1),"Under 3.5 %":round(p["under35"]*100,1),
               "Data":p["quality"]})
-        st.dataframe(pd.DataFrame(output),use_container_width=True,hide_index=True)
+        output_df=pd.DataFrame(output)
+        st.dataframe(output_df,use_container_width=True,hide_index=True)
+        blank_kickoffs=int(output_df["Kickoff"].fillna("").astype(str).str.strip().eq("").sum())
+        blank_odds=int(output_df[["Odds 1","Odds X","Odds 2"]].isna().all(axis=1).sum())
+        numeric_signature=["1 %","X %","2 %","xG","Over 1.5 %","Over 2.5 %","Over 3.5 %"]
+        duplicate_mask=output_df.duplicated(subset=numeric_signature,keep=False)
+        if blank_kickoffs:
+            st.warning(f"{blank_kickoffs} of {len(output_df)} fixtures have no kickoff time from the selected providers. The app will not invent a time; check source diagnostics or use a provider that supplies kickoff data.")
+        if blank_odds:
+            st.info(f"{blank_odds} fixtures have no complete 1X2 odds. Odds remain blank until a source supplies all three valid prices or an authorised Oddstake CSV is imported.")
+        if duplicate_mask.any():
+            duplicate_rows=output_df.loc[duplicate_mask,["League","Home","Away"]+numeric_signature]
+            st.warning("Some fixtures have identical model output signatures. This can be legitimate when inputs are similar, but review the team-form diagnostics before relying on those forecasts.")
+            st.dataframe(duplicate_rows,use_container_width=True,hide_index=True)
         st.caption("1X2 bookmaker odds are shown only when a source supplies verified numeric prices. The current Mackolik array feed does not expose a reliably decoded odds schema, so those fields may remain blank. Probabilities are model estimates, not bookmaker odds.")
         if st.button("Archive all visible predictions"):
             old=st.session_state.archive.copy();new=[]
