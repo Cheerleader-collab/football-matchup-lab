@@ -38,7 +38,7 @@ import requests
 import streamlit as st
 
 APP_TITLE = "Football Matchup Lab"
-MODEL_VERSION = "F3-simple-1X2-goals"
+MODEL_VERSION = "F4-history-gated-1X2-goals"
 MACKOLIK_PROGRAM = "https://arsiv.mackolik.com/Program/Program.aspx?st=1"
 MACKOLIK_FEED = "https://vd.mackolik.com/livedata"
 OPENFOOTBALL_RAW = "https://raw.githubusercontent.com/openfootball/football.json/master"
@@ -135,8 +135,7 @@ def normalize(df, source_fallback="Imported CSV"):
             x[c]=pd.to_numeric(x[c],errors="coerce")
     x["source"]=x.source.replace("","Imported CSV")
     x=x[(x.home_team!="")&(x.away_team!="")&(x.match_date!="")]
-    x["dedupe_key"]=x.apply(lambda r:f"{r.match_date}|{r.home_team.casefold()}|{r.away_team.casefold()}",axis=1)
-    return x.drop_duplicates("dedupe_key",keep="last").drop(columns=["dedupe_key"]).reset_index(drop=True)
+    return x.reset_index(drop=True)
 
 def parse_mackolik_row(row, day):
     """Conservative Mackolik decoder. Dict rows fully decoded; array rows only
@@ -241,6 +240,78 @@ def fetch_football_data_org(day_iso,token):
           status=m.get("status",""),source="football-data.org",source_url=""))
     return normalize(pd.DataFrame(rows),"football-data.org")
 
+
+
+@st.cache_data(ttl=3600,show_spinner=False)
+def fetch_openfootball_history(code, seasons):
+    frames=[]; errors=[]
+    for season in seasons:
+        try:
+            frame=fetch_openfootball(code,season)
+            if not frame.empty: frames.append(frame)
+        except Exception as exc:
+            errors.append(f"{season}: {str(exc)[:120]}")
+    if not frames: return empty_matches(), errors
+    return pd.concat(frames,ignore_index=True,sort=False), errors
+
+def text_key(value):
+    import unicodedata
+    value=unicodedata.normalize("NFKD",str(value or "")).encode("ascii","ignore").decode().casefold()
+    return re.sub(r"[^a-z0-9]+"," ",value).strip()
+
+def selected_competition_filter(frame, selected_names):
+    """Strictly retain rows whose competition label identifies a selected league.
+    Opaque numeric/abbreviated Mackolik labels are deliberately rejected."""
+    if frame is None or frame.empty: return empty_matches()
+    aliases={
+      "England — Premier League":["premier league","england premier league"],
+      "England — Championship":["championship","england championship"],
+      "England — League One":["league one"], "England — League Two":["league two"],
+      "Scotland — Premiership":["scottish premiership","premiership"],
+      "Scotland — Championship":["scottish championship"],
+      "Scotland — League One":["scottish league one"],"Scotland — League Two":["scottish league two"],
+      "Spain — LaLiga":["laliga","primera division"],"Spain — LaLiga 2":["laliga 2","segunda division"],
+      "France — Ligue 1":["ligue 1"],"France — Ligue 2":["ligue 2"],
+      "Portugal — Liga Portugal Betclic":["primeira liga","liga portugal","liga portugal betclic"],
+      "Germany — Bundesliga":["bundesliga"],"Germany — Bundesliga 2":["2 bundesliga","bundesliga 2"],
+      "Italy — Serie A":["serie a"],"Italy — Serie B":["serie b"],
+      "Netherlands — Eredivisie":["eredivisie"],"Belgium — Pro League":["pro league","jupiler"],
+      "Turkey — Süper Lig":["super lig","super lig"],"Greece — Super League":["super league greece","greek super league"],
+      "Brazil — Série A (Top Division)":["serie a","brasileirao"],
+      "Argentina — Primera División":["primera division argentina","liga profesional","primera division"],
+      "USA — Major League Soccer":["major league soccer","mls"],"Mexico — Liga MX":["liga mx"],
+      "Uruguay — Primera División":["primera division uruguay","uruguay primera division"],
+      "Puerto Rico — Liga Puerto Rico":["liga puerto rico"],"Venezuela — Primera División":["primera division venezuela","liga futve"],
+      "Chile — Primera División":["primera division chile","primera division"],
+      "Colombia — Primera A":["primera a","liga betplay","categoria primera a"],
+      "China — Super League":["chinese super league","super league china"]}
+    keys=[]
+    for name in selected_names: keys.extend(text_key(x) for x in [name]+aliases.get(name,[]))
+    keys=[k for k in keys if k]
+    def ok(r):
+        label=text_key(str(r.get("league","")))
+        return bool(label) and any(k in label or label in k for k in keys if len(k)>=5)
+    return frame[frame.apply(ok,axis=1)].copy().reset_index(drop=True)
+
+def merge_source_records(frames):
+    """Merge duplicate fixture records by completeness, then stable source priority."""
+    frames=[f for f in frames if f is not None and not f.empty]
+    if not frames:return empty_matches()
+    x=pd.concat(frames,ignore_index=True,sort=False)
+    x=normalize(x)
+    def key(r): return f"{r.match_date}|{text_key(r.home_team)}|{text_key(r.away_team)}"
+    x["_key"]=x.apply(key,axis=1)
+    def quality(r):
+        q=sum(bool(str(r.get(c,"") or "").strip()) for c in ["match_id","country","league","kickoff"])
+        q+=3*int(pd.notna(r.home_goals) and pd.notna(r.away_goals))
+        q+=2*int(all(pd.notna(r.get(c)) for c in ["odds_home","odds_draw","odds_away"]))
+        q+=int(sum(pd.notna(r.get(c)) for c in ["ht_home_goals","ht_away_goals"])==2)
+        return q
+    x["_q"]=x.apply(quality,axis=1)
+    x["_p"]=x.source.map({"football-data.org":4,"OpenLigaDB (ODbL)":3,"OpenLigaDB":3,"OpenFootball CC0":2,"Mackolik":1}).fillna(0)
+    x=x.sort_values(["_key","_q","_p"],ascending=[True,False,False])
+    return x.drop_duplicates("_key",keep="first").drop(columns=["_key","_q","_p"]).reset_index(drop=True)
+
 # --------------------------- histories / features --------------------------
 
 def result_code(h,a):
@@ -255,20 +326,19 @@ def build_history(*frames):
         x=x[pd.to_numeric(x.home_goals,errors="coerce").notna() & pd.to_numeric(x.away_goals,errors="coerce").notna()].copy()
         if not x.empty: valid.append(x)
     if not valid: return empty_matches()
-    h=pd.concat(valid,ignore_index=True,sort=False)
+    h=merge_source_records(valid)
     h["date_dt"]=pd.to_datetime(h.match_date,errors="coerce")
-    h=h.dropna(subset=["date_dt"]).sort_values("date_dt")
-    h["key"]=h.apply(lambda r:f"{r.match_date}|{r.home_team.casefold()}|{r.away_team.casefold()}",axis=1)
-    return h.drop_duplicates("key",keep="last").drop(columns=["key"])
+    return h.dropna(subset=["date_dt"]).sort_values("date_dt").reset_index(drop=True)
 
 def team_form(history,team,before,n=8):
     if history.empty:return None
     cut=pd.to_datetime(before,errors="coerce")
-    x=history[(history.date_dt<cut)&((history.home_team==team)|(history.away_team==team))].tail(n)
+    tk=text_key(team)
+    x=history[(history.date_dt<cut)&((history.home_team.map(text_key)==tk)|(history.away_team.map(text_key)==tk))].tail(n)
     if x.empty:return None
     pts=gf=ga=w=d=l=0
     for _,r in x.iterrows():
-        is_home=r.home_team==team
+        is_home=text_key(r.home_team)==tk
         f=float(r.home_goals if is_home else r.away_goals)
         a=float(r.away_goals if is_home else r.home_goals)
         gf+=f;ga+=a
@@ -281,14 +351,15 @@ def team_form(history,team,before,n=8):
 def h2h_form(history,home,away,before,n=10):
     if history.empty:return None
     cut=pd.to_datetime(before,errors="coerce")
-    x=history[(history.date_dt<cut)&(((history.home_team==home)&(history.away_team==away))|
-      ((history.home_team==away)&(history.away_team==home)))].tail(n)
+    hk,ak=text_key(home),text_key(away)
+    x=history[(history.date_dt<cut)&(((history.home_team.map(text_key)==hk)&(history.away_team.map(text_key)==ak))|
+      ((history.home_team.map(text_key)==ak)&(history.away_team.map(text_key)==hk)))].tail(n)
     if x.empty:return None
     hw=dr=aw=0
     for _,r in x.iterrows():
         c=result_code(r.home_goals,r.away_goals)
         if c=="X":dr+=1
-        elif (c=="1" and r.home_team==home) or (c=="2" and r.away_team==home):hw+=1
+        elif (c=="1" and text_key(r.home_team)==hk) or (c=="2" and text_key(r.away_team)==hk):hw+=1
         else:aw+=1
     return {"games":len(x),"home_team_wins":hw,"draws":dr,"away_team_wins":aw}
 
@@ -296,7 +367,7 @@ def poisson_pmf(lam,k):
     lam=max(float(lam),0.01)
     return math.exp(-lam)*lam**k/math.factorial(k)
 
-def score_matrix(lh,la,max_goals=8):
+def score_matrix(lh,la,max_goals=12):
     ph=np.array([poisson_pmf(lh,k) for k in range(max_goals+1)])
     pa=np.array([poisson_pmf(la,k) for k in range(max_goals+1)])
     mat=np.outer(ph,pa)
@@ -305,7 +376,7 @@ def score_matrix(lh,la,max_goals=8):
 def derive_lambdas(match,history):
     home=team_form(history,match.home_team,match.match_date)
     away=team_form(history,match.away_team,match.match_date)
-    league=history[(history.league==match.league)&(history.date_dt<pd.to_datetime(match.match_date))] if not history.empty else history
+    league=history[(history.league.map(text_key)==text_key(match.league))&(history.date_dt<pd.to_datetime(match.match_date))] if not history.empty else history
     prior=history[history.date_dt<pd.to_datetime(match.match_date)] if not history.empty else history
     base_h=float(league.home_goals.mean()) if len(league)>=25 else (float(prior.home_goals.mean()) if len(prior)>=40 else 1.42)
     base_a=float(league.away_goals.mean()) if len(league)>=25 else (float(prior.away_goals.mean()) if len(prior)>=40 else 1.12)
@@ -336,6 +407,13 @@ def poisson_tail_over(lam,line):
 
 def calc_prediction(match,history):
     lh,la,hf,af,h2h,bh,ba=derive_lambdas(match,history)
+    prior_n=len(history[history.date_dt<pd.to_datetime(match.match_date)]) if not history.empty else 0
+    if not hf and not af and prior_n<40:
+        return {"probs":np.array([np.nan,np.nan,np.nan]),"p1":np.nan,"px":np.nan,"p2":np.nan,
+          "xgh":np.nan,"xga":np.nan,"form_home":hf,"form_away":af,"h2h":h2h,
+          "over15":np.nan,"under15":np.nan,"over25":np.nan,"under25":np.nan,
+          "over35":np.nan,"under35":np.nan,"quality":f"INSUFFICIENT HISTORY — no team form and only {prior_n} prior results",
+          "market_used":False,"eligible":False}
     mat=score_matrix(lh,la)
     p1,px,p2=market_probabilities(mat)
     odds=np.array([match.odds_home,match.odds_draw,match.odds_away],dtype=float)
@@ -359,7 +437,7 @@ def calc_prediction(match,history):
       "xgh":lh,"xga":la,"form_home":hf,"form_away":af,"h2h":h2h,
       "over15":over15,"under15":1-over15,"over25":over25,"under25":1-over25,
       "over35":over35,"under35":1-over35,"quality":", ".join(quality) or "baseline only",
-      "market_used":bool(np.isfinite(odds).all() and (odds>1).all())}
+      "market_used":bool(np.isfinite(odds).all() and (odds>1).all()),"eligible":True}
 
 # ------------------------------- calibration -------------------------------
 
@@ -408,7 +486,7 @@ def archive_refresh(archive,results):
     x=archive.copy();r=normalize(results)
     for i,row in x.iterrows():
         hit=r[r.match_id.astype(str).eq(str(row.match_id))] if str(row.match_id) not in ("","nan") else r.iloc[0:0]
-        if hit.empty:hit=r[(r.match_date==str(row.match_date))&(r.home_team==row.home_team)&(r.away_team==row.away_team)]
+        if hit.empty:hit=r[(r.match_date==str(row.match_date))&(r.home_team.map(text_key)==text_key(row.home_team))&(r.away_team.map(text_key)==text_key(row.away_team))]
         if not hit.empty:
             z=hit.iloc[-1]
             if pd.notna(z.home_goals) and pd.notna(z.away_goals):
@@ -470,10 +548,11 @@ def diagnostic(source,status,detail):
 
 with scan_tab:
     st.subheader("Worldwide fixture scan")
-    st.caption("Automatic source discovery: the app checks enabled providers, compares overlapping records, and selects the most complete fixture data before calculating predictions. Mackolik is an additional fallback, not the primary source. The 23 leagues below are selectable; actual fixture availability depends on each provider's coverage for the chosen season.")
+    st.caption("Automatic source discovery: the app checks enabled providers, compares overlapping records, and selects the most complete fixture data before calculating predictions. Mackolik is an additional fallback, not the primary source. The selected competitions are strictly filtered. Historical OpenFootball seasons are loaded automatically; fixtures without sufficient prior history are marked unavailable instead of receiving identical default forecasts.")
     d1,d2,d3=st.columns(3)
     scan_day=d1.date_input("Match date",date.today())
-    open_season=d2.selectbox("OpenFootball season",["2026-27","2025-26","2024-25","2023-24"])
+    open_season=d2.selectbox("Current OpenFootball season",["2026-27","2025-26","2024-25","2023-24"])
+    history_seasons=["2025-26","2024-25","2023-24","2022-23"]
     competition_codes={
       "England — Premier League":"en.1",
       "England — Championship":"en.2",
@@ -511,58 +590,53 @@ with scan_tab:
       list(competition_codes.keys()),default=list(competition_codes.keys()))
     comp_codes=[competition_codes[name] for name in selected_leagues]
     if st.button("Fetch selected free sources",type="primary"):
-        fetched=[];day=scan_day.isoformat()
+        fetched=[];history_frames=[];day=scan_day.isoformat()
         bar=st.progress(0);status=st.empty();tasks=[]
-        # Check every enabled provider. Mackolik is deliberately last and is not
-        # treated as the default or authoritative source.
-        if source_openfootball:tasks.extend(["OpenFootball:"+c for c in comp_codes])
-        if source_openliga:tasks.append("OpenLigaDB")
-        if source_fdorg and fd_token:tasks.append("football-data.org")
-        if source_mack:tasks.append("Mackolik")
+        if source_openfootball: tasks.extend(["OF:"+c for c in comp_codes])
+        if source_openliga: tasks.append("OpenLigaDB")
+        if source_fdorg and fd_token: tasks.append("football-data.org")
+        if source_mack: tasks.append("Mackolik")
+        total=max(len(tasks),1)
         for ix,task in enumerate(tasks):
             try:
-                if task=="Mackolik":
-                    status.write("Fetching Mackolik fixtures…");df=fetch_mackolik(day)
-                elif task.startswith("OpenFootball:"):
-                    code=task.split(":",1)[1];status.write(f"Fetching OpenFootball {code}…")
+                if task.startswith("OF:"):
+                    code=task.split(":",1)[1];status.write(f"Fetching OpenFootball fixtures and historical results for {code}…")
                     allrows=fetch_openfootball(code,open_season)
-                    df=allrows[allrows.match_date==day].copy()
                     code_to_name={v:k for k,v in competition_codes.items()}
-                    df["league"]=code_to_name.get(code,code)
+                    allrows["league"]=code_to_name.get(code,code)
+                    todays=allrows[allrows.match_date==day].copy();fetched.append(todays)
+                    historical_count=0;errs=[]
+                    if not todays.empty:
+                        history_frames.append(allrows)
+                        hrows,errs=fetch_openfootball_history(code,history_seasons)
+                        if not hrows.empty:
+                            hrows["league"]=code_to_name.get(code,code);history_frames.append(hrows)
+                            historical_count=len(hrows)
+                    diagnostic(task,"OK",f"fixtures {len(todays)}; historical completed rows {historical_count}; errors {errs[:2]}")
+                elif task=="Mackolik":
+                    status.write("Fetching Mackolik additional fixtures…");df=fetch_mackolik(day)
+                    # Mackolik uses opaque competition codes in many rows. Reject those
+                    # rather than leaking unrelated leagues into selected competition results.
+                    df=selected_competition_filter(df,selected_leagues)
+                    fetched.append(df);diagnostic(task,"OK",f"{len(df)} rows after strict selected-league filter")
                 elif task=="OpenLigaDB":
                     status.write("Fetching OpenLigaDB…");df=fetch_openligadb(day)
+                    df=selected_competition_filter(df,selected_leagues);fetched.append(df)
+                    diagnostic(task,"OK",f"{len(df)} selected rows")
                 else:
                     status.write("Fetching football-data.org…");df=fetch_football_data_org(day,fd_token)
-                fetched.append(df);diagnostic(task,"OK",f"{len(df)} rows")
+                    df=selected_competition_filter(df,selected_leagues);fetched.append(df)
+                    diagnostic(task,"OK",f"{len(df)} selected rows")
             except Exception as e:
                 diagnostic(task,"ERROR",e);st.warning(f"{task}: {e}")
-            bar.progress((ix+1)/max(len(tasks),1))
+            bar.progress((ix+1)/total)
+        if history_frames:
+            st.session_state.history=build_history(st.session_state.history,*history_frames)
         if fetched:
-            combined=normalize(pd.concat(fetched,ignore_index=True,sort=False))
-            # Resolve duplicate fixtures by record completeness, not fetch order.
-            if not combined.empty:
-                def record_quality(r):
-                    fields=["match_id","country","league","kickoff"]
-                    score=sum(bool(str(r.get(k,"") or "").strip()) for k in fields)
-                    score += 3*int(pd.notna(r.get("home_goals")) and pd.notna(r.get("away_goals")))
-                    score += 2*int(all(pd.notna(r.get(k)) for k in ["odds_home","odds_draw","odds_away"]))
-                    return score
-                combined["_quality"]=combined.apply(record_quality,axis=1)
-                combined["_source_priority"]=combined.source.map({
-                    "football-data.org":4,"OpenLigaDB":3,"OpenFootball CC0":2,
-                    "Mackolik":1
-                }).fillna(0)
-                combined["_key"]=combined.apply(
-                    lambda r:f"{r.match_date}|{r.home_team.casefold()}|{r.away_team.casefold()}",axis=1)
-                combined=combined.sort_values(
-                    ["_key","_quality","_source_priority"],ascending=[True,False,False])
-                allf=combined.drop_duplicates("_key",keep="first").drop(
-                    columns=["_quality","_source_priority","_key"]).reset_index(drop=True)
-            else:
-                allf=empty_matches()
+            allf=merge_source_records(fetched)
             st.session_state.fixtures=allf
-            st.success(f"Automatically checked {len(fetched)} source feeds and selected {len(allf)} unique fixtures/results using record completeness and source quality.")
-        else:st.warning("No source returned data. Check Source Diagnostics or import a fixture CSV.")
+            st.success(f"Checked {len(tasks)} feeds. Selected {len(allf)} fixtures; loaded {len(st.session_state.history)} completed historical results from enabled sources.")
+        else:st.warning("No selected source returned fixtures. Check Source Diagnostics or import licensed historical results.")
     fixtures=normalize(st.session_state.fixtures)
     if not fixtures.empty:
         f1,f2=st.columns(2)
@@ -571,7 +645,7 @@ with scan_tab:
         view=fixtures.copy()
         if league_q:view=view[view.league.str.contains(league_q,case=False,na=False)]
         if country_q:view=view[view.country.str.contains(country_q,case=False,na=False)]
-        hist=build_history(st.session_state.history,fixtures)
+        hist=build_history(st.session_state.history)
         output=[]
         for _,m in view.iterrows():
             p=calc_prediction(m,hist);cal,note=calibrate(p["probs"],st.session_state.archive,m.match_date)
@@ -588,11 +662,13 @@ with scan_tab:
         if st.button("Archive all visible predictions"):
             old=st.session_state.archive.copy();new=[]
             for _,m in view.iterrows():
-                p=calc_prediction(m,hist);cal,note=calibrate(p["probs"],old,m.match_date)
+                p=calc_prediction(m,hist)
+                if not p.get("eligible",False): continue
+                cal,note=calibrate(p["probs"],old,m.match_date)
                 new.append(archive_row(m,p,cal,p["quality"]+" | "+note))
-            combined=pd.concat([old,pd.DataFrame(new)],ignore_index=True)
-            st.session_state.archive=combined.drop_duplicates("prediction_id",keep="first").reindex(columns=ARCHIVE_COLS)
-            st.success(f"Saved {len(new)} predictions; repeated IDs ignored.")
+            if new:
+                st.session_state.archive=pd.concat([old,pd.DataFrame(new)],ignore_index=True).drop_duplicates("prediction_id",keep="first").reindex(columns=ARCHIVE_COLS)
+            st.success(f"Saved {len(new)} eligible predictions. Fixtures without adequate history were not archived.")
     else:
         st.info("Fetch a date above, or import a fixture file in Data Explorer.")
 
@@ -603,30 +679,32 @@ with analysis_tab:
     else:
         opts=[f'{r.home_team} vs {r.away_team} · {r.league} · {r.match_date}' for _,r in fixtures.iterrows()]
         idx=st.selectbox("Select fixture",range(len(opts)),format_func=lambda i:opts[i])
-        m=fixtures.iloc[idx];hist=build_history(st.session_state.history,fixtures);p=calc_prediction(m,hist)
-        cal,cal_note=calibrate(p["probs"],st.session_state.archive,m.match_date)
-        c=st.columns(3)
-        c[0].metric("Home win",f"{cal[0]*100:.1f}%");c[1].metric("Draw",f"{cal[1]*100:.1f}%");c[2].metric("Away win",f"{cal[2]*100:.1f}%")
-        st.write(f"**Expected goals:** {m.home_team} {p['xgh']:.2f} – {p['xga']:.2f} {m.away_team}")
-        st.caption(cal_note+" · "+p["quality"])
-        st.markdown("#### Full-time result — 1X2")
-        st.write({"Home win (1)":p["p1"],"Draw (X)":p["px"],"Away win (2)":p["p2"]})
-        st.markdown("#### Full-time total goals — Over / Under")
-        st.write({"Over 1.5":p["over15"],"Under 1.5":p["under15"],
-                  "Over 2.5":p["over25"],"Under 2.5":p["under25"],
-                  "Over 3.5":p["over35"],"Under 3.5":p["under35"]})
-        a,b=st.columns(2)
-        with a:
-            st.markdown(f"**{m.home_team} recent form**");st.json(p["form_home"] or {"status":"Insufficient history"})
-            st.markdown(f"**{m.away_team} recent form**");st.json(p["form_away"] or {"status":"Insufficient history"})
-        with b:
-            st.markdown("**Head-to-head**");st.json(p["h2h"] or {"status":"No prior H2H rows"})
-            st.markdown("**Available 1X2 odds**");st.write({"1":m.odds_home,"X":m.odds_draw,"2":m.odds_away})
-        if st.button("Archive this prediction"):
-            row=archive_row(m,p,cal,p["quality"]+" | "+cal_note)
-            st.session_state.archive=pd.concat([st.session_state.archive,pd.DataFrame([row])],ignore_index=True).drop_duplicates("prediction_id",keep="first")
-            st.success("Prediction archived.")
-
+        m=fixtures.iloc[idx];hist=build_history(st.session_state.history);p=calc_prediction(m,hist)
+        if not p.get("eligible",False):
+            st.warning(p["quality"]+". Import or fetch completed results for this competition before using a model forecast.")
+        else:
+            cal,cal_note=calibrate(p["probs"],st.session_state.archive,m.match_date)
+            c=st.columns(3)
+            c[0].metric("Home win",f"{cal[0]*100:.1f}%");c[1].metric("Draw",f"{cal[1]*100:.1f}%");c[2].metric("Away win",f"{cal[2]*100:.1f}%")
+            st.write(f"**Expected goals:** {m.home_team} {p['xgh']:.2f} – {p['xga']:.2f} {m.away_team}")
+            st.caption(cal_note+" · "+p["quality"])
+            st.markdown("#### Full-time result — 1X2")
+            st.write({"Home win (1)":p["p1"],"Draw (X)":p["px"],"Away win (2)":p["p2"]})
+            st.markdown("#### Full-time total goals — Over / Under")
+            st.write({"Over 1.5":p["over15"],"Under 1.5":p["under15"],
+                      "Over 2.5":p["over25"],"Under 2.5":p["under25"],
+                      "Over 3.5":p["over35"],"Under 3.5":p["under35"]})
+            a,b=st.columns(2)
+            with a:
+                st.markdown(f"**{m.home_team} recent form**");st.json(p["form_home"] or {"status":"Insufficient history"})
+                st.markdown(f"**{m.away_team} recent form**");st.json(p["form_away"] or {"status":"Insufficient history"})
+            with b:
+                st.markdown("**Head-to-head**");st.json(p["h2h"] or {"status":"No prior H2H rows"})
+                st.markdown("**Available 1X2 odds**");st.write({"1":m.odds_home,"X":m.odds_draw,"2":m.odds_away})
+            if st.button("Archive this prediction"):
+                row=archive_row(m,p,cal,p["quality"]+" | "+cal_note)
+                st.session_state.archive=pd.concat([st.session_state.archive,pd.DataFrame([row])],ignore_index=True).drop_duplicates("prediction_id",keep="first")
+                st.success("Prediction archived.")
 with archive_tab:
     st.subheader("Prospective prediction archive")
     a=st.session_state.archive.copy()
