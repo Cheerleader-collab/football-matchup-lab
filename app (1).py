@@ -9,10 +9,9 @@ st.title("⚽ Football Matchup Lab V9")
 st.caption("Research and paper tracking only. Historical odds may not have been available at prediction time.")
 
 
-CODES = {
-   leagues = st.sidebar.multiselect(
+leagues = st.sidebar.multiselect(
     "Leagues",
-    list(CODES),
+    options=list(CODES.keys()),
     default=["Premier League"]
 ),
     "Championship": "E1",
