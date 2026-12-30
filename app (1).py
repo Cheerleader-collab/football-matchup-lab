@@ -9,11 +9,9 @@ st.title("⚽ Football Matchup Lab V9")
 st.caption("Research and paper tracking only. Historical odds may not have been available at prediction time.")
 
 
-leagues = st.sidebar.multiselect(
-    "Leagues",
-    options=list(CODES.keys()),
-    default=["Premier League"]
-),
+CODES = {
+    # England
+    "Premier League": "E0",
     "Championship": "E1",
     "League One": "E2",
     "League Two": "E3",
@@ -182,7 +180,11 @@ def paired_ci(d, method, reps):
     return float(a["diff"].mean()), *np.quantile(vals,[.025,.975])
 
 st.sidebar.header("Historical data")
-leagues=CODES,list(CODES),default=["Premier League"])
+leagues = st.sidebar.multiselect(
+    "Leagues",
+    options=list(CODES.keys()),
+    default=["Premier League"]
+)
 seasons=st.sidebar.multiselect("Seasons",["2223","2324","2425","2526","2627"],default=["2223","2324","2425","2526","2627"])
 book=st.sidebar.selectbox("Bookmaker",["Bet365","Pinnacle"])
 weight=st.sidebar.slider("Market weight",0.,1.,.5,.05)
