@@ -38,7 +38,7 @@ import requests
 import streamlit as st
 
 APP_TITLE = "Football Matchup Lab"
-MODEL_VERSION = "F9-fetch-routes-season-fallback-diagnostics"
+MODEL_VERSION = "F10-fast-cache-parallel-fallback"
 MACKOLIK_PROGRAM = "https://arsiv.mackolik.com/Program/Program.aspx?st=1"
 MACKOLIK_FEED = "https://vd.mackolik.com/livedata"
 OPENFOOTBALL_RAW = "https://raw.githubusercontent.com/openfootball/football.json/master"
@@ -75,7 +75,7 @@ def http_session():
                       "Accept":"application/json,text/plain,*/*"})
     return s
 
-def get_json(url, params=None, headers=None, timeout=22):
+def get_json(url, params=None, headers=None, timeout=10):
     s=http_session()
     if headers: s.headers.update(headers)
     r=s.get(url,params=params,timeout=timeout)
@@ -295,29 +295,37 @@ def fetch_football_data_org(day_iso,token):
 
 
 @st.cache_data(ttl=3600,show_spinner=False)
+@st.cache_data(ttl=21600,show_spinner=False)
 def fetch_openfootball_history(code, seasons):
-    frames=[]; errors=[]
-    for season in seasons:
-        try:
-            actual_season=openfootball_season_for_code(code,season)
-            frame=fetch_openfootball(code,actual_season)
-            if frame.empty:
-                errors.append(f"{season}: dataset returned no matches")
-                continue
-            frame=normalize(frame,"OpenFootball CC0")
-            frame=frame[pd.to_numeric(frame.home_goals,errors="coerce").notna() &
-                        pd.to_numeric(frame.away_goals,errors="coerce").notna()].copy()
-            if frame.empty:
-                errors.append(f"{season}: no completed score records")
-            else:
-                frame["history_season"]=season
-                frames.append(frame)
-        except Exception as exc:
-            errors.append(f"{season}: {str(exc)[:120]}")
-    if not frames: return empty_matches(), errors
+    """Fetch season files concurrently and cache the merged completed results."""
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    def load_one(season):
+        actual_season=openfootball_season_for_code(code,season)
+        frame=fetch_openfootball(code,actual_season)
+        if frame.empty:
+            return season, empty_matches(), "dataset returned no matches"
+        frame=normalize(frame,"OpenFootball CC0")
+        frame=frame[pd.to_numeric(frame.home_goals,errors="coerce").notna() &
+                    pd.to_numeric(frame.away_goals,errors="coerce").notna()].copy()
+        if frame.empty:
+            return season, empty_matches(), "no completed score records"
+        frame["history_season"]=season
+        return season,frame,""
+    frames=[];errors=[]
+    with ThreadPoolExecutor(max_workers=min(4,max(1,len(seasons)))) as pool:
+        futures={pool.submit(load_one,season):season for season in seasons}
+        for future in as_completed(futures):
+            season=futures[future]
+            try:
+                _,frame,error=future.result()
+                if not frame.empty: frames.append(frame)
+                if error: errors.append(f"{season}: {error}")
+            except Exception as exc:
+                errors.append(f"{season}: {str(exc)[:120]}")
+    if not frames:return empty_matches(),sorted(errors)
     result=pd.concat(frames,ignore_index=True,sort=False)
     result=result.drop_duplicates(subset=["match_date","home_team","away_team"])
-    return result, errors
+    return result,sorted(errors)
 
 def text_key(value):
     import unicodedata
@@ -718,14 +726,19 @@ with scan_tab:
         st.session_state.fixtures=empty_matches()
         fetched=[];history_frames=[];day=scan_day.isoformat()
         bar=st.progress(0);status=st.empty();tasks=[]
+        scan_started=time.monotonic()
+        task_timings=[]
         if source_openfootball: tasks.extend(["OF:"+c for c in comp_codes])
         if source_openliga: tasks.append("OpenLigaDB")
         if source_fdorg and fd_token: tasks.append("football-data.org")
-        if source_mack: tasks.append("Mackolik")
+        # Mackolik is only used when OpenFootball is disabled; it must not
+        # delay scans where the primary competition feed is available.
+        if source_mack and not source_openfootball: tasks.append("Mackolik")
         total=max(len(tasks),1)
         if not tasks:
             st.warning("No data sources are enabled. Enable at least one source in the sidebar.")
         for ix,task in enumerate(tasks):
+            task_started=time.monotonic()
             try:
                 if task.startswith("OF:"):
                     code=task.split(":",1)[1];status.write(f"Fetching OpenFootball fixtures and historical results for {code}…")
@@ -781,7 +794,12 @@ with scan_tab:
                     st.warning(f"{task}: {e}")
                 # OpenFootball 404s are normal for competitions/seasons not hosted
                 # by this volunteer dataset; details remain in Source Diagnostics.
+            elapsed=time.monotonic()-task_started
+            task_timings.append(f"{task}: {elapsed:.1f}s")
+            diagnostic(task+" timing","INFO",f"{elapsed:.1f} seconds")
             bar.progress((ix+1)/total)
+        diagnostic("Total scan","INFO",
+                   f"{time.monotonic()-scan_started:.1f} seconds; "+"; ".join(task_timings))
         if history_frames:
             st.session_state.history=build_history(st.session_state.history,*history_frames)
         allf=merge_source_records(fetched)
