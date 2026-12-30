@@ -38,7 +38,7 @@ import requests
 import streamlit as st
 
 APP_TITLE = "Football Matchup Lab"
-MODEL_VERSION = "F7-h2h-goals-trends-panel-1X2-goals"
+MODEL_VERSION = "F8-data-parser-archive-backtest-hardening"
 MACKOLIK_PROGRAM = "https://arsiv.mackolik.com/Program/Program.aspx?st=1"
 MACKOLIK_FEED = "https://vd.mackolik.com/livedata"
 OPENFOOTBALL_RAW = "https://raw.githubusercontent.com/openfootball/football.json/master"
@@ -190,24 +190,66 @@ def fetch_mackolik(day_iso):
 
 # ----------------------------- free sources --------------------------------
 
+def _of_team_name(value):
+    """OpenFootball commonly stores team1/team2 as strings; tolerate object variants."""
+    if isinstance(value,str):
+        return value.strip()
+    if isinstance(value,dict):
+        return str(value.get("name") or value.get("team") or value.get("title") or "").strip()
+    return ""
+
+def _of_score_pair(score, key):
+    # Some feeds store the score as [home, away] rather than {"ft": [...]}.
+    if isinstance(score,(list,tuple)) and len(score)>=2:
+        return (num(score[0]),num(score[1])) if key=="ft" else (np.nan,np.nan)
+    if not isinstance(score,dict):
+        return (np.nan,np.nan)
+    value=score.get(key)
+    if isinstance(value,(list,tuple)) and len(value)>=2:
+        return num(value[0]),num(value[1])
+    if isinstance(value,dict):
+        return num(value.get("team1",value.get("home"))),num(value.get("team2",value.get("away")))
+    return score_pair(value)
+
 @st.cache_data(ttl=3600,show_spinner=False)
 def fetch_openfootball(code,season):
     url=f"{OPENFOOTBALL_RAW}/{season}/{code}.json"
     payload=get_json(url)
-    matches=payload.get("matches",[]) if isinstance(payload,dict) else []
+    if not isinstance(payload,dict):
+        raise ValueError(f"OpenFootball returned an unexpected payload for {season}/{code}")
+    matches=payload.get("matches",[])
+    if not isinstance(matches,list):
+        raise ValueError(f"OpenFootball matches field is not a list for {season}/{code}")
     rows=[]
     for m in matches:
-        t1=m.get("team1",{}); t2=m.get("team2",{})
+        if not isinstance(m,dict):
+            continue
         score=m.get("score",{})
-        ft=score.get("ft") if isinstance(score,dict) else None
-        ht=score.get("ht") if isinstance(score,dict) else None
-        hg,ag=score_pair(ft); hh,ha=score_pair(ht)
-        rows.append(dict(match_id=m.get("match_id") or "",match_date=iso_date(m.get("date")),
-          kickoff=m.get("time") or "",country="",league=code,home_team=t1.get("name",""),
-          away_team=t2.get("name",""),home_goals=hg,away_goals=ag,ht_home_goals=hh,
-          ht_away_goals=ha,status="finished" if pd.notna(hg) else "scheduled",
+        hg,ag=_of_score_pair(score,"ft")
+        hh,ha=_of_score_pair(score,"ht")
+        home=_of_team_name(m.get("team1"))
+        away=_of_team_name(m.get("team2"))
+        match_day=iso_date(m.get("date"))
+        if not home or not away or not match_day:
+            continue
+        rows.append(dict(match_id=m.get("match_id") or "",match_date=match_day,
+          kickoff=m.get("time") or "",country="",league=code,home_team=home,
+          away_team=away,home_goals=hg,away_goals=ag,ht_home_goals=hh,
+          ht_away_goals=ha,status="finished" if pd.notna(hg) and pd.notna(ag) else "scheduled",
           source="OpenFootball CC0",source_url=url))
-    return normalize(pd.DataFrame(rows),"OpenFootball CC0")
+    result=normalize(pd.DataFrame(rows),"OpenFootball CC0")
+    if not result.empty:
+        result["league_name"]=str(payload.get("name") or code)
+    return result
+
+def openfootball_season_for_code(code, season):
+    """Map calendar-year competitions to their calendar folders."""
+    calendar_codes={"ar.1","br.1","br.2","cn.1","co.1","mls"}
+    if code in calendar_codes:
+        match=re.match(r"(20\d{2})",str(season))
+        if match:
+            return match.group(1)
+    return str(season)
 
 @st.cache_data(ttl=1800,show_spinner=False)
 def fetch_openligadb(day_iso):
@@ -215,9 +257,9 @@ def fetch_openligadb(day_iso):
     payload=get_json(f"{OPENLIGADB_API}/getmatchdata",{"fromDate":d,"toDate":d})
     rows=[]
     for m in payload if isinstance(payload,list) else []:
-        hg=num((m.get(" matchResults") or [{}])[-1].get("pointsTeam1")) if m.get("matchResults") else np.nan
+        hg=num((m.get("matchResults") or [{}])[-1].get("pointsTeam1")) if m.get("matchResults") else np.nan
         ag=num((m.get("matchResults") or [{}])[-1].get("pointsTeam2")) if m.get("matchResults") else np.nan
-        rows.append(dict(match_id=str(m.get("matchID","")),match_date=iso_date(m.get(" matchDateTimeUTC") or m.get("matchDateTime")),
+        rows.append(dict(match_id=str(m.get("matchID","")),match_date=iso_date(m.get("matchDateTimeUTC") or m.get("matchDateTime")),
           kickoff=str(m.get("matchDateTime",""))[-5:],country="Germany",
           league=(m.get("leagueName") or {}).get("name","") if isinstance(m.get("leagueName"),dict) else str(m.get("leagueName","")),
           home_team=(m.get("team1") or {}).get("teamName",""),away_team=(m.get("team2") or {}).get("teamName",""),
@@ -247,7 +289,8 @@ def fetch_openfootball_history(code, seasons):
     frames=[]; errors=[]
     for season in seasons:
         try:
-            frame=fetch_openfootball(code,season)
+            actual_season=openfootball_season_for_code(code,season)
+            frame=fetch_openfootball(code,actual_season)
             if frame.empty:
                 errors.append(f"{season}: dataset returned no matches")
                 continue
@@ -547,13 +590,22 @@ def archive_refresh(archive,results):
     if archive.empty or results.empty:return archive
     x=archive.copy();r=normalize(results)
     for i,row in x.iterrows():
-        hit=r[r.match_id.astype(str).eq(str(row.match_id))] if str(row.match_id) not in ("","nan") else r.iloc[0:0]
-        if hit.empty:hit=r[(r.match_date==str(row.match_date))&(r.home_team.map(text_key)==text_key(row.home_team))&(r.away_team.map(text_key)==text_key(row.away_team))]
+        hit=r.iloc[0:0]
+        if str(row.match_id) not in ("","nan","None"):
+            hit=r[r.match_id.astype(str).eq(str(row.match_id))]
+        if hit.empty:
+            same=(r.match_date==str(row.match_date))
+            direct=same&(r.home_team.map(text_key)==text_key(row.home_team))&(r.away_team.map(text_key)==text_key(row.away_team))
+            reverse=same&(r.home_team.map(text_key)==text_key(row.away_team))&(r.away_team.map(text_key)==text_key(row.home_team))
+            hit=r[direct|reverse]
         if not hit.empty:
             z=hit.iloc[-1]
             if pd.notna(z.home_goals) and pd.notna(z.away_goals):
-                x.at[i,"actual_home_goals"]=z.home_goals;x.at[i,"actual_away_goals"]=z.away_goals
-                x.at[i,"actual_result"]=result_code(z.home_goals,z.away_goals);x.at[i,"result_status"]="final"
+                reversed_order=(text_key(z.home_team)==text_key(row.away_team) and
+                                text_key(z.away_team)==text_key(row.home_team))
+                hg,ag=(z.away_goals,z.home_goals) if reversed_order else (z.home_goals,z.away_goals)
+                x.at[i,"actual_home_goals"]=hg;x.at[i,"actual_away_goals"]=ag
+                x.at[i,"actual_result"]=result_code(hg,ag);x.at[i,"result_status"]="final"
     return x
 
 def archive_metrics(df):
@@ -639,7 +691,7 @@ with scan_tab:
       "Greece — Super League":"gr.1",
       "Brazil — Série A (Top Division)":"br.1",
       "Argentina — Primera División":"ar.1",
-      "USA — Major League Soccer":"us.1",
+      "USA — Major League Soccer":"mls",
       "Mexico — Liga MX":"mx.1",
       "Uruguay — Primera División":"uy.1",
       "Puerto Rico — Liga Puerto Rico":"pr.1",
@@ -661,17 +713,25 @@ with scan_tab:
         if source_fdorg and fd_token: tasks.append("football-data.org")
         if source_mack: tasks.append("Mackolik")
         total=max(len(tasks),1)
+        if not tasks:
+            st.warning("No data sources are enabled. Enable at least one source in the sidebar.")
         for ix,task in enumerate(tasks):
             try:
                 if task.startswith("OF:"):
                     code=task.split(":",1)[1];status.write(f"Fetching OpenFootball fixtures and historical results for {code}…")
-                    allrows=fetch_openfootball(code,open_season)
+                    actual_open_season=openfootball_season_for_code(code,open_season)
+                    allrows=fetch_openfootball(code,actual_open_season)
                     code_to_name={v:k for k,v in competition_codes.items()}
                     allrows["league"]=code_to_name.get(code,code)
                     todays=allrows[allrows.match_date==day].copy();fetched.append(todays)
                     # Load season history for every selected competition, even when
                     # it has no fixture on the requested date.
-                    history_frames.append(allrows)
+                    completed_current=allrows[
+                        pd.to_numeric(allrows.home_goals,errors="coerce").notna() &
+                        pd.to_numeric(allrows.away_goals,errors="coerce").notna()
+                    ].copy()
+                    if not completed_current.empty:
+                        history_frames.append(completed_current)
                     hrows,errs=fetch_openfootball_history(code,history_seasons)
                     historical_count=0
                     if not hrows.empty:
@@ -681,7 +741,8 @@ with scan_tab:
                     status_text=(f"fixtures {len(todays)}; completed historical rows {historical_count}; "
                                  f"seasons with data {len(set(hrows.get('history_season',[]))) if not hrows.empty else 0}; "
                                  f"dataset issues {errs[:3]}")
-                    diagnostic(task,"OK" if historical_count else "NO HISTORY",status_text)
+                    diagnostic(task,"OK" if historical_count else "NO HISTORY",
+                               f"requested season {actual_open_season}; parsed fixtures {len(allrows)}; "+status_text)
                 elif task=="Mackolik":
                     status.write("Fetching Mackolik additional fixtures…");df=fetch_mackolik(day)
                     # Mackolik uses opaque competition codes in many rows. Reject those
@@ -691,11 +752,11 @@ with scan_tab:
                 elif task=="OpenLigaDB":
                     status.write("Fetching OpenLigaDB…");df=fetch_openligadb(day)
                     df=selected_competition_filter(df,selected_leagues);fetched.append(df)
-                    diagnostic(task,"OK",f"{len(df)} selected rows")
+                    diagnostic(task,"OK" if len(df) else "NO MATCHES",f"{len(df)} selected rows after competition filter")
                 else:
                     status.write("Fetching football-data.org…");df=fetch_football_data_org(day,fd_token)
                     df=selected_competition_filter(df,selected_leagues);fetched.append(df)
-                    diagnostic(task,"OK",f"{len(df)} selected rows")
+                    diagnostic(task,"OK" if len(df) else "NO MATCHES",f"{len(df)} selected rows after competition filter")
             except Exception as e:
                 diagnostic(task,"ERROR",e);st.warning(f"{task}: {e}")
             bar.progress((ix+1)/total)
@@ -893,9 +954,13 @@ with backtest_tab:
         if st.button("Run walk-forward backtest"):
             rows=[];prog=st.progress(0)
             for i,(_,m) in enumerate(bt_data.iterrows()):
-                prior=bt_data[bt_data.dt<m.dt].drop(columns=["dt"],errors="ignore")
+                prior=bt_data[bt_data.dt<m.dt].copy()
                 if len(prior)<min_prior:continue
+                prior["date_dt"]=prior["dt"]
+                prior=prior.drop(columns=["dt"],errors="ignore")
                 pred=calc_prediction(m,prior)
+                if not pred.get("eligible",False) or not np.isfinite(pred["probs"]).all():
+                    continue
                 rows.append({"match_date":m.match_date,"home_team":m.home_team,"away_team":m.away_team,
                   "p1":pred["p1"],"px":pred["px"],"p2":pred["p2"],
                   "actual":result_code(m.home_goals,m.away_goals),"predicted":["1","X","2"][int(np.argmax(pred["probs"]))],
