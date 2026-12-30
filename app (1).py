@@ -893,6 +893,43 @@ with analysis_tab:
             g2.metric("Over 3.5",f"{over35}/{n}",f"{over35/n:.0%}")
             g3.metric("Over 4.5",f"{over45}/{n}",f"{over45/n:.0%}")
             g4.metric("Average total goals",f"{avg:.2f}")
+
+            # Shareable, screenshot-style H2H summary. These are historical
+            # frequencies, not a guarantee or a substitute for the model forecast.
+            if over25/n >= 0.8:
+                h2h_conclusion="The historical meetings strongly favour Over 2.5. Over 3.5 is a higher-risk option."
+                h2h_pick="Over 2.5"
+            elif over25/n >= 0.6:
+                h2h_conclusion="The historical meetings show a moderate Over 2.5 trend. Higher goal lines carry more risk."
+                h2h_pick="Over 2.5 (moderate historical lean)"
+            else:
+                h2h_conclusion="The historical meetings do not show a strong Over 2.5 trend. No goals-market pick is highlighted."
+                h2h_pick="No clear historical goals lean"
+            score_lines=[]
+            for _, past in h2h5.iterrows():
+                hg=int(past.home_goals); ag=int(past.away_goals)
+                score_lines.append(f"{past.home_team} {hg}-{ag} {past.away_team}")
+            share_text=(
+                f"⚽ {m.home_team} – {m.away_team}\n\n"
+                f"In the {n} most recent completed head-to-head meetings, at least 3 goals were scored in {over25}/{n}.\n\n"
+                f"📊 Over 2.5: {over25}/{n} ({over25/n:.0%})\n"
+                f"📊 Over 3.5: {over35}/{n} ({over35/n:.0%})\n"
+                f"📊 Over 4.5: {over45}/{n} ({over45/n:.0%})\n\n"
+                f"📌 Average total goals: {avg:.2f}\n\n"
+                f"{h2h_conclusion}\n\n"
+                f"Historical lean: {h2h_pick}\n\n"
+                f"Recent meetings:\n" + "\n".join(score_lines) +
+                "\n\nHistorical statistics only; not a guarantee."
+            )
+            with st.container(border=True):
+                st.markdown(f"### ⚽ {m.home_team} – {m.away_team}")
+                st.markdown(f"**In the last {n} available meetings, at least 3 goals were scored in {over25}/{n} ({over25/n:.0%}).**")
+                st.markdown(f"📊 **Over 2.5:** {over25}/{n} ({over25/n:.0%})  \n📊 **Over 3.5:** {over35}/{n} ({over35/n:.0%})  \n📊 **Over 4.5:** {over45}/{n} ({over45/n:.0%})")
+                st.markdown(f"📌 **Average total goals:** {avg:.2f}")
+                st.markdown(h2h_conclusion)
+                st.markdown(f"**Historical lean:** {h2h_pick}")
+                st.caption("This shareable summary describes previous meetings; it is not a prediction or guarantee.")
+                st.text_area("Copy-ready H2H post",share_text,height=250,disabled=True,key=f"h2h_share_{idx}")
             display=h2h5[["match_date","home_team","away_team","home_goals","away_goals"]].copy()
             display.columns=["Date","Home","Away","Home goals","Away goals"]
             display["Total goals"]=display["Home goals"]+display["Away goals"]
