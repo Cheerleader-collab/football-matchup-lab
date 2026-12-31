@@ -6,7 +6,7 @@ import urllib.request
 from datetime import datetime
 import streamlit as st
 
-st.set_page_config(page_title="Analiz Odası", page_icon="⚽", layout="centered")
+st.set_page_config(page_title="Analysis Room", page_icon="⚽", layout="centered")
 
 # ==========================================
 # 1. DATA SOURCE CONFIGURATION
@@ -25,8 +25,8 @@ UPCOMING_MATCHES = [
         "away": "Barnet",
         "league_csv": "https://football-data.co.uk",
         "current_odds": {"ms1": 2.83, "ms0": 3.07, "ms2": 1.76, "u25": 1.71, "o25": 1.51},
-        "primary_pick": "2,5 ÜST",
-        "secondary_pick": "3,5 ÜST",
+        "primary_pick": "Over 2.5 Goals",
+        "secondary_pick": "Over 3.5 Goals",
     }
 ]
 
@@ -122,9 +122,9 @@ def calculate_stats(history):
         o45_hits += int(is_45)
         rows.append({
             **r,
-            "res_25": "ÜST" if is_25 else "ALT",
-            "res_35": "ÜST" if is_35 else "ALT",
-            "res_45": "ÜST" if is_45 else "ALT",
+            "res_25": "OVER" if is_25 else "UNDER",
+            "res_35": "OVER" if is_35 else "UNDER",
+            "res_45": "OVER" if is_45 else "UNDER",
         })
 
     return {
@@ -139,8 +139,8 @@ def calculate_stats(history):
 # ==========================================
 # 4. STREAMLIT UI RENDERING
 # ==========================================
-st.title("⚽ Analiz Odası")
-st.caption(f"Son Güncelleme: {datetime.now().strftime('%d.%m.%Y %H:%M')}")
+st.title("⚽ Analysis Room")
+st.caption(f"Last Updated: {datetime.now().strftime('%d %b %Y, %H:%M')}")
 
 of_count = fetch_json_count(SOURCES["openfootball_json"], key="matches")
 liga_count = fetch_json_count(SOURCES["openligadb_api"])
@@ -156,59 +156,58 @@ for match in UPCOMING_MATCHES:
     for idx, r in enumerate(stats["rows"], 1):
         table_data.append({
             "#": idx,
-            "Ev sahibi": r["home"],
-            "Deplasman": r["away"],
-            "MS1": f"{r['ms1']:.2f}",
-            "MS0": f"{r['ms0']:.2f}",
-            "MS2": f"{r['ms2']:.2f}",
-            "2,5 ALT": f"{r['u25']:.2f}",
-            "2,5 ÜST": f"{r['o25']:.2f}",
-            "İY skor": r["ht"],
-            "MS skor": r["ft"],
-            "2,5 ALT/ÜST": r["res_25"],
-            "3,5 ALT/ÜST": r["res_35"],
-            "4,5 ALT/ÜST": r["res_45"],
+            "Home": r["home"],
+            "Away": r["away"],
+            "1": f"{r['ms1']:.2f}",
+            "X": f"{r['ms0']:.2f}",
+            "2": f"{r['ms2']:.2f}",
+            "U 2.5": f"{r['u25']:.2f}",
+            "O 2.5": f"{r['o25']:.2f}",
+            "HT": r["ht"],
+            "FT": r["ft"],
+            "O/U 2.5": r["res_25"],
+            "O/U 3.5": r["res_35"],
+            "O/U 4.5": r["res_45"],
         })
 
     cur = match["current_odds"]
     table_data.append({
         "#": stats["total"] + 1,
-        "Ev sahibi": match["home"].upper(),
-        "Deplasman": match["away"].upper(),
-        "MS1": f"{cur['ms1']:.2f}",
-        "MS0": f"{cur['ms0']:.2f}",
-        "MS2": f"{cur['ms2']:.2f}",
-        "2,5 ALT": f"{cur['u25']:.2f}",
-        "2,5 ÜST": f"{cur['o25']:.2f}",
-        "İY skor": "-",
-        "MS skor": "-",
-        "2,5 ALT/ÜST": "-",
-        "3,5 ALT/ÜST": "-",
-        "4,5 ALT/ÜST": "-",
+        "Home": match["home"].upper(),
+        "Away": match["away"].upper(),
+        "1": f"{cur['ms1']:.2f}",
+        "X": f"{cur['ms0']:.2f}",
+        "2": f"{cur['ms2']:.2f}",
+        "U 2.5": f"{cur['u25']:.2f}",
+        "O 2.5": f"{cur['o25']:.2f}",
+        "HT": "-",
+        "FT": "-",
+        "O/U 2.5": "-",
+        "O/U 3.5": "-",
+        "O/U 4.5": "-",
     })
 
     st.dataframe(table_data, use_container_width=True, hide_index=True)
 
-    avg_str = f"{stats['avg']:.2f}".replace(".", ",")
-    st.subheader(f"⚽ {match['home'].upper()} - {match['away'].upper()}")
-    st.write(f"Geçmişteki {stats['total']} eşleşmenin {stats['o25'][0]} tanesinde en az 3 gol atılmış.")
+    st.subheader(f"⚽ {match['home'].upper()} vs {match['away'].upper()}")
+    st.write(f"At least 3 goals were scored in **{stats['o25'][0]} out of {stats['total']}** past matchups with similar odds.")
     st.markdown(f"""
-- 📊 **2,5 ÜST:** {stats['o25'][0]}/{stats['total']} (%{stats['o25'][1]})
-- 📊 **3,5 ÜST:** {stats['o35'][0]}/{stats['total']} (%{stats['o35'][1]})
-- 📊 **4,5 ÜST:** {stats['o45'][0]}/{stats['total']} (%{stats['o45'][1]})
+- 📊 **Over 2.5 Goals:** {stats['o25'][0]}/{stats['total']} ({stats['o25'][1]}%)
+- 📊 **Over 3.5 Goals:** {stats['o35'][0]}/{stats['total']} ({stats['o35'][1]}%)
+- 📊 **Over 4.5 Goals:** {stats['o45'][0]}/{stats['total']} ({stats['o45'][1]}%)
     """)
-    st.write(f"📌 **Gol ortalaması:** {avg_str}")
+    st.write(f"📌 **Goal average:** {stats['avg']:.2f}")
     st.info(
-        f"Bu karşılaşmada öncelikli beklentimiz **{match['primary_pick']}**. "
-        f"**{match['secondary_pick']}** seçeneği ise daha riskli olmakla birlikte değerlendirilebilir."
+        f"Our primary selection for this match is **{match['primary_pick']}**. "
+        f"**{match['secondary_pick']}** is higher risk, but also worth considering."
     )
 
 st.divider()
 st.caption(
-    f"**Veri Kaynakları:** [Football-Data.co.uk](https://football-data.co.uk) • "
-    f"[football-data.org](https://football-data.org) ({fd_org_count} maç) • "
-    f"[OpenLigaDB](https://openligadb.de) ({liga_count} maç) • "
-    f"[OpenFootball](https://github.com) ({of_count} maç) • "
+    f"**Data Sources:** [Football-Data.co.uk](https://football-data.co.uk) • "
+    f"[football-data.org](https://football-data.org) ({fd_org_count} matches) • "
+    f"[OpenLigaDB](https://openligadb.de) ({liga_count} matches) • "
+    f"[OpenFootball](https://github.com) ({of_count} matches) • "
     f"[StatsBomb](https://github.com) • "
     f"[Mackolik](https://mackolik.com)"
 )
