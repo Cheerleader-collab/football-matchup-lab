@@ -4,6 +4,7 @@ import json
 import math
 import os
 import re
+import random
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, datetime, timedelta
@@ -999,6 +1000,197 @@ def walk_forward_draw_backtest(matches, min_train=40, max_goals=8):
             "observed_draw_pct": observed * 100, "predicted_draw_pct": mean_predicted * 100,
             "bins": bins, "leagues": league_rows}
 
+
+def _parse_match_date(raw):
+    raw = str(raw or "").strip()
+    for fmt in ("%d/%m/%y", "%d/%m/%Y", "%Y-%m-%d", "%Y%m%d"):
+        try:
+            return datetime.strptime(raw, fmt).date()
+        except ValueError:
+            continue
+    return None
+
+
+def walk_forward_full_model_backtest(matches, min_train=40):
+    """Backtest the full odds-free 1X2 blend with strict chronological updates.
+
+    All matches on the same date are predicted before any result from that date
+    updates team histories. League histories are kept separate.
+    """
+    valid = []
+    for row in matches:
+        try:
+            parsed = _parse_match_date(row.get("date"))
+            hg, ag = map(int, str(row.get("ft", "")).split("-"))
+            if parsed and row.get("home") and row.get("away"):
+                valid.append((parsed, row, hg, ag))
+        except (TypeError, ValueError):
+            continue
+    if len(valid) <= min_train:
+        return None
+    valid.sort(key=lambda item: item[0])
+
+    def new_stats():
+        return {"hp": 0, "ap": 0, "hgf": 0, "hga": 0, "agf": 0, "aga": 0,
+                "pts": 0, "p": 0, "hpts": 0, "apts": 0, "elo": 1500.0, "form": []}
+
+    history, h2h, scored = {}, {}, []
+    idx = 0
+    while idx < len(valid):
+        day = valid[idx][0]
+        batch = []
+        while idx < len(valid) and valid[idx][0] == day:
+            batch.append(valid[idx]); idx += 1
+        day_predictions = []
+        for _, row, hg, ag in batch:
+            league, home, away = str(row.get("league", "Unknown league")), row["home"], row["away"]
+            hs = history.get((league, home), new_stats())
+            aws = history.get((league, away), new_stats())
+            hn, an = hs["hp"], aws["ap"]
+            h_att0 = hs["hgf"] / hn if hn else 1.40
+            h_def0 = hs["hga"] / hn if hn else 1.15
+            a_att0 = aws["agf"] / an if an else 1.15
+            a_def0 = aws["aga"] / an if an else 1.40
+            hr, ar = hn/(hn+8.0), an/(an+8.0)
+            h_att, h_def = hr*h_att0+(1-hr)*1.40, hr*h_def0+(1-hr)*1.15
+            a_att, a_def = ar*a_att0+(1-ar)*1.15, ar*a_def0+(1-ar)*1.40
+            h_ppg = hs["pts"]/hs["p"] if hs["p"] else 1.35
+            a_ppg = aws["pts"]/aws["p"] if aws["p"] else 1.15
+            h_home_ppg = hs["hpts"]/hn if hn else 1.35
+            a_away_ppg = aws["apts"]/an if an else 1.15
+            feature_diffs = [
+                (.20, (h_att-a_att)/1.15, 1.25, .27),
+                (.20, (a_def-h_def)/1.15, 1.25, .27),
+                (.20, (h_home_ppg-a_away_ppg)/1.5, 1.45, .27),
+                (.15, (hs["elo"]-aws["elo"])/400.0, 1.35, .27),
+                (.05, (h_ppg-a_ppg)/2.0, 1.25, .27),
+            ]
+            factors = [(w, _symmetric_1x2_curve(d, scale=sc, base_draw=bd)) for w,d,sc,bd in feature_diffs]
+            hp_form, ap_form = hs["form"][-5:], aws["form"][-5:]
+            if hp_form and ap_form:
+                points = {"W":3,"D":1,"L":0}
+                hform = sum(points[x] for x in hp_form)/len(hp_form)
+                aform = sum(points[x] for x in ap_form)/len(ap_form)
+                factors.append((.15, _symmetric_1x2_curve((hform-aform)/2, scale=1.25, base_draw=.28)))
+            meetings = (h2h.get((league,home,away), []) + h2h.get((league,away,home), []))[-5:]
+            if meetings:
+                hw = dr = aw = 0
+                for mh, ma, gh, ga in meetings:
+                    if gh == ga:
+                        dr += 1
+                    elif mh == home:
+                        hw += 1 if gh > ga else 0
+                        aw += 1 if gh < ga else 0
+                    else:
+                        hw += 1 if gh < ga else 0
+                        aw += 1 if gh > ga else 0
+                den = len(meetings)+3.0
+                factors.append((.05, ((hw+1)/den*100, (dr+1)/den*100, (aw+1)/den*100)))
+            hrow = {"Home GF/G":h_att,"Home GA/G":h_def,"HP":hn}
+            arow = {"Away GF/G":a_att,"Away GA/G":a_def,"AP":an}
+            dc = dixon_coles_1x2(hrow, arow)
+            if dc:
+                factors = [(w*.80, probs) for w,probs in factors]
+                factors.append((.20, (dc["p1"],dc["px"],dc["p2"])))
+            tw = sum(w for w,_ in factors) or 1.0
+            probs = tuple(max(1e-6, sum(w/tw * vals[i] for w,vals in factors)/100.0) for i in range(3))
+            norm = sum(probs)
+            probs = tuple(v/norm for v in probs)
+            actual = 0 if hg>ag else (1 if hg==ag else 2)
+            day_predictions.append((probs, actual, league))
+
+        # Update only after all fixtures on this date have been predicted.
+        for _, row, hg, ag in batch:
+            league, home, away = str(row.get("league", "Unknown league")), row["home"], row["away"]
+            hs = history.setdefault((league,home), new_stats())
+            aws = history.setdefault((league,away), new_stats())
+            rh, ra = hs["elo"], aws["elo"]
+            eh = 1/(1+10**((ra-(rh+55))/400)); ea = 1-eh
+            sh = 1.0 if hg>ag else (.5 if hg==ag else 0.0); sa = 1-sh
+            mult = min(1.5, 1+.15*max(0,abs(hg-ag)-1))
+            hs["elo"] = rh + 20*mult*(sh-eh); aws["elo"] = ra + 20*mult*(sa-ea)
+            hs["hp"] += 1; hs["hgf"] += hg; hs["hga"] += ag
+            aws["ap"] += 1; aws["agf"] += ag; aws["aga"] += hg
+            hs["p"] += 1; aws["p"] += 1
+            if hg>ag:
+                hs["pts"] += 3; hs["hpts"] += 3; hs["form"].append("W"); aws["form"].append("L")
+            elif hg<ag:
+                aws["pts"] += 3; aws["apts"] += 3; hs["form"].append("L"); aws["form"].append("W")
+            else:
+                hs["pts"] += 1; aws["pts"] += 1; hs["hpts"] += 1; aws["apts"] += 1
+                hs["form"].append("D"); aws["form"].append("D")
+            h2h.setdefault((league,home,away), []).append((home,away,hg,ag))
+        scored.extend(day_predictions)
+
+    evaluated = scored[min_train:]
+    if not evaluated:
+        return None
+    n = len(evaluated)
+    correct = sum(max(range(3), key=lambda i: p[i]) == actual for p,actual,_ in evaluated)
+    brier = sum(sum((p[i]-(1.0 if i==actual else 0.0))**2 for i in range(3)) for p,actual,_ in evaluated)/n
+    eps = 1e-12
+    log_loss = -sum(math.log(max(eps,p[actual])) for p,actual,_ in evaluated)/n
+
+    # Three-way random benchmark: one reproducible, uniformly random pick
+    # (Home/Draw/Away) per evaluated match. The theoretical expected accuracy
+    # is 1/3; uniform-probability scoring benchmarks are also reported.
+    rng = random.Random(20261231)
+    random_picks = [rng.randrange(3) for _ in evaluated]
+    random_correct = sum(pick == actual for pick, (_, actual, _) in zip(random_picks, evaluated))
+    random_counts = [random_picks.count(i) for i in range(3)]
+    random_brier_expected = 2.0 / 3.0
+    random_log_loss_expected = math.log(3.0)
+    outcome_rows = []
+    for outcome, label in enumerate(("Home win", "Draw", "Away win")):
+        subset = [(p, actual) for p,actual,_ in evaluated if actual == outcome]
+        predicted = sum(max(range(3), key=lambda i: p[i]) == outcome for p,_,_ in evaluated)
+        outcome_rows.append({"Outcome":label, "Actual matches":len(subset),
+                             "Predicted as most likely":predicted,
+                             "Recall":round(sum(max(range(3),key=lambda i:p[i]) == outcome for p,actual,_ in evaluated if actual==outcome)/len(subset)*100,1) if subset else 0.0})
+    bins=[]
+    for lo,hi in ((0,.4),(.4,.5),(.5,.6),(.6,.7),(.7,1.001)):
+        bucket=[(max(p), actual==max(range(3),key=lambda i:p[i])) for p,actual,_ in evaluated if lo <= max(p) < hi]
+        if bucket:
+            bins.append({"Top probability band":f"{lo:.0%}–{min(hi,1):.0%}","Matches":len(bucket),
+                         "Mean top probability":round(sum(x for x,_ in bucket)/len(bucket)*100,1),
+                         "Top-pick hit rate":round(sum(y for _,y in bucket)/len(bucket)*100,1)})
+    leagues=[]
+    for league in sorted({lg for _,_,lg in evaluated}):
+        sub=[(p,a) for p,a,l in evaluated if l==league]
+        if len(sub)>=20:
+            leagues.append({"League":league,"Matches":len(sub),
+                            "Accuracy":round(sum(max(range(3),key=lambda i:p[i])==a for p,a in sub)/len(sub)*100,1),
+                            "Brier":round(sum(sum((p[i]-(1.0 if i==a else 0.0))**2 for i in range(3)) for p,a in sub)/len(sub),4)})
+    return {"matches":n,"accuracy":correct/n*100,"brier":brier,"log_loss":log_loss,
+            "random_accuracy":random_correct/n*100,
+            "random_counts":random_counts,
+            "random_expected_accuracy":100.0/3.0,
+            "random_brier":random_brier_expected,
+            "random_log_loss":random_log_loss_expected,
+            "outcomes":outcome_rows,"confidence_bins":bins,"leagues":leagues}
+
+
+def classify_prediction_confidence(probabilities):
+    """Describe strength of the leading outcome without implying certainty."""
+    labels = ("HOME WIN (1)", "DRAW (X)", "AWAY WIN (2)")
+    ordered = sorted(enumerate(probabilities), key=lambda item: item[1], reverse=True)
+    winner_idx, top = ordered[0]
+    second = ordered[1][1]
+    gap = top - second
+    if top < 45 or gap < 7:
+        level = "Highly competitive — no clear prediction"
+        color = "warning"
+    elif top >= 60:
+        level = "Strong favourite"
+        color = "success"
+    elif top >= 50:
+        level = "Moderate favourite"
+        color = "info"
+    else:
+        level = "Slight favourite"
+        color = "secondary"
+    return {"label": labels[winner_idx], "probability": top, "gap": gap, "level": level, "color": color}
+
 def estimate_odds_from_standings(h_row, a_row):
     if not (h_row and a_row):
         return 2.60, 3.25, 2.60, 1.85, 1.85
@@ -1475,15 +1667,20 @@ with st.container(border=True):
         outcomes_1x2 = [
             (f"{home_team} Win (1)", res["p1"]), ("Draw (X)", res["px"]), (f"{away_team} Win (2)", res["p2"]),
         ]
+        confidence = classify_prediction_confidence([res["p1"], res["px"], res["p2"]])
         top_1x2_lbl, top_1x2_pct = max(outcomes_1x2, key=lambda x: x[1])
         primary_pick = top_1x2_lbl.upper()
         secondary_note = (
-            f"1X2 leader: **{top_1x2_lbl}** at **{top_1x2_pct}%**. "
+            f"Most likely outcome: **{top_1x2_lbl}** at **{top_1x2_pct}%**. "
             f"Separate goal indicators: Over 2.5 **{o25_pct}%**, BTTS **{res['btts'][1]}%**."
         )
-        st.write(f"Our primary expectation for this match is **{primary_pick}**. {secondary_note}")
-        st.write("Let's see if the streak continues! 🎉")
-        st.success(f"✅ **{home_team.upper()} – {away_team.upper()} | {primary_pick}**")
+        st.markdown("#### Prediction confidence")
+        st.metric("Model assessment", confidence["level"], f"Top outcome {top_1x2_pct}% · lead {confidence['gap']:.0f} percentage points")
+        if confidence["level"].startswith("Highly competitive"):
+            st.warning(f"⚠️ No clear 1X2 prediction. {top_1x2_lbl} is only the most likely single outcome at {top_1x2_pct}%; the other outcomes remain substantial.")
+        else:
+            st.info(f"Most likely outcome: **{top_1x2_lbl} ({top_1x2_pct}%)**. This is a probability leader, not a guaranteed result.")
+        st.write(secondary_note)
 
 if selected_fx and selected_fx.get("completed"):
     primary_pick = f"ACTUAL RESULT: {actual_result}; {actual_goals}"
@@ -1499,6 +1696,36 @@ tab_weights, tab_table, tab_h2h, tab_export = st.tabs([
 ])
 with tab_weights:
     st.dataframe(res["breakdown"], use_container_width=True, hide_index=True)
+    st.markdown("#### Full-model walk-forward backtest")
+    st.caption("Tests the blended odds-free 1X2 model using only earlier results. All fixtures on the same date are predicted before that date's results update the model.")
+    full_bt_scope = st.checkbox("Include all available leagues in full-model backtest", value=False, key="full_model_bt_all_leagues")
+    full_bt_pool = load_global_historical_pool() if full_bt_scope else league_rows
+    full_bt = walk_forward_full_model_backtest(full_bt_pool)
+    if full_bt:
+        fc1, fc2, fc3, fc4 = st.columns(4)
+        fc1.metric("Matches evaluated", full_bt["matches"])
+        fc2.metric("Full-model 1X2 accuracy", f"{full_bt['accuracy']:.1f}%")
+        fc3.metric("Multiclass Brier", f"{full_bt['brier']:.4f}")
+        fc4.metric("Log loss", f"{full_bt['log_loss']:.4f}")
+        st.markdown("#### Three-way random (coin-flip) benchmark")
+        st.caption("A reproducible random Home / Draw / Away pick is made once per evaluated match. The theoretical chance accuracy is 33.3%; the simulated result varies with the sample.")
+        rb1, rb2, rb3, rb4 = st.columns(4)
+        rb1.metric("Model accuracy", f"{full_bt['accuracy']:.1f}%")
+        rb2.metric("Random pick accuracy", f"{full_bt['random_accuracy']:.1f}%")
+        rb3.metric("Random expected accuracy", f"{full_bt['random_expected_accuracy']:.1f}%")
+        rb4.metric("Accuracy advantage", f"{full_bt['accuracy']-full_bt['random_accuracy']:+.1f} pp")
+        st.caption(f"Random picks — Home: {full_bt['random_counts'][0]}, Draw: {full_bt['random_counts'][1]}, Away: {full_bt['random_counts'][2]}. Uniform-probability reference scores: Brier {full_bt['random_brier']:.4f}, log loss {full_bt['random_log_loss']:.4f}. Lower scores are better.")
+        st.markdown("**Outcome performance**")
+        st.dataframe(full_bt["outcomes"], use_container_width=True, hide_index=True)
+        st.markdown("**Confidence calibration**")
+        if full_bt["confidence_bins"]:
+            st.dataframe(full_bt["confidence_bins"], use_container_width=True, hide_index=True)
+        if full_bt["leagues"]:
+            st.markdown("**League performance (minimum 20 matches)**")
+            st.dataframe(full_bt["leagues"], use_container_width=True, hide_index=True)
+        st.caption("These are historical out-of-sample estimates, not guarantees. Use sample sizes and calibration alongside accuracy; do not tune weights against the same evaluation period.")
+    else:
+        st.info("Not enough valid dated historical matches for the full-model backtest. At least 41 valid results are required.")
     bt = walk_forward_elo_backtest(league_rows)
     st.markdown("#### Historical Elo baseline backtest")
     if bt:
