@@ -1,15 +1,15 @@
 import csv
-import html
 import io
 import json
 import os
-import traceback
 import urllib.request
-import webbrowser
 from datetime import datetime
+import streamlit as st
+
+st.set_page_config(page_title="Analiz Odası", page_icon="⚽", layout="centered")
 
 # ==========================================
-# 1. DIRECT DATA SOURCE ENDPOINTS
+# 1. DATA SOURCE CONFIGURATION
 # ==========================================
 SOURCES = {
     "football_data_uk": "https://football-data.co.uk",
@@ -39,9 +39,10 @@ FALLBACK_HISTORY = [
 ]
 
 # ==========================================
-# 2. BUILT-IN DATA FETCHERS (NO PIP NEEDED)
+# 2. CACHED DATA FETCHERS
 # ==========================================
-def fetch_url_text(url, headers=None, timeout=10):
+@st.cache_data(ttl=3600)
+def fetch_url_text(url, headers=None, timeout=8):
     req_headers = {"User-Agent": "Mozilla/5.0"}
     if headers:
         req_headers.update(headers)
@@ -49,6 +50,7 @@ def fetch_url_text(url, headers=None, timeout=10):
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return resp.read().decode("utf-8", errors="ignore")
 
+@st.cache_data(ttl=3600)
 def fetch_football_data_uk(csv_url):
     try:
         text = fetch_url_text(csv_url)
@@ -74,10 +76,10 @@ def fetch_football_data_uk(csv_url):
             except (ValueError, KeyError):
                 continue
         return rows
-    except Exception as e:
-        print(f"[Bilgi] Canli CSV baglantisi kurulamadi, ornek veri kullaniliyor: {e}")
+    except Exception:
         return []
 
+@st.cache_data(ttl=3600)
 def fetch_json_count(url, key=None, headers=None):
     try:
         data = json.loads(fetch_url_text(url, headers=headers))
@@ -135,143 +137,78 @@ def calculate_stats(history):
     }
 
 # ==========================================
-# 4. HTML PAGE BUILDER
+# 4. STREAMLIT UI RENDERING
 # ==========================================
-def build_site():
-    print("Veriler cekiliyor, lutfen bekleyin...")
-    cards_html = ""
-    of_count = fetch_json_count(SOURCES["openfootball_json"], key="matches")
-    liga_count = fetch_json_count(SOURCES["openligadb_api"])
-    fd_headers = {"X-Auth-Token": SOURCES["football_data_org_key"]} if SOURCES["football_data_org_key"] else None
-    fd_org_count = fetch_json_count(SOURCES["football_data_org_url"], key="matches", headers=fd_headers) if fd_headers else 0
+st.title("⚽ Analiz Odası")
+st.caption(f"Son Güncelleme: {datetime.now().strftime('%d.%m.%Y %H:%M')}")
 
-    for match in UPCOMING_MATCHES:
-        all_rows = fetch_football_data_uk(match["league_csv"])
-        history = find_similar_matches(all_rows, match["current_odds"], limit=5)
-        stats = calculate_stats(history)
+of_count = fetch_json_count(SOURCES["openfootball_json"], key="matches")
+liga_count = fetch_json_count(SOURCES["openligadb_api"])
+fd_headers = {"X-Auth-Token": SOURCES["football_data_org_key"]} if SOURCES["football_data_org_key"] else None
+fd_org_count = fetch_json_count(SOURCES["football_data_org_url"], key="matches", headers=fd_headers) if fd_headers else 0
 
-        rows_html = ""
-        for idx, r in enumerate(stats["rows"], 1):
-            rows_html += f"""
-            <tr>
-                <td>{idx}</td>
-                <td>{html.escape(r['home'])}</td>
-                <td>{html.escape(r['away'])}</td>
-                <td>{r['ms1']:.2f}</td>
-                <td>{r['ms0']:.2f}</td>
-                <td>{r['ms2']:.2f}</td>
-                <td>{r['u25']:.2f}</td>
-                <td>{r['o25']:.2f}</td>
-                <td>{r['ht']}</td>
-                <td><strong>{r['ft']}</strong></td>
-                <td class="{'ust' if r['res_25']=='ÜST' else 'alt'}">{r['res_25']}</td>
-                <td class="{'ust' if r['res_35']=='ÜST' else 'alt'}">{r['res_35']}</td>
-                <td class="{'ust' if r['res_45']=='ÜST' else 'alt'}">{r['res_45']}</td>
-            </tr>"""
+for match in UPCOMING_MATCHES:
+    all_rows = fetch_football_data_uk(match["league_csv"])
+    history = find_similar_matches(all_rows, match["current_odds"], limit=5)
+    stats = calculate_stats(history)
 
-        cur = match["current_odds"]
-        rows_html += f"""
-        <tr class="current-match">
-            <td>{stats['total'] + 1}</td>
-            <td><strong>{html.escape(match['home'].upper())}</strong></td>
-            <td><strong>{html.escape(match['away'].upper())}</strong></td>
-            <td>{cur['ms1']:.2f}</td>
-            <td>{cur['ms0']:.2f}</td>
-            <td>{cur['ms2']:.2f}</td>
-            <td>{cur['u25']:.2f}</td>
-            <td>{cur['o25']:.2f}</td>
-            <td>-</td><td>-</td><td>-</td><td>-</td><td>-</td>
-        </tr>"""
+    table_data = []
+    for idx, r in enumerate(stats["rows"], 1):
+        table_data.append({
+            "#": idx,
+            "Ev sahibi": r["home"],
+            "Deplasman": r["away"],
+            "MS1": f"{r['ms1']:.2f}",
+            "MS0": f"{r['ms0']:.2f}",
+            "MS2": f"{r['ms2']:.2f}",
+            "2,5 ALT": f"{r['u25']:.2f}",
+            "2,5 ÜST": f"{r['o25']:.2f}",
+            "İY skor": r["ht"],
+            "MS skor": r["ft"],
+            "2,5 ALT/ÜST": r["res_25"],
+            "3,5 ALT/ÜST": r["res_35"],
+            "4,5 ALT/ÜST": r["res_45"],
+        })
 
-        avg_str = f"{stats['avg']:.2f}".replace(".", ",")
-        cards_html += f"""
-        <article class="match-card">
-            <div class="table-wrap">
-                <table>
-                    <thead>
-                        <tr>
-                            <th>#</th><th>Ev sahibi</th><th>Deplasman</th>
-                            <th>MS1</th><th>MS0</th><th>MS2</th>
-                            <th>2,5 ALT</th><th>2,5 ÜST</th>
-                            <th>İY skor</th><th>MS skor</th>
-                            <th>2,5 ALT/ÜST</th><th>3,5 ALT/ÜST</th><th>4,5 ALT/ÜST</th>
-                        </tr>
-                    </thead>
-                    <tbody>{rows_html}</tbody>
-                </table>
-            </div>
-            <div class="analysis-body">
-                <h2>⚽ {html.escape(match['home'].upper())} - {html.escape(match['away'].upper())}</h2>
-                <p>Geçmişteki {stats['total']} eşleşmenin {stats['o25'][0]} tanesinde en az 3 gol atılmış.</p>
-                <ul class="stat-list">
-                    <li>📊 <strong>2,5 ÜST:</strong> {stats['o25'][0]}/{stats['total']} (%{stats['o25'][1]})</li>
-                    <li>📊 <strong>3,5 ÜST:</strong> {stats['o35'][0]}/{stats['total']} (%{stats['o35'][1]})</li>
-                    <li>📊 <strong>4,5 ÜST:</strong> {stats['o45'][0]}/{stats['total']} (%{stats['o45'][1]})</li>
-                </ul>
-                <p>📌 <strong>Gol ortalaması:</strong> {avg_str}</p>
-                <p>
-                    Bu karşılaşmada öncelikli beklentimiz <strong>{html.escape(match['primary_pick'])}</strong>. 
-                    <strong>{html.escape(match['secondary_pick'])}</strong> seçeneği ise daha riskli olmakla birlikte değerlendirilebilir.
-                </p>
-            </div>
-        </article>"""
+    cur = match["current_odds"]
+    table_data.append({
+        "#": stats["total"] + 1,
+        "Ev sahibi": match["home"].upper(),
+        "Deplasman": match["away"].upper(),
+        "MS1": f"{cur['ms1']:.2f}",
+        "MS0": f"{cur['ms0']:.2f}",
+        "MS2": f"{cur['ms2']:.2f}",
+        "2,5 ALT": f"{cur['u25']:.2f}",
+        "2,5 ÜST": f"{cur['o25']:.2f}",
+        "İY skor": "-",
+        "MS skor": "-",
+        "2,5 ALT/ÜST": "-",
+        "3,5 ALT/ÜST": "-",
+        "4,5 ALT/ÜST": "-",
+    })
 
-    page = f"""<!DOCTYPE html>
-<html lang="tr">
-<head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Analiz Odası | Otomatik Veri Paneli</title>
-    <style>
-        body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #f3f4f6; color: #111827; margin: 0; padding: 16px; }}
-        .container {{ max-width: 860px; margin: 0 auto; }}
-        header {{ text-align: center; margin-bottom: 24px; }}
-        .match-card {{ background: #fff; border-radius: 10px; box-shadow: 0 2px 8px rgba(0,0,0,0.08); margin-bottom: 24px; overflow: hidden; }}
-        .table-wrap {{ overflow-x: auto; border-bottom: 1px solid #e5e7eb; }}
-        table {{ width: 100%; border-collapse: collapse; font-size: 12px; text-align: center; white-space: nowrap; }}
-        th {{ background: #1f2937; color: #fff; padding: 8px 6px; }}
-        td {{ padding: 6px; border-bottom: 1px solid #e5e7eb; }}
-        tr.current-match {{ background: #fefce8; }}
-        td.ust {{ background: #dcfce7; color: #166534; font-weight: 600; }}
-        td.alt {{ background: #f3f4f6; color: #4b5563; }}
-        .analysis-body {{ padding: 20px; line-height: 1.6; }}
-        .stat-list {{ list-style: none; padding: 0; font-size: 16px; }}
-        footer {{ text-align: center; font-size: 12px; color: #6b7280; margin-top: 32px; }}
-        footer a {{ color: #2563eb; text-decoration: none; }}
-    </style>
-</head>
-<body>
-    <div class="container">
-        <header>
-            <h1>⚽ Analiz Odası</h1>
-            <small>Son Güncelleme: {datetime.now().strftime("%d.%m.%Y %H:%M")}</small>
-        </header>
-        {cards_html}
-        <footer>
-            <p><strong>Veri Kaynakları:</strong>
-                <a href="https://football-data.co.uk" target="_blank">Football-Data.co.uk</a> •
-                <a href="https://football-data.org" target="_blank">football-data.org</a> ({fd_org_count} maç) •
-                <a href="https://openligadb.de" target="_blank">OpenLigaDB</a> ({liga_count} maç) •
-                <a href="https://github.com" target="_blank">OpenFootball</a> ({of_count} maç) •
-                <a href="https://github.com" target="_blank">StatsBomb</a> •
-                <a href="https://mackolik.com" target="_blank">Mackolik</a>
-            </p>
-        </footer>
-    </div>
-</body>
-</html>"""
+    st.dataframe(table_data, use_container_width=True, hide_index=True)
 
-    script_dir = os.path.dirname(os.path.abspath(__file__))
-    output_path = os.path.join(script_dir, "index.html")
-    with open(output_path, "w", encoding="utf-8") as f:
-        f.write(page)
+    avg_str = f"{stats['avg']:.2f}".replace(".", ",")
+    st.subheader(f"⚽ {match['home'].upper()} - {match['away'].upper()}")
+    st.write(f"Geçmişteki {stats['total']} eşleşmenin {stats['o25'][0]} tanesinde en az 3 gol atılmış.")
+    st.markdown(f"""
+- 📊 **2,5 ÜST:** {stats['o25'][0]}/{stats['total']} (%{stats['o25'][1]})
+- 📊 **3,5 ÜST:** {stats['o35'][0]}/{stats['total']} (%{stats['o35'][1]})
+- 📊 **4,5 ÜST:** {stats['o45'][0]}/{stats['total']} (%{stats['o45'][1]})
+    """)
+    st.write(f"📌 **Gol ortalaması:** {avg_str}")
+    st.info(
+        f"Bu karşılaşmada öncelikli beklentimiz **{match['primary_pick']}**. "
+        f"**{match['secondary_pick']}** seçeneği ise daha riskli olmakla birlikte değerlendirilebilir."
+    )
 
-    print(f"\nBASARILI! Dosya olusturuldu:\n{output_path}")
-    webbrowser.open("file:///" + output_path.replace("\\", "/"))
-
-if __name__ == "__main__":
-    try:
-        build_site()
-    except Exception:
-        traceback.print_exc()
-    input("\nCikmak icin Enter tusuna basin...")
+st.divider()
+st.caption(
+    f"**Veri Kaynakları:** [Football-Data.co.uk](https://football-data.co.uk) • "
+    f"[football-data.org](https://football-data.org) ({fd_org_count} maç) • "
+    f"[OpenLigaDB](https://openligadb.de) ({liga_count} maç) • "
+    f"[OpenFootball](https://github.com) ({of_count} maç) • "
+    f"[StatsBomb](https://github.com) • "
+    f"[Mackolik](https://mackolik.com)"
+)
