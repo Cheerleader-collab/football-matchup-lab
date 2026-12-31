@@ -701,7 +701,7 @@ def build_standings_from_matches(season_matches):
                 elo[team] = 1500.0
         # Elo expected score; a small home advantage is represented in the rating model.
         rh, ra = elo[h], elo[a]
-        expected_h = 1.0 / (1.0 + 10.0 ** ((ra - (rh + 55.0)) / 400.0))
+        expected_h = 1.0 / (1.0 + 10.0 ** ((ra - rh) / 400.0))
         expected_a = 1.0 - expected_h
         if hg > ag:
             score_h, score_a = 1.0, 0.0
@@ -761,7 +761,7 @@ def _fair_round_100(p1: float, px: float, p2: float):
     return floors[0], floors[1], floors[2]
 
 
-def _symmetric_1x2_curve(diff: float, scale: float = 1.65, base_draw: float = 0.37):
+def _symmetric_1x2_curve(diff: float, scale: float = 1.65, base_draw: float = 0.30):
     """Map relative strength to 1X2 probabilities while allowing genuine draw favourites.
 
     A draw probability above one third is possible for closely matched teams.
@@ -780,7 +780,8 @@ def _poisson_pmf(k, rate):
     return math.exp(-rate) * (rate ** k) / math.factorial(k)
 
 
-def dixon_coles_1x2(h_row, a_row, rho=-0.08, max_goals=8):
+def dixon_coles_1x2(h_row, a_row, rho=-0.08, max_goals=8,
+                    league_home_avg=1.25, league_away_avg=1.25):
     """Estimate 1X2 probabilities from attack/defence rates with low-score DC correction.
 
     Rates are shrunk toward conservative league-neutral priors to reduce noise
@@ -804,8 +805,13 @@ def dixon_coles_1x2(h_row, a_row, rho=-0.08, max_goals=8):
         raw_away = math.sqrt(max(0.05, a_att) * max(0.05, h_def))
         h_reliability = h_n / (h_n + 8.0)
         a_reliability = a_n / (a_n + 8.0)
-        lam_home = h_reliability * raw_home + (1.0 - h_reliability) * 1.40
-        lam_away = a_reliability * raw_away + (1.0 - a_reliability) * 1.15
+        # Shrink sparse team samples toward the competition's observed scoring
+        # environment. Neutral defaults avoid granting the home side an automatic
+        # scoring advantage when league-specific history is unavailable.
+        league_home_avg = max(0.75, min(2.25, float(league_home_avg)))
+        league_away_avg = max(0.75, min(2.25, float(league_away_avg)))
+        lam_home = h_reliability * raw_home + (1.0 - h_reliability) * league_home_avg
+        lam_away = a_reliability * raw_away + (1.0 - a_reliability) * league_away_avg
         lam_home = max(0.25, min(3.5, lam_home))
         lam_away = max(0.25, min(3.5, lam_away))
 
@@ -868,7 +874,7 @@ def walk_forward_elo_backtest(matches, min_train=10):
     for row, hg, ag in valid:
         home, away = row["home"], row["away"]
         rh, ra = ratings.get(home, 1500.0), ratings.get(away, 1500.0)
-        diff = (rh + 55.0 - ra) / 400.0
+        diff = (rh - ra) / 400.0
         home_share = 1.0 / (1.0 + 10.0 ** (-diff))
         draw = 0.27
         p_home = (1.0 - draw) * home_share
@@ -880,7 +886,7 @@ def walk_forward_elo_backtest(matches, min_train=10):
         else:
             scored.append((probs, actual))
         # Update only after recording this match's pre-match prediction.
-        expected_h = 1.0 / (1.0 + 10.0 ** ((ra - (rh + 55.0)) / 400.0))
+        expected_h = 1.0 / (1.0 + 10.0 ** ((ra - rh) / 400.0))
         expected_a = 1.0 - expected_h
         score_h = 1.0 if hg > ag else (0.5 if hg == ag else 0.0)
         score_a = 1.0 - score_h
@@ -926,6 +932,7 @@ def walk_forward_draw_backtest(matches, min_train=40, max_goals=8):
     # History shape: [home matches, away matches, home GF, home GA,
     # away GF, away GA, points, played, recent outcomes].
     history = {}
+    league_goal_totals = {}
     scored = []
     idx = 0
     while idx < len(valid):
@@ -947,15 +954,21 @@ def walk_forward_draw_backtest(matches, min_train=40, max_goals=8):
             aws = history.get(akey, {"hp": 0, "ap": 0, "hgf": 0, "hga": 0,
                                      "agf": 0, "aga": 0, "pts": 0, "p": 0})
 
-            # Use prior venue-specific rates with explicit league-average shrinkage.
+            # League scoring priors are estimated from earlier dates only.
+            gt = league_goal_totals.get(league, {"home": 0.0, "away": 0.0, "n": 0})
+            prior_n = 20.0
+            league_home_avg = (gt["home"] + 1.25 * prior_n) / (gt["n"] + prior_n)
+            league_away_avg = (gt["away"] + 1.25 * prior_n) / (gt["n"] + prior_n)
             h_home_n, a_away_n = hs["hp"], aws["ap"]
-            h_home_gf = hs["hgf"] / h_home_n if h_home_n else 1.40
-            h_home_ga = hs["hga"] / h_home_n if h_home_n else 1.15
-            a_away_gf = aws["agf"] / a_away_n if a_away_n else 1.15
-            a_away_ga = aws["aga"] / a_away_n if a_away_n else 1.40
+            h_home_gf = hs["hgf"] / h_home_n if h_home_n else league_home_avg
+            h_home_ga = hs["hga"] / h_home_n if h_home_n else league_away_avg
+            a_away_gf = aws["agf"] / a_away_n if a_away_n else league_away_avg
+            a_away_ga = aws["aga"] / a_away_n if a_away_n else league_home_avg
             hrow = {"Home GF/G": h_home_gf, "Home GA/G": h_home_ga, "HP": h_home_n}
             arow = {"Away GF/G": a_away_gf, "Away GA/G": a_away_ga, "AP": a_away_n}
-            dc = dixon_coles_1x2(hrow, arow, max_goals=max_goals)
+            dc = dixon_coles_1x2(hrow, arow, max_goals=max_goals,
+                                  league_home_avg=league_home_avg,
+                                  league_away_avg=league_away_avg)
             if dc:
                 p_draw = max(0.001, min(0.999, dc["px"] / 100.0))
                 actual_draw = 1 if hg == ag else 0
@@ -971,6 +984,8 @@ def walk_forward_draw_backtest(matches, min_train=40, max_goals=8):
                 "hga": 0, "agf": 0, "aga": 0, "pts": 0, "p": 0})
             hs["hp"] += 1; hs["hgf"] += hg; hs["hga"] += ag; hs["p"] += 1
             aws["ap"] += 1; aws["agf"] += ag; aws["aga"] += hg; aws["p"] += 1
+            gt = league_goal_totals.setdefault(league, {"home": 0.0, "away": 0.0, "n": 0})
+            gt["home"] += hg; gt["away"] += ag; gt["n"] += 1
         scored.extend(day_predictions)
 
     evaluated = scored[min_train:]
@@ -1041,6 +1056,7 @@ def walk_forward_full_model_backtest(matches, min_train=40):
 
     history, h2h, scored = {}, {}, []
     league_outcome_counts = {}
+    league_goal_totals = {}
     idx = 0
     while idx < len(valid):
         day = valid[idx][0]
@@ -1053,23 +1069,41 @@ def walk_forward_full_model_backtest(matches, min_train=40):
             hs = history.get((league, home), new_stats())
             aws = history.get((league, away), new_stats())
             hn, an = hs["hp"], aws["ap"]
-            h_att0 = hs["hgf"] / hn if hn else 1.40
-            h_def0 = hs["hga"] / hn if hn else 1.15
-            a_att0 = aws["agf"] / an if an else 1.15
-            a_def0 = aws["aga"] / an if an else 1.40
+            # Estimate league scoring baselines from earlier matches only. A
+            # modest prior stabilizes the first few rounds without assuming
+            # that home scoring must exceed away scoring by a fixed amount.
+            gt = league_goal_totals.get(league, {"home": 0.0, "away": 0.0, "n": 0})
+            prior_n = 20.0
+            league_home_avg = (gt["home"] + 1.25 * prior_n) / (gt["n"] + prior_n)
+            league_away_avg = (gt["away"] + 1.25 * prior_n) / (gt["n"] + prior_n)
+            h_att0 = hs["hgf"] / hn if hn else league_home_avg
+            h_def0 = hs["hga"] / hn if hn else league_away_avg
+            a_att0 = aws["agf"] / an if an else league_away_avg
+            a_def0 = aws["aga"] / an if an else league_home_avg
             hr, ar = hn/(hn+8.0), an/(an+8.0)
-            h_att, h_def = hr*h_att0+(1-hr)*1.40, hr*h_def0+(1-hr)*1.15
-            a_att, a_def = ar*a_att0+(1-ar)*1.15, ar*a_def0+(1-ar)*1.40
+            h_att = hr*h_att0+(1-hr)*league_home_avg
+            h_def = hr*h_def0+(1-hr)*league_away_avg
+            a_att = ar*a_att0+(1-ar)*league_away_avg
+            a_def = ar*a_def0+(1-ar)*league_home_avg
+            # Equal cold-start priors prevent the home side receiving an
+            # artificial points-per-game or venue-PpG head start.
             h_ppg = hs["pts"]/hs["p"] if hs["p"] else 1.35
-            a_ppg = aws["pts"]/aws["p"] if aws["p"] else 1.15
+            a_ppg = aws["pts"]/aws["p"] if aws["p"] else 1.35
             h_home_ppg = hs["hpts"]/hn if hn else 1.35
-            a_away_ppg = aws["apts"]/an if an else 1.15
+            a_away_ppg = aws["apts"]/an if an else 1.35
+            prior_counts = league_outcome_counts.get(league, [1.0, 1.0, 1.0])
+            outcome_total = sum(prior_counts)
+            league_home_ppg = (3.0 * prior_counts[0] + prior_counts[1]) / outcome_total
+            league_away_ppg = (3.0 * prior_counts[2] + prior_counts[1]) / outcome_total
+            attack_strength_diff = (h_att / max(league_home_avg, .5)) - (a_att / max(league_away_avg, .5))
+            defence_strength_diff = (a_def / max(league_home_avg, .5)) - (h_def / max(league_away_avg, .5))
+            venue_strength_diff = (h_home_ppg / max(league_home_ppg, .5)) - (a_away_ppg / max(league_away_ppg, .5))
             feature_diffs = [
-                (.20, (h_att-a_att)/1.15, 1.25, .37),
-                (.20, (a_def-h_def)/1.15, 1.25, .37),
-                (.20, (h_home_ppg-a_away_ppg)/1.5, 1.45, .37),
-                (.15, (hs["elo"]-aws["elo"])/400.0, 1.35, .37),
-                (.05, (h_ppg-a_ppg)/2.0, 1.25, .37),
+                (.18, attack_strength_diff, 1.20, .30),
+                (.18, defence_strength_diff, 1.20, .30),
+                (.12, venue_strength_diff, 1.20, .30),
+                (.20, (hs["elo"]-aws["elo"])/400.0, 1.20, .30),
+                (.10, (h_ppg-a_ppg)/2.0, 1.15, .30),
             ]
             factors = [(w, _symmetric_1x2_curve(d, scale=sc, base_draw=bd)) for w,d,sc,bd in feature_diffs]
             hp_form, ap_form = hs["form"][-5:], aws["form"][-5:]
@@ -1077,7 +1111,7 @@ def walk_forward_full_model_backtest(matches, min_train=40):
                 points = {"W":3,"D":1,"L":0}
                 hform = sum(points[x] for x in hp_form)/len(hp_form)
                 aform = sum(points[x] for x in ap_form)/len(ap_form)
-                factors.append((.15, _symmetric_1x2_curve((hform-aform)/2, scale=1.25, base_draw=.38)))
+                factors.append((.12, _symmetric_1x2_curve((hform-aform)/2, scale=1.15, base_draw=.31)))
             meetings = (h2h.get((league,home,away), []) + h2h.get((league,away,home), []))[-5:]
             if meetings:
                 hw = dr = aw = 0
@@ -1091,13 +1125,16 @@ def walk_forward_full_model_backtest(matches, min_train=40):
                         hw += 1 if gh < ga else 0
                         aw += 1 if gh > ga else 0
                 den = len(meetings)+3.0
-                factors.append((.05, ((hw+1)/den*100, (dr+1)/den*100, (aw+1)/den*100)))
+                factors.append((.02, ((hw+1)/den*100, (dr+1)/den*100, (aw+1)/den*100)))
             hrow = {"Home GF/G":h_att,"Home GA/G":h_def,"HP":hn}
             arow = {"Away GF/G":a_att,"Away GA/G":a_def,"AP":an}
-            dc = dixon_coles_1x2(hrow, arow)
+            dc = dixon_coles_1x2(
+                hrow, arow, league_home_avg=league_home_avg,
+                league_away_avg=league_away_avg,
+            )
             if dc:
-                factors = [(w*.80, probs) for w,probs in factors]
-                factors.append((.20, (dc["p1"],dc["px"],dc["p2"])))
+                factors = list(factors)
+                factors.append((.08, (dc["p1"],dc["px"],dc["p2"])))
             tw = sum(w for w,_ in factors) or 1.0
             probs = tuple(max(1e-6, sum(w/tw * vals[i] for w,vals in factors)/100.0) for i in range(3))
             norm = sum(probs)
@@ -1122,7 +1159,7 @@ def walk_forward_full_model_backtest(matches, min_train=40):
             hs = history.setdefault((league,home), new_stats())
             aws = history.setdefault((league,away), new_stats())
             rh, ra = hs["elo"], aws["elo"]
-            eh = 1/(1+10**((ra-(rh+55))/400)); ea = 1-eh
+            eh = 1/(1+10**((ra-rh)/400)); ea = 1-eh
             sh = 1.0 if hg>ag else (.5 if hg==ag else 0.0); sa = 1-sh
             mult = min(1.5, 1+.15*max(0,abs(hg-ag)-1))
             hs["elo"] = rh + 20*mult*(sh-eh); aws["elo"] = ra + 20*mult*(sa-ea)
@@ -1139,6 +1176,10 @@ def walk_forward_full_model_backtest(matches, min_train=40):
             h2h.setdefault((league,home,away), []).append((home,away,hg,ag))
             counts = league_outcome_counts.setdefault(league, [1.0, 1.0, 1.0])
             counts[0 if hg > ag else (1 if hg == ag else 2)] += 1.0
+            gt = league_goal_totals.setdefault(league, {"home": 0.0, "away": 0.0, "n": 0})
+            gt["home"] += hg
+            gt["away"] += ag
+            gt["n"] += 1
         scored.extend(day_predictions)
 
     evaluated = scored[min_train:]
@@ -1265,7 +1306,7 @@ def find_similar_matches(pool, target_odds, limit=5):
 
 def compute_match_metrics(
     weighted_matches, current_odds, h_row=None, a_row=None, h2h_list=None,
-    has_live_odds=True, custom_weights=None,
+    has_live_odds=True, custom_weights=None, league_baselines=None,
 ):
     """Compute odds-independent 1X2 probabilities and separate goal summaries.
 
@@ -1295,8 +1336,8 @@ def compute_match_metrics(
         })
 
     # Proposed weights; H2H is deliberately small and capped to recent meetings.
-    defaults = {"attack": .20, "defence": .20, "venue": .20, "form": .15,
-                "elo": .15, "overall": .05, "h2h": .05}
+    defaults = {"attack": .18, "defence": .18, "venue": .12, "form": .12,
+                "elo": .20, "overall": .10, "h2h": .02}
     weights = {k: float((custom_weights or {}).get(k, v)) for k, v in defaults.items()}
     factors = []
     if h_row and a_row:
@@ -1311,9 +1352,19 @@ def compute_match_metrics(
         away_attack = num(a_row, "Away GF/G")
         home_defence = num(h_row, "Home GA/G")
         away_defence = num(a_row, "Away GA/G")
-        attack_diff = (home_attack - away_attack) / 1.15
-        defence_diff = (away_defence - home_defence) / 1.15
-        venue_diff = (num(h_row, "Home PPG") - num(a_row, "Away PPG")) / 1.5
+        baselines = league_baselines or {
+            "home_goals": 1.35, "away_goals": 1.15,
+            "home_ppg": 1.55, "away_ppg": 1.15,
+        }
+        base_hg = max(float(baselines.get("home_goals", 1.35)), .5)
+        base_ag = max(float(baselines.get("away_goals", 1.15)), .5)
+        base_hppg = max(float(baselines.get("home_ppg", 1.55)), .5)
+        base_appg = max(float(baselines.get("away_ppg", 1.15)), .5)
+        # Compare each team with the relevant venue baseline. This prevents
+        # league-wide home advantage from being counted again as team strength.
+        attack_diff = (home_attack / base_hg) - (away_attack / base_ag)
+        defence_diff = (away_defence / base_hg) - (home_defence / base_ag)
+        venue_diff = (num(h_row, "Home PPG") / base_hppg) - (num(a_row, "Away PPG") / base_appg)
         overall_diff = (num(h_row, "PPG") - num(a_row, "PPG")) / 2.0
         elo_diff = (num(h_row, "Elo", 1500) - num(a_row, "Elo", 1500)) / 400.0
 
@@ -1326,7 +1377,7 @@ def compute_match_metrics(
         ]
         for label, key, diff, scale in feature_specs:
             if weights[key] > 0:
-                probs = _symmetric_1x2_curve(diff, scale=scale, base_draw=0.37)
+                probs = _symmetric_1x2_curve(diff, scale=scale, base_draw=0.30)
                 factors.append((label, weights[key], probs))
 
         hf = h_row.get("Last 5", "-").split()
@@ -1336,7 +1387,7 @@ def compute_match_metrics(
             h_form = sum(points.get(x, 0) for x in hf) / max(1, len(hf))
             a_form = sum(points.get(x, 0) for x in af) / max(1, len(af))
             factors.append(("Recent form (last five)", weights["form"],
-                            _symmetric_1x2_curve((h_form - a_form) / 2.0, scale=1.25, base_draw=.38)))
+                            _symmetric_1x2_curve((h_form - a_form) / 2.0, scale=1.25, base_draw=.31)))
 
     # Recent H2H only: at most five matches, with a low default weight.
     if h2h_list and h_row and a_row and weights["h2h"] > 0:
@@ -1366,8 +1417,8 @@ def compute_match_metrics(
     if draw_model:
         # Keep the existing factor relationships while reserving 20% for the
         # scoreline model. This improves draw estimation without forcing draws.
-        factors = [(label, weight * 0.80, probs) for label, weight, probs in factors]
-        factors.append(("Dixon-Coles low-score model", 0.20,
+        factors = list(factors)
+        factors.append(("Dixon-Coles low-score model", 0.08,
                         (draw_model["p1"], draw_model["px"], draw_model["p2"])))
 
     if factors:
