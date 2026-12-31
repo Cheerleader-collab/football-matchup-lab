@@ -1058,28 +1058,24 @@ with st.container(border=True):
         home_idx = league_teams.index(selected_fixture["home"])
         away_idx = league_teams.index(selected_fixture["away"])
 
-if selected_fixture:
-    if selected_fixture["has_live_odds"] and not user_edited_odds:
-        odds_source_citation = (
-            f"[{selected_fixture['source']}]({selected_fixture['source_url']}) — "
-            f"Live market odds via **{selected_fixture['odds_provider']}** (`1: {ms1:.2f} | X: {ms0:.2f} | 2: {ms2:.2f}`)"
-        )
-    elif user_edited_odds:
-        odds_source_citation = (
-            f"[{selected_fixture['source']}]({selected_fixture['source_url']}) for schedule + "
-            f"**Custom User Odds** (`1: {ms1:.2f} | X: {ms0:.2f} | 2: {ms2:.2f}`)"
-        )
+        if selected_fixture["has_live_odds"]:
+            def_ms1, def_ms0, def_ms2 = selected_fixture["ms1"], selected_fixture["ms0"], selected_fixture["ms2"]
+            def_u25, def_o25 = selected_fixture["u25"], selected_fixture["o25"]
+            odds_badge = f"🟢 Live Bookmaker Odds Loaded ({selected_fixture['odds_provider']})"
+        else:
+            pre_h = next((s for s in standings_data if _teams_match(selected_fixture["home"], s["Team"])), None)
+            pre_a = next((s for s in standings_data if _teams_match(selected_fixture["away"], s["Team"])), None)
+            def_ms1, def_ms0, def_ms2, def_u25, def_o25 = estimate_fair_odds_from_standings(pre_h, pre_a)
+            odds_badge = "🟡 Estimated Odds from Venue PPG & Goals (No Live Feed — Editable Below)"
+        fixture_key = f"{date_str}_{selected_fixture['home']}_{selected_fixture['away']}"
     else:
-        odds_source_citation = (
-            f"[{selected_fixture['source']}]({selected_fixture['source_url']}) for schedule + "
-            f"**Model-Estimated Odds** from Venue PPG & Goals (`1: {ms1:.2f} | X: {ms0:.2f} | 2: {ms2:.2f}`)"
-        )
-else:
-    if user_edited_odds:
-        odds_source_citation = f"**Custom User Odds** (`1: {ms1:.2f} | X: {ms0:.2f} | 2: {ms2:.2f}`)"
-    else:
-        odds_source_citation = f"**Model-Estimated Odds** from Venue PPG & Goals (`1: {ms1:.2f} | X: {ms0:.2f} | 2: {ms2:.2f}`)"
-
+        home_idx = 0
+        away_idx = 1 if len(league_teams) > 1 else 0
+        pre_h = next((s for s in standings_data if _teams_match(league_teams[home_idx], s["Team"])), None) if league_teams else None
+        pre_a = next((s for s in standings_data if _teams_match(league_teams[away_idx], s["Team"])), None) if league_teams else None
+        def_ms1, def_ms0, def_ms2, def_u25, def_o25 = estimate_fair_odds_from_standings(pre_h, pre_a)
+        odds_badge = "🟡 Estimated Odds from Venue PPG & Goals (Editable Below)"
+        fixture_key = f"{date_str}_manual_{active_league}"
 
     st.caption(odds_badge)
 
@@ -1133,16 +1129,4 @@ if selected_fixture:
         odds_source_citation = (
             f"[{selected_fixture['source']}]({selected_fixture['source_url']}) — "
             f"Live market odds via **{selected_fixture['odds_provider']}** (`1: {ms1:.2f} | X: {ms0:.2f} | 2: {ms2:.2f}`)"
-        )
-    elif user_edited_odds:
-        odds_source_citation = (
-            f"[{selected_fixture['source']}]({selected_fixture['source_url']}) for schedule + "
-            f"**Custom User Odds** (`1: {ms1:.2f} | X: {ms0:.2f} | 2: {ms2:.2f}`)"
-        )
-        else:
-        odds_source_citation = (
-            f"[{selected_fixture['source']}]({selected_fixture['source_url']}) for schedule + "
-            f"**Model-Estimated Odds** from Venue PPG & Goals (`1: {ms1:.2f} | X: {ms0:.2f} | 2: {ms2:.2f}`)"
-        )
-
         
