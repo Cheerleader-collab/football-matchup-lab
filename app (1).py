@@ -105,11 +105,8 @@ LEAGUE_TO_ESPN_SLUG = {
     "Israel - Premier League": "isr.1",
 }
 
-LIVE_ENDPOINTS = {
-    "espn_base": "https://espn.com",
-    "the_odds_api": "https://the-odds-api.com",
-    "the_odds_api_key": os.getenv("THE_ODDS_API_KEY", ""),
-}
+ESPN_API_ROOT = "https://espn.com"
+FD_UK_ROOT = "https://football-data.co.uk"
 
 FALLBACK_HISTORY = [
     {"home": "Rushden & D", "away": "Barnet", "league": "Fallback Sample", "ms1": 2.51, "ms0": 3.26, "ms2": 2.22, "u25": 1.72, "o25": 1.66, "ht": "0-0", "ft": "1-2"},
@@ -123,10 +120,10 @@ FALLBACK_HISTORY = [
 # 2. CACHED DATA & DATE-SPECIFIC FETCHERS
 # ==========================================
 @st.cache_data(ttl=900)
-def fetch_url_text(url, timeout=7):
+def fetch_url_text(url, timeout=8):
     req_headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0 Safari/537.36",
-        "Accept": "application/json,text/html,*/*",
+        "Accept": "application/json,text/plain,text/html,*/*",
     }
     req = urllib.request.Request(url, headers=req_headers)
     with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -153,9 +150,9 @@ def _american_to_decimal(odds_val):
 
 def _fetch_espn_by_slug_and_date(slug, date_yyyymmdd, mapped_league):
     items = []
-    url = f"{LIVE_ENDPOINTS['espn_base']}/{slug}/scoreboard?dates={date_yyyymmdd}"
+    url = f"{ESPN_API_ROOT}/{slug}/scoreboard?dates={date_yyyymmdd}"
     try:
-        data = json.loads(fetch_url_text(url, timeout=6))
+        data = json.loads(fetch_url_text(url, timeout=7))
         league_title = data.get("leagues", [{}])[0].get("name", mapped_league)
         for ev in data.get("events", []):
             comp = ev.get("competitions", [{}])[0]
@@ -291,13 +288,13 @@ def fetch_odds_league(league_label, code):
     rows = []
     if league_label in EURO_LEAGUES:
         for s in SEASONS:
-            url = f"https://football-data.co.uk{s}/{code}.csv"
+            url = f"{FD_UK_ROOT}/mmz4281/{s}/{code}.csv"
             try:
                 rows.extend(_parse_csv_rows(fetch_url_text(url), league_label, s, url))
             except Exception:
                 continue
     else:
-        url = f"https://football-data.co.uk{code}.csv"
+        url = f"{FD_UK_ROOT}/new/{code}.csv"
         try:
             rows.extend(_parse_csv_rows(fetch_url_text(url), league_label, "latest", url))
         except Exception:
@@ -466,9 +463,13 @@ def build_league_standings(season_matches):
 
 def find_h2h_matches(league_rows, home_team, away_team):
     h2h = []
-    target_pair = {home_team.lower(), away_team.lower()}
+    # Match flexibly (e.g., "Blackburn Rovers" matches "Blackburn")
+    h_key = home_team.lower().split()[0]
+    a_key = away_team.lower().split()[0]
     for r in league_rows:
-        if {r["home"].lower(), r["away"].lower()} == target_pair:
+        rh = r["home"].lower()
+        ra = r["away"].lower()
+        if (h_key in rh and a_key in ra) or (a_key in rh and h_key in ra):
             h2h.append({
                 "Date": r.get("date", "-"),
                 "Home": r["home"],
@@ -632,7 +633,7 @@ with st.container(border=True):
     formatted_date_display = selected_date.strftime("%d %b %Y")
 
     league_options = ["🌐 All Leagues on Selected Date"] + list(ALL_LEAGUES.keys())
-    league_choice = d_col2.selectbox("League", league_options, index=0)
+    league_choice = d_col2.selectbox("League", league_options, index=2)  # Defaults to Championship (E1) or select any
 
     search_scope = d_col3.selectbox(
         "Odds Pool",
@@ -716,7 +717,7 @@ if is_openfootball_only:
 else:
     selected_league_rows = fetch_odds_league(active_league, league_val)
     current_season_matches = get_current_season_matches(selected_league_rows, active_league in EURO_LEAGUES)
-    sample_url = current_season_matches[0]["source_url"] if current_season_matches else "https://football-data.co.uk"
+    sample_url = current_season_matches[0]["source_url"] if current_season_matches else FD_UK_ROOT
     standings_source_citation = f"[Football-Data.co.uk (`{active_league}`)]({sample_url}) — {len(current_season_matches)} current-season matches"
 
 global_pool = load_global_odds_pool()
@@ -724,13 +725,13 @@ global_pool = load_global_odds_pool()
 if search_scope == "Global Pool (All Leagues)" or len(selected_league_rows) < sample_size:
     all_rows = global_pool
     pool_source_citation = (
-        f"[Football-Data.co.uk Global Multi-League Pool](https://football-data.co.uk) "
+        f"[Football-Data.co.uk Global Multi-League Pool]({FD_UK_ROOT}/data.php) "
         f"({len(all_rows):,} historical matches across {len(EURO_LEAGUES) + len(EXTRA_ODDS_LEAGUES)} leagues, 2020–2027)"
     )
 else:
     all_rows = selected_league_rows
     pool_source_citation = (
-        f"[Football-Data.co.uk (`{active_league}`)](https://football-data.co.uk) "
+        f"[Football-Data.co.uk (`{active_league}`)]({FD_UK_ROOT}/data.php) "
         f"({len(all_rows):,} historical matches across 7 seasons)"
     )
 
@@ -748,7 +749,6 @@ if selected_fixture:
 else:
     odds_source_citation = f"**Manual Fixture & Odds Input** (`1: {ms1:.2f} | X: {ms0:.2f} | 2: {ms2:.2f}`)"
 
-# Calculate H2H, Standings & Similar-Odds Stats
 standings_data = build_league_standings(current_season_matches)
 h2h_source = of_league_matches if is_openfootball_only else selected_league_rows
 h2h_matches = find_h2h_matches(h2h_source, home_team, away_team)
@@ -761,7 +761,6 @@ target_odds = {"ms1": ms1, "ms0": ms0, "ms2": ms2, "u25": u25, "o25": o25}
 history = find_similar_matches(all_rows, target_odds, limit=sample_size)
 stats = calculate_stats(history, target_odds)
 
-# Count distinct leagues represented in the matched sample
 matched_leagues_used = sorted({r.get("league", active_league) for r in history})
 
 # ==========================================
@@ -773,13 +772,9 @@ tab_analysis, tab_batch, tab_standings = st.tabs([
     f"🏆 League Standings & Form ({active_league})"
 ])
 
-# ------------------------------------------
-# TAB 1: MATCH ANALYSIS & SOURCE CITATIONS
-# ------------------------------------------
 with tab_analysis:
     st.subheader(f"⚽ {home_team.upper()} vs {away_team.upper()} ({formatted_date_display})")
 
-    # Per-Match Source Citations Card
     with st.container(border=True):
         st.markdown("#### 📚 Sources Cited for This Match Analysis")
         st.markdown(f"""
@@ -790,13 +785,14 @@ with tab_analysis:
 - **Matched Sample Leagues ({len(matched_leagues_used)}):** {', '.join(matched_leagues_used[:8])}{'...' if len(matched_leagues_used) > 8 else ''}
         """)
 
-    # Venue PPG & Goal Splits Comparison
     if standings_data:
-        home_row = next((s for s in standings_data if s["Team"].lower() in home_team.lower() or home_team.lower() in s["Team"].lower()), None)
-        away_row = next((s for s in standings_data if s["Team"].lower() in away_team.lower() or away_team.lower() in s["Team"].lower()), None)
+        h_key = home_team.lower().split()[0]
+        a_key = away_team.lower().split()[0]
+        home_row = next((s for s in standings_data if h_key in s["Team"].lower()), None)
+        away_row = next((s for s in standings_data if a_key in s["Team"].lower()), None)
 
         if home_row and away_row:
-            st.markdown(f"#### 📋 Current Season Form, Venue PPG & Goal Splits")
+            st.markdown("#### 📋 Current Season Form, Venue PPG & Goal Splits")
             fc1, fc2 = st.columns(2)
             fc1.info(
                 f"**#{home_row['Pos']} {home_row['Team']}** (Overall: **{home_row['PPG']} PPG**)  \n"
@@ -809,12 +805,10 @@ with tab_analysis:
                 f"Pts: **{away_row['Pts']}** ({away_row['P']} GP) • Last 5: `{away_row['Last 5']}`"
             )
 
-    # Head-to-Head (H2H) Section
     if h2h_matches:
         with st.expander(f"🤝 Head-to-Head History: {home_team} vs {away_team} ({len(h2h_matches)} meetings)", expanded=True):
             st.dataframe(h2h_matches, use_container_width=True, hide_index=True)
 
-    # 1X2 Winning Percentages
     st.markdown("#### 🏆 Match Result (1X2) Winning Percentages")
     m1, m2, m3 = st.columns(3)
     m1.metric(
@@ -836,7 +830,6 @@ with tab_analysis:
         delta_color="off"
     )
 
-    # Goals & BTTS Breakdown
     st.markdown("#### 🥅 Goals & BTTS Breakdown")
     btts_no_hits = stats["total"] - stats["btts"][0]
     btts_no_pct = 100 - stats["btts"][1]
@@ -862,7 +855,6 @@ with tab_analysis:
         f"**Top Goal Line Lean:** {goal_pick} ({o25_pct}% Over 2.5 rate) • **{btts_pick}**"
     )
 
-    # Similar Historical Matches Table
     st.markdown(f"#### 📊 {stats['total']} Closest Historical Matches by Opening Odds")
     table_data = []
     for idx, r in enumerate(stats["rows"], 1):
@@ -913,9 +905,6 @@ with tab_analysis:
         key="match_download"
     )
 
-# ------------------------------------------
-# TAB 2: DAILY BATCH SLATE
-# ------------------------------------------
 with tab_batch:
     st.subheader(f"⚡ All Matches on {formatted_date_display} (Ranked by Probability)")
     if day_matches:
@@ -933,9 +922,6 @@ with tab_batch:
     else:
         st.info(f"No scheduled fixtures found for **{league_choice}** on **{formatted_date_display}**. Try selecting **🌐 All Leagues on Selected Date** or another date.")
 
-# ------------------------------------------
-# TAB 3: LEAGUE STANDINGS & VENUE FORM
-# ------------------------------------------
 with tab_standings:
     st.subheader(f"🏆 Current Season Standings, Venue PPG & Goal Splits — {active_league}")
     st.caption(f"Source Cited: {standings_source_citation}")
@@ -947,7 +933,7 @@ with tab_standings:
 st.divider()
 st.caption(
     "**All Integrated Data Sources:** "
-    "[ESPN League Scoreboard APIs](https://sportsapis.dev) • "
+    "[ESPN League Scoreboard APIs](https://espn.com) • "
     "[The Odds API](https://the-odds-api.com) • "
     "[Football-Data.co.uk](https://football-data.co.uk) • "
     "[OpenFootball](https://github.com)"
