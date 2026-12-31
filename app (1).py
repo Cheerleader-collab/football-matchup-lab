@@ -1135,5 +1135,10 @@ if selected_fixture:
             f"[{selected_fixture['source']}]({selected_fixture['source_url']}) for schedule + "
             f"**Custom User Odds** (`1: {ms1:.2f} | X: {ms0:.2f} | 2: {ms2:.2f}`)"
         )
-    else:
+        else:
+        odds_source_citation = (
+            f"[{selected_fixture['source']}]({selected_fixture['source_url']}) for schedule + "
+            f"**Model-Estimated Odds** from Venue PPG & Goals (`1: {ms1:.2f} | X: {ms0:.2f} | 2: {ms2:.2f}`)"
+        )
+
         
