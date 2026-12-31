@@ -677,9 +677,11 @@ def compute_match_metrics(
         w_venue, w_overall = custom_weights["venue"], custom_weights["overall"]
         w_form, w_h2h = custom_weights["form"], custom_weights["h2h"]
     elif has_live_odds:
-        w_odds, w_hist, w_venue, w_overall, w_form, w_h2h = 0.35, 0.25, 0.20, 0.10, 0.05, 0.05
+        # Balanced default: market prices inform the model but do not dominate it.
+        w_odds, w_hist, w_venue, w_overall, w_form, w_h2h = 0.25, 0.15, 0.25, 0.15, 0.10, 0.10
     else:
-        w_odds, w_hist, w_venue, w_overall, w_form, w_h2h = 0.10, 0.15, 0.35, 0.20, 0.12, 0.08
+        # Without live prices, rely more on team performance and less on fallback prices.
+        w_odds, w_hist, w_venue, w_overall, w_form, w_h2h = 0.15, 0.15, 0.30, 0.20, 0.12, 0.08
 
     factors = []
     if w_odds > 0:
@@ -688,8 +690,10 @@ def compute_match_metrics(
         factors.append(("Similar-Odds Historical Sample", w_hist, (hist1, histx, hist2)))
     if h_row and a_row:
         if w_venue > 0:
-            v1, vx, v2 = _symmetric_1x2_curve(float(h_row["Home PPG"]) - float(a_row["Away PPG"]))
-            factors.append((f"Venue PPG ({h_row['Home PPG']} vs {a_row['Away PPG']})", w_venue, (v1, vx, v2)))
+            # A modest home-field adjustment, not an automatic home-win assumption.
+            venue_diff = float(h_row["Home PPG"]) - float(a_row["Away PPG"]) + 0.12
+            v1, vx, v2 = _symmetric_1x2_curve(venue_diff)
+            factors.append((f"Venue PPG + home edge ({h_row['Home PPG']} vs {a_row['Away PPG']})", w_venue, (v1, vx, v2)))
         if w_overall > 0:
             ov1, ovx, ov2 = _symmetric_1x2_curve(float(h_row["PPG"]) - float(a_row["PPG"]))
             factors.append((f"Season PPG ({h_row['PPG']} vs {a_row['PPG']})", w_overall, (ov1, ovx, ov2)))
@@ -873,12 +877,12 @@ with st.container(border=True):
     with st.expander("🎛️ Adjust Model Weights (Optional)", expanded=False):
         use_custom_w = st.checkbox("Use custom factor weights", value=False)
         wc1, wc2, wc3 = st.columns(3)
-        w_odds = wc1.slider("Market Odds %", 0, 100, 35, 5)
-        w_hist = wc1.slider("Similar Odds Sample %", 0, 100, 25, 5)
-        w_venue = wc2.slider("Venue PPG %", 0, 100, 20, 5)
-        w_overall = wc2.slider("Season PPG %", 0, 100, 10, 5)
-        w_form = wc3.slider("Last-5 Form %", 0, 100, 5, 5)
-        w_h2h = wc3.slider("Head-to-Head %", 0, 100, 5, 5)
+        w_odds = wc1.slider("Market Odds %", 0, 100, 25, 5)
+        w_hist = wc1.slider("Similar Odds Sample %", 0, 100, 15, 5)
+        w_venue = wc2.slider("Venue PPG %", 0, 100, 25, 5)
+        w_overall = wc2.slider("Season PPG %", 0, 100, 15, 5)
+        w_form = wc3.slider("Last-5 Form %", 0, 100, 10, 5)
+        w_h2h = wc3.slider("Head-to-Head %", 0, 100, 10, 5)
 
 custom_weights = None
 if use_custom_w:
@@ -932,6 +936,17 @@ with st.container(border=True):
         f"⚖️ **BIAS-FREE 1X2 SPLIT:** **1:** {res['p1']}% | **X:** {res['px']}% | **2:** {res['p2']}%"
     )
     st.markdown(f"📌 **Goal Average:** `{res['avg_goals']:.2f}`")
+    st.markdown("#### 1X2 outcome probabilities")
+    prob_cols = st.columns(3)
+    for col, label, probability in zip(
+        prob_cols,
+        [f"{home_team} win (1)", "Draw (X)", f"{away_team} win (2)"],
+        [res["p1"], res["px"], res["p2"]],
+    ):
+        col.metric(label, f"{probability}%")
+        col.progress(probability / 100.0)
+    st.caption("These are model estimates, not guarantees. All three outcomes remain possible.")
+
     outcomes_1x2 = [
         (f"{home_team} Win (1)", res["p1"]), ("Draw (X)", res["px"]), (f"{away_team} Win (2)", res["p2"]),
     ]
