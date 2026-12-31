@@ -1,7 +1,10 @@
 import csv
 import io
+import json
+import os
 import re
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 import streamlit as st
 
@@ -64,7 +67,38 @@ OPENFOOTBALL_LEAGUES = {
 
 ALL_LEAGUES = {**EURO_LEAGUES, **EXTRA_ODDS_LEAGUES, **OPENFOOTBALL_LEAGUES}
 
+# Individual ESPN Scoreboard Slugs for dedicated league-level live fixtures & odds
+ESPN_LEAGUE_SLUGS = {
+    "eng.1": "England - Premier League (E0)",
+    "eng.2": "England - Championship (E1)",
+    "eng.3": "England - League One (E2)",
+    "eng.4": "England - League Two (E3)",
+    "sco.1": "Scotland - Premiership (SC0)",
+    "esp.1": "Spain - La Liga (SP1)",
+    "ita.1": "Italy - Serie A (I1)",
+    "ger.1": "Germany - Bundesliga (D1)",
+    "fra.1": "France - Ligue 1 (F1)",
+    "tur.1": "Turkey - Süper Lig (T1)",
+    "ned.1": "Netherlands - Eredivisie (N1)",
+    "bel.1": "Belgium - Pro League (B1)",
+    "por.1": "Portugal - Primeira Liga (P1)",
+    "gre.1": "Greece - Super League (G1)",
+    "rus.1": "Russia - Premier League",
+    "jpn.1": "Japan - J1 League",
+    "chn.1": "China - Super League",
+    "aus.1": "Australia - A-League",
+    "sau.1": "Saudi Arabia - Pro League",
+    "isr.1": "Israel - Premier League",
+    "usa.1": "USA - MLS",
+    "bra.1": "Brazil - Serie A",
+    "arg.1": "Argentina - Primera División",
+    "uefa.champions": "UEFA Champions League",
+}
+
 LIVE_ENDPOINTS = {
+    "espn_base": "https://espn.com",
+    "the_odds_api": "https://the-odds-api.com",
+    "the_odds_api_key": os.getenv("THE_ODDS_API_KEY", ""),
     "oddstake": "https://oddstake.com",
     "mackolik": "https://mackolik.com",
 }
@@ -81,10 +115,10 @@ FALLBACK_HISTORY = [
 # 2. CACHED DATA & LIVE ODDS FETCHERS
 # ==========================================
 @st.cache_data(ttl=1800)
-def fetch_url_text(url, timeout=8):
+def fetch_url_text(url, timeout=7):
     req_headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0 Safari/537.36",
-        "Accept-Language": "en-US,en;q=0.9,tr;q=0.8",
+        "Accept": "application/json,text/html,*/*",
     }
     req = urllib.request.Request(url, headers=req_headers)
     with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -96,11 +130,146 @@ def fetch_url_text(url, timeout=8):
                 continue
         return raw.decode("utf-8", errors="ignore")
 
+def _american_to_decimal(odds_val):
+    try:
+        val = float(odds_val)
+        if 1.01 <= val <= 50.0:
+            return round(val, 2)
+        if val >= 100:
+            return round((val / 100.0) + 1.0, 2)
+        if val <= -100:
+            return round((100.0 / abs(val)) + 1.0, 2)
+    except (ValueError, TypeError):
+        pass
+    return None
+
+def _fetch_single_espn_slug(slug, mapped_league):
+    """Fetches scheduled/live events and odds for one specific ESPN league slug."""
+    items = []
+    url = f"{LIVE_ENDPOINTS['espn_base']}/{slug}/scoreboard"
+    try:
+        data = json.loads(fetch_url_text(url, timeout=6))
+        league_title = data.get("leagues", [{}])[0].get("name", mapped_league)
+        for ev in data.get("events", []):
+            status_state = ev.get("status", {}).get("type", {}).get("state", "pre")
+            if status_state == "post":
+                continue  # Skip already completed matches
+            comp = ev.get("competitions", [{}])[0]
+            competitors = comp.get("competitors", [])
+            if len(competitors) < 2:
+                continue
+            home_obj = next((c for c in competitors if c.get("homeAway") == "home"), competitors[0])
+            away_obj = next((c for c in competitors if c.get("homeAway") == "away"), competitors[1])
+            home = home_obj.get("team", {}).get("displayName", "Home")
+            away = away_obj.get("team", {}).get("displayName", "Away")
+
+            ms1, ms0, ms2, u25, o25 = 2.40, 3.30, 2.85, 1.85, 1.85
+            has_live_odds = False
+            odds_list = comp.get("odds", [])
+            if odds_list:
+                o = odds_list[0]
+                h_ml = _american_to_decimal(o.get("homeTeamOdds", {}).get("moneyLine"))
+                a_ml = _american_to_decimal(o.get("awayTeamOdds", {}).get("moneyLine"))
+                d_ml = _american_to_decimal(o.get("drawOdds", {}).get("moneyLine"))
+                if h_ml and a_ml:
+                    has_live_odds = True
+                    ms1 = h_ml
+                    ms2 = a_ml
+                    if d_ml:
+                        ms0 = d_ml
+                over_ml = _american_to_decimal(o.get("overOdds"))
+                under_ml = _american_to_decimal(o.get("underOdds"))
+                if over_ml:
+                    o25 = over_ml
+                if under_ml:
+                    u25 = under_ml
+
+            odds_tag = f"1: {ms1:.2f} | X: {ms0:.2f} | 2: {ms2:.2f}" if has_live_odds else "Fixture Ready"
+            items.append({
+                "label": f"[ESPN • {league_title}] {home} vs {away} ({odds_tag})",
+                "source": f"ESPN ({slug})",
+                "mapped_league": mapped_league if mapped_league in ALL_LEAGUES else None,
+                "home": home,
+                "away": away,
+                "ms1": ms1,
+                "ms0": ms0,
+                "ms2": ms2,
+                "u25": u25,
+                "o25": o25,
+            })
+    except Exception:
+        pass
+    return items
+
 @st.cache_data(ttl=1800)
 def fetch_live_fixtures_multi_source():
-    """Pulls today's live fixtures & odds automatically from Oddstake and Mackolik."""
+    """Fetches today's fixtures & odds across 24 individual ESPN league endpoints, The Odds API, Oddstake & Mackolik."""
     fixtures = []
+    seen_pairs = set()
 
+    # 1. Parallel League-Specific ESPN Scoreboards
+    with ThreadPoolExecutor(max_workers=8) as executor:
+        futures = {
+            executor.submit(_fetch_single_espn_slug, slug, mapped): slug
+            for slug, mapped in ESPN_LEAGUE_SLUGS.items()
+        }
+        for fut in as_completed(futures):
+            for item in fut.result():
+                key = (item["home"].lower(), item["away"].lower())
+                if key not in seen_pairs:
+                    seen_pairs.add(key)
+                    fixtures.append(item)
+
+    # 2. The Odds API (Optional Free API Key)
+    odds_key = LIVE_ENDPOINTS["the_odds_api_key"]
+    if odds_key:
+        try:
+            url = f"{LIVE_ENDPOINTS['the_odds_api']}?regions=eu,uk&markets=h2h,totals&oddsFormat=decimal&apiKey={odds_key}"
+            games = json.loads(fetch_url_text(url))
+            for g in games:
+                if "soccer" not in g.get("sport_key", ""):
+                    continue
+                home, away = g.get("home_team", ""), g.get("away_team", "")
+                key = (home.lower(), away.lower())
+                if key in seen_pairs:
+                    continue
+                seen_pairs.add(key)
+                league_name = g.get("sport_title", "Soccer")
+                ms1, ms0, ms2, u25, o25 = 2.40, 3.30, 2.85, 1.85, 1.85
+                bms = g.get("bookmakers", [])
+                if bms:
+                    for mkt in bms[0].get("markets", []):
+                        if mkt.get("key") == "h2h":
+                            for out in mkt.get("outcomes", []):
+                                if out["name"] == home:
+                                    ms1 = float(out["price"])
+                                elif out["name"] == away:
+                                    ms2 = float(out["price"])
+                                elif out["name"].lower() == "draw":
+                                    ms0 = float(out["price"])
+                        elif mkt.get("key") == "totals":
+                            for out in mkt.get("outcomes", []):
+                                if out.get("point") == 2.5:
+                                    if out["name"].lower() == "over":
+                                        o25 = float(out["price"])
+                                    elif out["name"].lower() == "under":
+                                        u25 = float(out["price"])
+                fixtures.append({
+                    "label": f"[The Odds API • {league_name}] {home} vs {away} (1: {ms1:.2f} | X: {ms0:.2f} | 2: {ms2:.2f})",
+                    "source": "The Odds API",
+                    "mapped_league": None,
+                    "home": home,
+                    "away": away,
+                    "ms1": ms1,
+                    "ms0": ms0,
+                    "ms2": ms2,
+                    "u25": u25,
+                    "o25": o25,
+                })
+        except Exception:
+            pass
+
+    # 3. Oddstake Tips Fallback
     try:
         html_text = fetch_url_text(LIVE_ENDPOINTS["oddstake"])
         clean = re.sub(r"<[^>]+>", "\n", html_text)
@@ -117,21 +286,25 @@ def fetch_live_fixtures_multi_source():
                 else:
                     home, away = fav, opp
                     ms1, ms0, ms2 = odds_val, 3.40, 3.60
-                fixtures.append({
-                    "label": f"[Oddstake] {home} vs {away} ({league} • {win_pct})",
-                    "source": "Oddstake",
-                    "league": league,
-                    "home": home,
-                    "away": away,
-                    "ms1": ms1,
-                    "ms0": ms0,
-                    "ms2": ms2,
-                    "u25": 1.85,
-                    "o25": 1.85,
-                })
+                key = (home.lower(), away.lower())
+                if key not in seen_pairs:
+                    seen_pairs.add(key)
+                    fixtures.append({
+                        "label": f"[Oddstake] {home} vs {away} ({league} • {win_pct})",
+                        "source": "Oddstake",
+                        "mapped_league": None,
+                        "home": home,
+                        "away": away,
+                        "ms1": ms1,
+                        "ms0": ms0,
+                        "ms2": ms2,
+                        "u25": 1.85,
+                        "o25": 1.85,
+                    })
     except Exception:
         pass
 
+    # 4. Mackolik Program Fallback
     try:
         mk_html = fetch_url_text(LIVE_ENDPOINTS["mackolik"])
         clean_mk = re.sub(r"<[^>]+>", "\n", mk_html)
@@ -143,18 +316,21 @@ def fetch_live_fixtures_multi_source():
                 decimals = [float(x) for x in window if re.match(r"^\d+\.\d{2}$", x)]
                 if len(decimals) >= 5:
                     home, away = parts[0].strip(), parts[1].strip()
-                    fixtures.append({
-                        "label": f"[Mackolik] {home} vs {away} (1: {decimals[0]:.2f} | X: {decimals[1]:.2f} | 2: {decimals[2]:.2f})",
-                        "source": "Mackolik",
-                        "league": "Mackolik Program",
-                        "home": home,
-                        "away": away,
-                        "ms1": decimals[0],
-                        "ms0": decimals[1],
-                        "ms2": decimals[2],
-                        "u25": decimals[3],
-                        "o25": decimals[4],
-                    })
+                    key = (home.lower(), away.lower())
+                    if key not in seen_pairs:
+                        seen_pairs.add(key)
+                        fixtures.append({
+                            "label": f"[Mackolik] {home} vs {away} (1: {decimals[0]:.2f} | X: {decimals[1]:.2f} | 2: {decimals[2]:.2f})",
+                            "source": "Mackolik",
+                            "mapped_league": None,
+                            "home": home,
+                            "away": away,
+                            "ms1": decimals[0],
+                            "ms0": decimals[1],
+                            "ms2": decimals[2],
+                            "u25": decimals[3],
+                            "o25": decimals[4],
+                        })
     except Exception:
         pass
 
@@ -204,7 +380,6 @@ def _parse_csv_rows(text, league_label, season_tag):
 
 @st.cache_data(ttl=3600)
 def fetch_odds_league(league_label, code):
-    """Fetches multi-season historical CSVs with odds from Football-Data.co.uk."""
     rows = []
     if league_label in EURO_LEAGUES:
         for s in SEASONS:
@@ -223,7 +398,6 @@ def fetch_odds_league(league_label, code):
 
 @st.cache_data(ttl=3600)
 def fetch_openfootball_scores(txt_url):
-    """Parses recent match scores from OpenFootball Football.TXT datasets."""
     matches = []
     try:
         text = fetch_url_text(txt_url)
@@ -250,13 +424,11 @@ def load_global_odds_pool():
     return pool
 
 def get_current_season_matches(league_rows, is_euro):
-    """Isolates only the latest active season's matches for accurate standings & form."""
     if not league_rows:
         return []
     if is_euro:
         latest_season = league_rows[0]["season"]
         return [r for r in league_rows if r["season"] == latest_season]
-    # For extra CSVs (which combine multiple years), isolate the latest Season value or last ~300 matches
     seasons_present = [str(r.get("season", "")) for r in league_rows if r.get("season")]
     if seasons_present and seasons_present[-1] != "latest":
         latest_val = seasons_present[-1]
@@ -281,10 +453,10 @@ def extract_league_teams(selected_league, league_val):
     return sorted(teams)
 
 # ==========================================
-# 3. STANDINGS, FORM, H2H & ODDS ENGINE
+# 3. STANDINGS (WITH HOME/AWAY PPG), H2H & ODDS
 # ==========================================
 def build_league_standings(season_matches):
-    """Calculates full league standings, PPG, and last-5 form from current-season results."""
+    """Calculates league standings with Overall PPG, Home PPG, Away PPG, and Last-5 Form."""
     table = {}
     for m in season_matches:
         try:
@@ -294,10 +466,18 @@ def build_league_standings(season_matches):
         h, a = m["home"], m["away"]
         for t in (h, a):
             if t not in table:
-                table[t] = {"Team": t, "P": 0, "W": 0, "D": 0, "L": 0, "GF": 0, "GA": 0, "Pts": 0, "form_list": []}
+                table[t] = {
+                    "Team": t,
+                    "P": 0, "W": 0, "D": 0, "L": 0, "GF": 0, "GA": 0, "Pts": 0,
+                    "HP": 0, "HW": 0, "HD": 0, "HL": 0, "HPts": 0,
+                    "AP": 0, "AW": 0, "AD": 0, "AL": 0, "APts": 0,
+                    "form_list": [],
+                }
 
         table[h]["P"] += 1
         table[a]["P"] += 1
+        table[h]["HP"] += 1
+        table[a]["AP"] += 1
         table[h]["GF"] += hg
         table[h]["GA"] += ag
         table[a]["GF"] += ag
@@ -305,21 +485,31 @@ def build_league_standings(season_matches):
 
         if hg > ag:
             table[h]["W"] += 1
+            table[h]["HW"] += 1
             table[h]["Pts"] += 3
+            table[h]["HPts"] += 3
             table[a]["L"] += 1
+            table[a]["AL"] += 1
             table[h]["form_list"].append("W")
             table[a]["form_list"].append("L")
         elif hg < ag:
             table[a]["W"] += 1
+            table[a]["AW"] += 1
             table[a]["Pts"] += 3
+            table[a]["APts"] += 3
             table[h]["L"] += 1
+            table[h]["HL"] += 1
             table[a]["form_list"].append("W")
             table[h]["form_list"].append("L")
         else:
             table[h]["D"] += 1
             table[a]["D"] += 1
+            table[h]["HD"] += 1
+            table[a]["AD"] += 1
             table[h]["Pts"] += 1
             table[a]["Pts"] += 1
+            table[h]["HPts"] += 1
+            table[a]["APts"] += 1
             table[h]["form_list"].append("D")
             table[a]["form_list"].append("D")
 
@@ -330,6 +520,8 @@ def build_league_standings(season_matches):
     for pos, row in enumerate(standings, 1):
         gd = row["GF"] - row["GA"]
         ppg = row["Pts"] / row["P"] if row["P"] > 0 else 0.0
+        h_ppg = row["HPts"] / row["HP"] if row["HP"] > 0 else 0.0
+        a_ppg = row["APts"] / row["AP"] if row["AP"] > 0 else 0.0
         last5 = " ".join(row["form_list"][-5:])
         formatted.append({
             "Pos": pos,
@@ -342,6 +534,10 @@ def build_league_standings(season_matches):
             "GD": f"{gd:+d}",
             "Pts": row["Pts"],
             "PPG": f"{ppg:.2f}",
+            "Home PPG": f"{h_ppg:.2f}",
+            "Away PPG": f"{a_ppg:.2f}",
+            "Home W-D-L": f"{row['HW']}-{row['HD']}-{row['HL']}",
+            "Away W-D-L": f"{row['AW']}-{row['AD']}-{row['AL']}",
             "Last 5": last5,
         })
     return formatted
@@ -470,22 +666,27 @@ with st.container(border=True):
 
     mode = st.radio(
         "Input Mode",
-        ["Manual League & Team Selector", "Auto-Load Today's Live Odds (Oddstake & Mackolik)"],
+        ["Auto-Load Today's Live Odds (24 ESPN Leagues / Odds API)", "Manual League & Team Selector"],
         horizontal=True
     )
 
     selected_live = None
-    if mode == "Auto-Load Today's Live Odds (Oddstake & Mackolik)":
+    if mode.startswith("Auto-Load"):
         if live_fixtures:
             live_labels = [f["label"] for f in live_fixtures]
-            chosen_lbl = st.selectbox("Select Today's Fixture", live_labels)
+            chosen_lbl = st.selectbox(f"Select Today's Live Fixture ({len(live_fixtures)} available)", live_labels)
             selected_live = next(f for f in live_fixtures if f["label"] == chosen_lbl)
         else:
-            st.warning("Live feed temporarily rate-limited; switched to Manual League & Team Selector.")
+            st.warning("No live fixtures scheduled right now; switched to Manual League & Team Selector.")
             mode = "Manual League & Team Selector"
 
+    league_list = list(ALL_LEAGUES.keys())
+    default_league_idx = 4
+    if selected_live and selected_live.get("mapped_league") in league_list:
+        default_league_idx = league_list.index(selected_live["mapped_league"])
+
     top_c1, top_c2 = st.columns([2, 1])
-    selected_league = top_c1.selectbox("League (for Standings & Historical Pool)", list(ALL_LEAGUES.keys()), index=4)
+    selected_league = top_c1.selectbox("League (for Standings & Historical Pool)", league_list, index=default_league_idx)
     league_val = ALL_LEAGUES[selected_league]
     search_scope = top_c2.selectbox(
         "Source Fallback Mode",
@@ -531,7 +732,7 @@ selected_league_rows = []
 active_source_log = []
 
 if selected_live:
-    active_source_log.append(f"Live Fixture Odds: **{selected_live['source']}**")
+    active_source_log.append(f"Live Fixture: **{selected_live['source']}**")
 
 if is_openfootball_only:
     of_league_matches = fetch_openfootball_scores(league_val)
@@ -554,27 +755,27 @@ else:
 
 st.caption(" • ".join(active_source_log))
 
-# Build Current-Season Standings & Form Table
+# Build Current-Season Standings & Home/Away PPG Splits
 standings_data = build_league_standings(current_season_matches)
 if standings_data:
-    home_row = next((s for s in standings_data if s["Team"].lower() == home_team.lower()), None)
-    away_row = next((s for s in standings_data if s["Team"].lower() == away_team.lower()), None)
+    home_row = next((s for s in standings_data if s["Team"].lower() in home_team.lower() or home_team.lower() in s["Team"].lower()), None)
+    away_row = next((s for s in standings_data if s["Team"].lower() in away_team.lower() or away_team.lower() in s["Team"].lower()), None)
 
     if home_row and away_row:
-        st.markdown(f"#### 📋 Current Season Table & Form ({selected_league})")
+        st.markdown(f"#### 📋 Current Season Table, Form & Venue PPG ({selected_league})")
         fc1, fc2 = st.columns(2)
         fc1.info(
-            f"**#{home_row['Pos']} {home_row['Team']}**  \n"
-            f"Pts: **{home_row['Pts']}** ({home_row['P']} GP • **{home_row['PPG']} PPG**) | GD: **{home_row['GD']}**  \n"
-            f"Last 5 Form: `{home_row['Last 5']}`"
+            f"**#{home_row['Pos']} {home_row['Team']}** (Overall: **{home_row['PPG']} PPG**)  \n"
+            f"🏠 **Home PPG:** **{home_row['Home PPG']}** (W-D-L: `{home_row['Home W-D-L']}`)  \n"
+            f"Pts: **{home_row['Pts']}** ({home_row['P']} GP) • Last 5: `{home_row['Last 5']}`"
         )
         fc2.info(
-            f"**#{away_row['Pos']} {away_row['Team']}**  \n"
-            f"Pts: **{away_row['Pts']}** ({away_row['P']} GP • **{away_row['PPG']} PPG**) | GD: **{away_row['GD']}**  \n"
-            f"Last 5 Form: `{away_row['Last 5']}`"
+            f"**#{away_row['Pos']} {away_row['Team']}** (Overall: **{away_row['PPG']} PPG**)  \n"
+            f"✈️ **Away PPG:** **{away_row['Away PPG']}** (W-D-L: `{away_row['Away W-D-L']}`)  \n"
+            f"Pts: **{away_row['Pts']}** ({away_row['P']} GP) • Last 5: `{away_row['Last 5']}`"
         )
 
-    with st.expander(f"🏆 Full League Standings & Recent Form — {selected_league}", expanded=False):
+    with st.expander(f"🏆 Full League Standings, Home/Away PPG & Form — {selected_league}", expanded=False):
         st.dataframe(standings_data, use_container_width=True, hide_index=True)
 
 # Head-to-Head (H2H) Section
@@ -692,11 +893,10 @@ st.success(
 st.divider()
 st.caption(
     "**Integrated Sources:** "
+    "[ESPN League Scoreboard APIs](https://espn.com) • "
+    "[The Odds API](https://the-odds-api.com) • "
     "[Oddstake Tips](https://oddstake.com) • "
     "[Mackolik İddaa Programı](https://mackolik.com) • "
     "[Football-Data.co.uk](https://football-data.co.uk) • "
-    "[OpenFootball](https://github.com) • "
-    "[football-data.org](https://football-data.org) • "
-    "[OpenLigaDB](https://openligadb.de) • "
-    "[StatsBomb](https://github.com)"
+    "[OpenFootball](https://github.com)"
 )
