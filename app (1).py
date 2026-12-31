@@ -1,34 +1,69 @@
 import csv
 import io
-import json
 import os
+import re
 import urllib.request
 from datetime import datetime
 import streamlit as st
 
-st.set_page_config(page_title="Analysis Room", page_icon="⚽", layout="centered")
+st.set_page_config(page_title="Analysis Room | Global Leagues", page_icon="⚽", layout="centered")
 
 # ==========================================
-# 1. DATA SOURCE CONFIGURATION
+# 1. GLOBAL LEAGUE CONFIGURATION
 # ==========================================
-SOURCES = {
-    "football_data_uk": "https://football-data.co.uk",
-    "openfootball_json": "https://githubusercontent.com",
-    "openligadb_api": "https://openligadb.de",
-    "football_data_org_url": "https://football-data.org",
-    "football_data_org_key": os.getenv("FOOTBALL_DATA_API_KEY", ""),
+SEASONS = ["2627", "2526", "2425"]
+
+EURO_LEAGUES = {
+    "England - Premier League (E0)": "E0",
+    "England - Championship (E1)": "E1",
+    "England - League One (E2)": "E2",
+    "England - League Two (E3)": "E3",
+    "Scotland - Premiership (SC0)": "SC0",
+    "Scotland - Championship (SC1)": "SC1",
+    "Scotland - League One (SC2)": "SC2",
+    "Scotland - League Two (SC3)": "SC3",
+    "Spain - La Liga (SP1)": "SP1",
+    "Spain - Segunda División (SP2)": "SP2",
+    "Italy - Serie A (I1)": "I1",
+    "Italy - Serie B (I2)": "I2",
+    "Germany - Bundesliga (D1)": "D1",
+    "Germany - 2. Bundesliga (D2)": "D2",
+    "France - Ligue 1 (F1)": "F1",
+    "France - Ligue 2 (F2)": "F2",
+    "Turkey - Süper Lig (T1)": "T1",
+    "Netherlands - Eredivisie (N1)": "N1",
+    "Belgium - Pro League (B1)": "B1",
+    "Portugal - Primeira Liga (P1)": "P1",
+    "Greece - Super League (G1)": "G1",
 }
 
-UPCOMING_MATCHES = [
-    {
-        "home": "Gillingham",
-        "away": "Barnet",
-        "league_csv": "https://football-data.co.uk",
-        "current_odds": {"ms1": 2.83, "ms0": 3.07, "ms2": 1.76, "u25": 1.71, "o25": 1.51},
-        "primary_pick": "Over 2.5 Goals",
-        "secondary_pick": "Over 3.5 Goals",
-    }
-]
+EXTRA_ODDS_LEAGUES = {
+    "Japan - J1 League": "JPN",
+    "China - Super League": "CHN",
+    "Russia - Premier League": "RUS",
+    "Austria - Bundesliga": "AUT",
+    "Denmark - Superliga": "DNK",
+    "Switzerland - Super League": "SWZ",
+    "Poland - Ekstraklasa": "POL",
+    "Romania - Liga 1": "ROU",
+    "Finland - Veikkausliiga": "FIN",
+    "Ireland - Premier Division": "IRL",
+    "Norway - Eliteserien": "NOR",
+    "Sweden - Allsvenskan": "SWE",
+    "USA - MLS": "USA",
+    "Brazil - Serie A": "BRA",
+    "Argentina - Primera División": "ARG",
+}
+
+OPENFOOTBALL_LEAGUES = {
+    "Australia - A-League": "https://githubusercontent.com",
+    "Saudi Arabia - Pro League": "https://githubusercontent.com",
+    "Israel - Premier League": "https://githubusercontent.com",
+    "Egypt - Premier League": "https://githubusercontent.com",
+    "Kazakhstan - Premier League": "https://githubusercontent.com",
+}
+
+ALL_LEAGUES = {**EURO_LEAGUES, **EXTRA_ODDS_LEAGUES, **OPENFOOTBALL_LEAGUES}
 
 FALLBACK_HISTORY = [
     {"home": "Rushden & D", "away": "Barnet", "ms1": 2.51, "ms0": 3.26, "ms2": 2.22, "u25": 1.72, "o25": 1.66, "ht": "0-0", "ft": "1-2"},
@@ -51,41 +86,74 @@ def fetch_url_text(url, headers=None, timeout=8):
         return resp.read().decode("utf-8", errors="ignore")
 
 @st.cache_data(ttl=3600)
-def fetch_football_data_uk(csv_url):
-    try:
-        text = fetch_url_text(csv_url)
-        reader = csv.DictReader(io.StringIO(text))
-        rows = []
-        for r in reader:
-            try:
-                if not r.get("FTHG") or not r.get("B365H") or not r.get("B365>2.5"):
+def fetch_odds_league(league_label, code):
+    """Fetches historical CSVs with odds from Football-Data.co.uk."""
+    if league_label in EURO_LEAGUES:
+        urls = [f"https://football-data.co.uk{s}/{code}.csv" for s in SEASONS]
+    else:
+        urls = [f"https://football-data.co.uk{code}.csv"]
+
+    rows = []
+    for url in urls:
+        try:
+            text = fetch_url_text(url)
+            reader = csv.DictReader(io.StringIO(text))
+            for r in reader:
+                try:
+                    home = r.get("HomeTeam") or r.get("Home")
+                    away = r.get("AwayTeam") or r.get("Away")
+                    fthg = r.get("FTHG") or r.get("HG")
+                    ftag = r.get("FTAG") or r.get("AG")
+                    hthg = r.get("HTHG")
+                    htag = r.get("HTAG")
+
+                    ms1 = r.get("B365H") or r.get("AvgH") or r.get("MaxH")
+                    ms0 = r.get("B365D") or r.get("AvgD") or r.get("MaxD")
+                    ms2 = r.get("B365A") or r.get("AvgA") or r.get("MaxA")
+                    o25 = r.get("B365>2.5") or r.get("Avg>2.5") or r.get("Max>2.5")
+                    u25 = r.get("B365<2.5") or r.get("Avg<2.5") or r.get("Max<2.5")
+
+                    if not (home and away and fthg is not None and ftag is not None and ms1 and ms0 and ms2):
+                        continue
+
+                    ht = f"{int(float(hthg))}-{int(float(htag))}" if hthg and htag else "-"
+                    ft = f"{int(float(fthg))}-{int(float(ftag))}"
+
+                    rows.append({
+                        "home": home.strip(),
+                        "away": away.strip(),
+                        "ms1": float(ms1),
+                        "ms0": float(ms0),
+                        "ms2": float(ms2),
+                        "u25": float(u25) if u25 else 0.0,
+                        "o25": float(o25) if o25 else 0.0,
+                        "ht": ht,
+                        "ft": ft,
+                    })
+                except (ValueError, TypeError):
                     continue
-                ht = f"{int(float(r['HTHG']))}-{int(float(r['HTAG']))}" if r.get("HTHG") and r.get("HTAG") else "-"
-                ft = f"{int(float(r['FTHG']))}-{int(float(r['FTAG']))}"
-                rows.append({
-                    "home": r["HomeTeam"],
-                    "away": r["AwayTeam"],
-                    "ms1": float(r["B365H"]),
-                    "ms0": float(r["B365D"]),
-                    "ms2": float(r["B365A"]),
-                    "u25": float(r["B365<2.5"]),
-                    "o25": float(r["B365>2.5"]),
-                    "ht": ht,
-                    "ft": ft,
-                })
-            except (ValueError, KeyError):
-                continue
-        return rows
-    except Exception:
-        return []
+        except Exception:
+            continue
+    return rows
 
 @st.cache_data(ttl=3600)
-def fetch_json_count(url, key=None, headers=None):
+def fetch_openfootball_scores(txt_url):
+    """Parses recent match scores from OpenFootball Football.TXT datasets."""
+    matches = []
     try:
-        data = json.loads(fetch_url_text(url, headers=headers))
-        return len(data.get(key, [])) if key else len(data)
+        text = fetch_url_text(txt_url)
+        pattern = re.compile(r"^\s*(?:[\d.:]+\s+)?(.+?)\s+(\d+)-(\d+)\s+(.+?)\s*$")
+        for line in text.splitlines():
+            m = pattern.match(line)
+            if m and not line.strip().startswith("#"):
+                matches.append({
+                    "home": m.group(1).strip(),
+                    "away": m.group(4).strip(),
+                    "ft": f"{m.group(2)}-{m.group(3)}",
+                })
     except Exception:
-        return 0
+        pass
+    return matches
 
 # ==========================================
 # 3. SIMILAR ODDS & STATS ENGINE
@@ -96,11 +164,12 @@ def find_similar_matches(all_rows, target_odds, limit=5):
 
     scored = []
     for r in all_rows:
+        o25_diff = (r["o25"] - target_odds["o25"]) ** 2 if r["o25"] > 0 else 0.0
         dist = (
             (r["ms1"] - target_odds["ms1"]) ** 2 +
             (r["ms0"] - target_odds["ms0"]) ** 2 +
             (r["ms2"] - target_odds["ms2"]) ** 2 +
-            (r["o25"] - target_odds["o25"]) ** 2
+            o25_diff
         ) ** 0.5
         scored.append((dist, r))
 
@@ -137,77 +206,130 @@ def calculate_stats(history):
     }
 
 # ==========================================
-# 4. STREAMLIT UI RENDERING
+# 4. SIDEBAR CONTROLS
+# ==========================================
+with st.sidebar:
+    st.header("⚙️ League & Match Setup")
+    selected_league = st.selectbox("Select League", list(ALL_LEAGUES.keys()), index=5)
+    league_val = ALL_LEAGUES[selected_league]
+
+    search_scope = st.radio(
+        "Odds Comparison Pool",
+        ["Selected League Only", "Global Pool (All Odds Leagues)"],
+        index=0
+    )
+
+    st.subheader("Fixture & Opening Odds")
+    home_team = st.text_input("Home Team", value="St Johnstone")
+    away_team = st.text_input("Away Team", value="Aberdeen")
+
+    col1, col2, col3 = st.columns(3)
+    ms1 = col1.number_input("1 (Home)", min_value=1.01, value=2.40, step=0.05)
+    ms0 = col2.number_input("X (Draw)", min_value=1.01, value=3.30, step=0.05)
+    ms2 = col3.number_input("2 (Away)", min_value=1.01, value=2.85, step=0.05)
+
+    col4, col5 = st.columns(2)
+    u25 = col4.number_input("Under 2.5", min_value=1.01, value=1.80, step=0.05)
+    o25 = col5.number_input("Over 2.5", min_value=1.01, value=1.95, step=0.05)
+
+    sample_size = st.slider("Similar Matches to Compare", min_value=5, max_value=15, value=5)
+
+# ==========================================
+# 5. MAIN DASHBOARD RENDERING
 # ==========================================
 st.title("⚽ Analysis Room")
-st.caption(f"Last Updated: {datetime.now().strftime('%d %b %Y, %H:%M')}")
+st.caption(f"League: **{selected_league}** • Last Updated: {datetime.now().strftime('%d %b %Y, %H:%M')}")
 
-of_count = fetch_json_count(SOURCES["openfootball_json"], key="matches")
-liga_count = fetch_json_count(SOURCES["openligadb_api"])
-fd_headers = {"X-Auth-Token": SOURCES["football_data_org_key"]} if SOURCES["football_data_org_key"] else None
-fd_org_count = fetch_json_count(SOURCES["football_data_org_url"], key="matches", headers=fd_headers) if fd_headers else 0
+is_openfootball_only = selected_league in OPENFOOTBALL_LEAGUES
+of_league_matches = []
 
-for match in UPCOMING_MATCHES:
-    all_rows = fetch_football_data_uk(match["league_csv"])
-    history = find_similar_matches(all_rows, match["current_odds"], limit=5)
-    stats = calculate_stats(history)
+if is_openfootball_only:
+    of_league_matches = fetch_openfootball_scores(league_val)
+    st.info(
+        f"**{selected_league}** uses OpenFootball match results ({len(of_league_matches)} matches loaded). "
+        "Because OpenFootball does not publish bookmaker odds, odds matching below automatically searches the **Global Odds Pool**."
+    )
 
-    table_data = []
-    for idx, r in enumerate(stats["rows"], 1):
-        table_data.append({
-            "#": idx,
-            "Home": r["home"],
-            "Away": r["away"],
-            "1": f"{r['ms1']:.2f}",
-            "X": f"{r['ms0']:.2f}",
-            "2": f"{r['ms2']:.2f}",
-            "U 2.5": f"{r['u25']:.2f}",
-            "O 2.5": f"{r['o25']:.2f}",
-            "HT": r["ht"],
-            "FT": r["ft"],
-            "O/U 2.5": r["res_25"],
-            "O/U 3.5": r["res_35"],
-            "O/U 4.5": r["res_45"],
-        })
+if search_scope == "Selected League Only" and not is_openfootball_only:
+    all_rows = fetch_odds_league(selected_league, league_val)
+else:
+    all_rows = []
+    for lbl, code in {**EURO_LEAGUES, **EXTRA_ODDS_LEAGUES}.items():
+        all_rows.extend(fetch_odds_league(lbl, code))
 
-    cur = match["current_odds"]
+target_odds = {"ms1": ms1, "ms0": ms0, "ms2": ms2, "u25": u25, "o25": o25}
+history = find_similar_matches(all_rows, target_odds, limit=sample_size)
+stats = calculate_stats(history)
+
+# Historical Odds Table
+table_data = []
+for idx, r in enumerate(stats["rows"], 1):
     table_data.append({
-        "#": stats["total"] + 1,
-        "Home": match["home"].upper(),
-        "Away": match["away"].upper(),
-        "1": f"{cur['ms1']:.2f}",
-        "X": f"{cur['ms0']:.2f}",
-        "2": f"{cur['ms2']:.2f}",
-        "U 2.5": f"{cur['u25']:.2f}",
-        "O 2.5": f"{cur['o25']:.2f}",
-        "HT": "-",
-        "FT": "-",
-        "O/U 2.5": "-",
-        "O/U 3.5": "-",
-        "O/U 4.5": "-",
+        "#": idx,
+        "Home": r["home"],
+        "Away": r["away"],
+        "1": f"{r['ms1']:.2f}",
+        "X": f"{r['ms0']:.2f}",
+        "2": f"{r['ms2']:.2f}",
+        "U 2.5": f"{r['u25']:.2f}" if r["u25"] > 0 else "-",
+        "O 2.5": f"{r['o25']:.2f}" if r["o25"] > 0 else "-",
+        "HT": r["ht"],
+        "FT": r["ft"],
+        "O/U 2.5": r["res_25"],
+        "O/U 3.5": r["res_35"],
+        "O/U 4.5": r["res_45"],
     })
 
-    st.dataframe(table_data, use_container_width=True, hide_index=True)
+table_data.append({
+    "#": stats["total"] + 1,
+    "Home": home_team.upper(),
+    "Away": away_team.upper(),
+    "1": f"{ms1:.2f}",
+    "X": f"{ms0:.2f}",
+    "2": f"{ms2:.2f}",
+    "U 2.5": f"{u25:.2f}",
+    "O 2.5": f"{o25:.2f}",
+    "HT": "-",
+    "FT": "-",
+    "O/U 2.5": "-",
+    "O/U 3.5": "-",
+    "O/U 4.5": "-",
+})
 
-    st.subheader(f"⚽ {match['home'].upper()} vs {match['away'].upper()}")
-    st.write(f"At least 3 goals were scored in **{stats['o25'][0]} out of {stats['total']}** past matchups with similar odds.")
-    st.markdown(f"""
+st.dataframe(table_data, use_container_width=True, hide_index=True)
+
+# Pick Generation
+o25_pct = stats["o25"][1]
+o35_pct = stats["o35"][1]
+primary_pick = "Over 2.5 Goals" if o25_pct >= 60 else "Under 2.5 Goals"
+secondary_pick = "Over 3.5 Goals" if o35_pct >= 50 else "Both Teams to Score / Goal Line"
+
+st.subheader(f"⚽ {home_team.upper()} vs {away_team.upper()}")
+st.write(
+    f"Searched **{len(all_rows):,}** historical matches. "
+    f"At least 3 goals were scored in **{stats['o25'][0]} out of {stats['total']}** past matchups with similar odds."
+)
+st.markdown(f"""
 - 📊 **Over 2.5 Goals:** {stats['o25'][0]}/{stats['total']} ({stats['o25'][1]}%)
 - 📊 **Over 3.5 Goals:** {stats['o35'][0]}/{stats['total']} ({stats['o35'][1]}%)
 - 📊 **Over 4.5 Goals:** {stats['o45'][0]}/{stats['total']} ({stats['o45'][1]}%)
-    """)
-    st.write(f"📌 **Goal average:** {stats['avg']:.2f}")
-    st.info(
-        f"Our primary selection for this match is **{match['primary_pick']}**. "
-        f"**{match['secondary_pick']}** is higher risk, but also worth considering."
-    )
+""")
+st.write(f"📌 **Goal average:** {stats['avg']:.2f}")
+st.success(
+    f"Our primary selection for this match is **{primary_pick}**. "
+    f"**{secondary_pick}** is higher risk, but also worth considering."
+)
+
+if of_league_matches:
+    with st.expander(f"📋 Recent Results in {selected_league} (OpenFootball)"):
+        st.dataframe(of_league_matches[-15:], use_container_width=True, hide_index=True)
 
 st.divider()
 st.caption(
-    f"**Data Sources:** [Football-Data.co.uk](https://football-data.co.uk) • "
-    f"[football-data.org](https://football-data.org) ({fd_org_count} matches) • "
-    f"[OpenLigaDB](https://openligadb.de) ({liga_count} matches) • "
-    f"[OpenFootball](https://github.com) ({of_count} matches) • "
-    f"[StatsBomb](https://github.com) • "
-    f"[Mackolik](https://mackolik.com)"
+    "**Data Sources:** [Football-Data.co.uk](https://football-data.co.uk) • "
+    "[OpenFootball](https://github.com) • "
+    "[football-data.org](https://football-data.org) • "
+    "[OpenLigaDB](https://openligadb.de) • "
+    "[StatsBomb](https://github.com) • "
+    "[Mackolik](https://mackolik.com)"
 )
