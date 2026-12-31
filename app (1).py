@@ -669,55 +669,62 @@ def load_global_historical_pool():
 # 3. STANDINGS, H2H, POISSON xG & BIAS-FREE 1X2 ENGINE
 # ==========================================
 def build_standings_from_matches(season_matches):
+    """Build team statistics and an in-season Elo rating from completed matches.
+
+    Elo is calculated in the order supplied by the source. Callers should pass
+    one season in chronological order; no future/current fixture is included.
+    """
     table = {}
+    elo = {}
     for m in season_matches:
         try:
             hg, ag = map(int, m["ft"].split("-"))
-        except Exception:
+            h, a = m["home"], m["away"]
+        except (KeyError, TypeError, ValueError):
             continue
-        h, a = m["home"], m["away"]
-        for t in (h, a):
-            if t not in table:
-                table[t] = {
-                    "Team": t, "P": 0, "W": 0, "D": 0, "L": 0, "GF": 0, "GA": 0, "Pts": 0,
-                    "HP": 0, "HPts": 0, "HGF": 0, "HGA": 0,
-                    "AP": 0, "APts": 0, "AGF": 0, "AGA": 0, "form": [],
+        for team in (h, a):
+            if team not in table:
+                table[team] = {
+                    "Team": team, "P": 0, "W": 0, "D": 0, "L": 0,
+                    "GF": 0, "GA": 0, "Pts": 0, "HP": 0, "HPts": 0,
+                    "HGF": 0, "HGA": 0, "AP": 0, "APts": 0,
+                    "AGF": 0, "AGA": 0, "form": [],
                 }
-        table[h]["P"] += 1
-        table[a]["P"] += 1
-        table[h]["HP"] += 1
-        table[a]["AP"] += 1
-        table[h]["GF"] += hg
-        table[h]["GA"] += ag
-        table[h]["HGF"] += hg
-        table[h]["HGA"] += ag
-        table[a]["GF"] += ag
-        table[a]["GA"] += hg
-        table[a]["AGF"] += ag
-        table[a]["AGA"] += hg
+                elo[team] = 1500.0
+        # Elo expected score; a small home advantage is represented in the rating model.
+        rh, ra = elo[h], elo[a]
+        expected_h = 1.0 / (1.0 + 10.0 ** ((ra - (rh + 55.0)) / 400.0))
+        expected_a = 1.0 - expected_h
         if hg > ag:
-            table[h]["W"] += 1
-            table[h]["Pts"] += 3
-            table[h]["HPts"] += 3
-            table[a]["L"] += 1
-            table[h]["form"].append("W")
-            table[a]["form"].append("L")
+            score_h, score_a = 1.0, 0.0
         elif hg < ag:
-            table[a]["W"] += 1
-            table[a]["Pts"] += 3
-            table[a]["APts"] += 3
-            table[h]["L"] += 1
-            table[a]["form"].append("W")
-            table[h]["form"].append("L")
+            score_h, score_a = 0.0, 1.0
         else:
-            table[h]["D"] += 1
-            table[a]["D"] += 1
-            table[h]["Pts"] += 1
-            table[a]["Pts"] += 1
-            table[h]["HPts"] += 1
-            table[a]["APts"] += 1
-            table[h]["form"].append("D")
-            table[a]["form"].append("D")
+            score_h = score_a = 0.5
+        margin_mult = min(1.5, 1.0 + 0.15 * max(0, abs(hg - ag) - 1))
+        elo[h] += 20.0 * margin_mult * (score_h - expected_h)
+        elo[a] += 20.0 * margin_mult * (score_a - expected_a)
+
+        table[h]["P"] += 1; table[a]["P"] += 1
+        table[h]["HP"] += 1; table[a]["AP"] += 1
+        table[h]["GF"] += hg; table[h]["GA"] += ag
+        table[h]["HGF"] += hg; table[h]["HGA"] += ag
+        table[a]["GF"] += ag; table[a]["GA"] += hg
+        table[a]["AGF"] += ag; table[a]["AGA"] += hg
+        if hg > ag:
+            table[h]["W"] += 1; table[h]["Pts"] += 3; table[h]["HPts"] += 3
+            table[a]["L"] += 1
+            table[h]["form"].append("W"); table[a]["form"].append("L")
+        elif hg < ag:
+            table[a]["W"] += 1; table[a]["Pts"] += 3; table[a]["APts"] += 3
+            table[h]["L"] += 1
+            table[a]["form"].append("W"); table[h]["form"].append("L")
+        else:
+            table[h]["D"] += 1; table[a]["D"] += 1
+            table[h]["Pts"] += 1; table[a]["Pts"] += 1
+            table[h]["HPts"] += 1; table[a]["APts"] += 1
+            table[h]["form"].append("D"); table[a]["form"].append("D")
+
     ranked = sorted(table.values(), key=lambda x: (x["Pts"], x["GF"] - x["GA"], x["GF"]), reverse=True)
     out = []
     for pos, r in enumerate(ranked, 1):
@@ -729,6 +736,7 @@ def build_standings_from_matches(season_matches):
             "Home GF/G": f"{r['HGF'] / hp:.2f}", "Home GA/G": f"{r['HGA'] / hp:.2f}",
             "Away PPG": f"{r['APts'] / ap:.2f}", "Away GF/G": f"{r['AGF'] / ap:.2f}",
             "Away GA/G": f"{r['AGA'] / ap:.2f}", "Last 5": " ".join(r["form"][-5:]),
+            "Elo": round(elo[r["Team"]], 1),
         })
     return out
 
@@ -751,6 +759,58 @@ def _symmetric_1x2_curve(diff: float, scale: float = 1.65, base_draw: float = 0.
     rem = 1.0 - draw_p
     home_share = 1.0 / (1.0 + math.exp(-scale * diff))
     return rem * home_share * 100.0, draw_p * 100.0, rem * (1.0 - home_share) * 100.0
+
+
+def walk_forward_elo_backtest(matches, min_train=10):
+    """Leakage-safe Elo baseline backtest using only earlier matches per prediction."""
+    valid = []
+    for row in matches:
+        try:
+            hg, ag = map(int, row["ft"].split("-"))
+            if row.get("home") and row.get("away"):
+                valid.append((row, hg, ag))
+        except (KeyError, TypeError, ValueError):
+            continue
+    # Football-Data rows are generally chronological; sort where dates parse cleanly.
+    def sort_key(item):
+        raw = str(item[0].get("date", ""))
+        for fmt in ("%d/%m/%y", "%d/%m/%Y", "%Y-%m-%d"):
+            try:
+                return datetime.strptime(raw, fmt)
+            except ValueError:
+                pass
+        return datetime.min
+    valid.sort(key=sort_key)
+    ratings = {}
+    scored = []
+    for row, hg, ag in valid:
+        home, away = row["home"], row["away"]
+        rh, ra = ratings.get(home, 1500.0), ratings.get(away, 1500.0)
+        diff = (rh + 55.0 - ra) / 400.0
+        home_share = 1.0 / (1.0 + 10.0 ** (-diff))
+        draw = 0.27
+        p_home = (1.0 - draw) * home_share
+        p_away = (1.0 - draw) * (1.0 - home_share)
+        probs = [p_home, draw, p_away]
+        actual = 0 if hg > ag else (1 if hg == ag else 2)
+        if len(scored) >= min_train:
+            scored.append((probs, actual))
+        else:
+            scored.append((probs, actual))
+        # Update only after recording this match's pre-match prediction.
+        expected_h = 1.0 / (1.0 + 10.0 ** ((ra - (rh + 55.0)) / 400.0))
+        expected_a = 1.0 - expected_h
+        score_h = 1.0 if hg > ag else (0.5 if hg == ag else 0.0)
+        score_a = 1.0 - score_h
+        margin_mult = min(1.5, 1.0 + 0.15 * max(0, abs(hg - ag) - 1))
+        ratings[home] = rh + 20.0 * margin_mult * (score_h - expected_h)
+        ratings[away] = ra + 20.0 * margin_mult * (score_a - expected_a)
+    evaluated = scored[min_train:]
+    if not evaluated:
+        return None
+    correct = sum(max(range(3), key=lambda i: p[i]) == actual for p, actual in evaluated)
+    brier = sum(sum((p[i] - (1.0 if i == actual else 0.0)) ** 2 for i in range(3)) for p, actual in evaluated) / len(evaluated)
+    return {"matches": len(evaluated), "accuracy": correct / len(evaluated) * 100.0, "brier": brier}
 
 
 def estimate_odds_from_standings(h_row, a_row):
@@ -795,17 +855,15 @@ def compute_match_metrics(
     weighted_matches, current_odds, h_row=None, a_row=None, h2h_list=None,
     has_live_odds=True, custom_weights=None,
 ):
-    """Calculate goal summaries separately from an odds-independent 1X2 model.
+    """Compute odds-independent 1X2 probabilities and separate goal summaries.
 
-    The 1X2 probabilities use team performance, venue performance, recent form
-    and H2H only. Market prices and similar-odds match outcomes are deliberately
-    excluded so they cannot steer the result probabilities.
+    1X2 uses attack, defence, venue splits, recent form, Elo, overall record
+    and a small recent-H2H contribution. Bookmaker prices and similar-odds
+    outcomes are never used as 1X2 inputs.
     """
-    n = max(len(weighted_matches), 1)
-    total_w = sum(w for w, _ in weighted_matches) or 1.0
     o25_hits = o35_hits = o45_hits = btts_hits = total_goals = 0
     table_rows = []
-    for idx, (w, r) in enumerate(weighted_matches, start=1):
+    for idx, (_, r) in enumerate(weighted_matches, start=1):
         try:
             hg, ag = map(int, r["ft"].split("-"))
         except (KeyError, TypeError, ValueError):
@@ -813,88 +871,95 @@ def compute_match_metrics(
         goals = hg + ag
         total_goals += goals
         is_o25, is_o35, is_o45 = goals >= 3, goals >= 4, goals >= 5
-        is_btts = hg > 0 and ag > 0
-        o25_hits += int(is_o25)
-        o35_hits += int(is_o35)
-        o45_hits += int(is_o45)
-        btts_hits += int(is_btts)
+        o25_hits += int(is_o25); o35_hits += int(is_o35); o45_hits += int(is_o45)
+        btts_hits += int(hg > 0 and ag > 0)
         table_rows.append({
             "#": idx, "Home": r.get("home", "-"), "Away": r.get("away", "-"),
             "1": f"{float(r.get('ms1', 0)):.2f}", "X": f"{float(r.get('ms0', 0)):.2f}",
             "2": f"{float(r.get('ms2', 0)):.2f}", "U 2.5": f"{float(r.get('u25', 0)):.2f}",
             "O 2.5": f"{float(r.get('o25', 0)):.2f}", "HT": r.get("ht", "-"), "FT": r.get("ft", "-"),
-            "2.5 O/U": "OVER" if is_o25 else "UNDER",
-            "3.5 O/U": "OVER" if is_o35 else "UNDER",
+            "2.5 O/U": "OVER" if is_o25 else "UNDER", "3.5 O/U": "OVER" if is_o35 else "UNDER",
             "4.5 O/U": "OVER" if is_o45 else "UNDER",
         })
 
-    # 1X2 inputs: no bookmaker prices and no similar-odds historical outcomes.
-    if custom_weights:
-        w_venue = float(custom_weights.get("venue", 0.40))
-        w_overall = float(custom_weights.get("overall", 0.25))
-        w_form = float(custom_weights.get("form", 0.20))
-        w_h2h = float(custom_weights.get("h2h", 0.15))
-    else:
-        w_venue, w_overall, w_form, w_h2h = 0.40, 0.25, 0.20, 0.15
-
+    # Proposed weights; H2H is deliberately small and capped to recent meetings.
+    defaults = {"attack": .20, "defence": .20, "venue": .20, "form": .15,
+                "elo": .15, "overall": .05, "h2h": .05}
+    weights = {k: float((custom_weights or {}).get(k, v)) for k, v in defaults.items()}
     factors = []
     if h_row and a_row:
-        if w_venue > 0:
-            venue_diff = float(h_row["Home PPG"]) - float(a_row["Away PPG"]) + 0.12
-            v1, vx, v2 = _symmetric_1x2_curve(venue_diff)
-            factors.append(("Home/away venue performance", w_venue, (v1, vx, v2)))
-        if w_overall > 0:
-            ov1, ovx, ov2 = _symmetric_1x2_curve(float(h_row["PPG"]) - float(a_row["PPG"]))
-            factors.append(("Overall season performance", w_overall, (ov1, ovx, ov2)))
-        if w_form > 0:
-            hf_tokens = h_row.get("Last 5", "-").split()
-            af_tokens = a_row.get("Last 5", "-").split()
-            if hf_tokens and af_tokens and hf_tokens != ["-"] and af_tokens != ["-"]:
-                hf = sum(3 if t == "W" else 1 if t == "D" else 0 for t in hf_tokens) / len(hf_tokens)
-                af = sum(3 if t == "W" else 1 if t == "D" else 0 for t in af_tokens) / len(af_tokens)
-                f1, fx, f2 = _symmetric_1x2_curve(hf - af, scale=1.35)
-                factors.append(("Recent form (last five)", w_form, (f1, fx, f2)))
+        def num(row, key, fallback=0.0):
+            try:
+                return float(row.get(key, fallback))
+            except (TypeError, ValueError, AttributeError):
+                return fallback
 
-    if h2h_list and w_h2h > 0:
+        # Home attack against away defence, and away attack against home defence.
+        home_attack = num(h_row, "Home GF/G")
+        away_attack = num(a_row, "Away GF/G")
+        home_defence = num(h_row, "Home GA/G")
+        away_defence = num(a_row, "Away GA/G")
+        attack_diff = (home_attack - away_attack) / 1.15
+        defence_diff = (away_defence - home_defence) / 1.15
+        venue_diff = (num(h_row, "Home PPG") - num(a_row, "Away PPG")) / 1.5
+        overall_diff = (num(h_row, "PPG") - num(a_row, "PPG")) / 2.0
+        elo_diff = (num(h_row, "Elo", 1500) - num(a_row, "Elo", 1500)) / 400.0
+
+        feature_specs = [
+            ("Attack strength", "attack", attack_diff, 1.25),
+            ("Defensive strength", "defence", defence_diff, 1.25),
+            ("Home/away performance", "venue", venue_diff, 1.45),
+            ("Elo opponent-adjusted strength", "elo", elo_diff, 1.35),
+            ("Overall season performance", "overall", overall_diff, 1.25),
+        ]
+        for label, key, diff, scale in feature_specs:
+            if weights[key] > 0:
+                probs = _symmetric_1x2_curve(diff, scale=scale, base_draw=0.27)
+                factors.append((label, weights[key], probs))
+
+        hf = h_row.get("Last 5", "-").split()
+        af = a_row.get("Last 5", "-").split()
+        if weights["form"] > 0 and hf and af and hf != ["-"] and af != ["-"]:
+            points = {"W": 3, "D": 1, "L": 0}
+            h_form = sum(points.get(x, 0) for x in hf) / max(1, len(hf))
+            a_form = sum(points.get(x, 0) for x in af) / max(1, len(af))
+            factors.append(("Recent form (last five)", weights["form"],
+                            _symmetric_1x2_curve((h_form - a_form) / 2.0, scale=1.25, base_draw=.28)))
+
+    # Recent H2H only: at most five matches, with a low default weight.
+    if h2h_list and h_row and a_row and weights["h2h"] > 0:
+        recent = h2h_list[-5:]
         hw = dr = aw = 0
-        home_target = h_row["Team"] if h_row else ""
-        away_target = a_row["Team"] if a_row else ""
-        for m in h2h_list:
+        for m in recent:
             try:
                 hg, ag = map(int, m.get("ft", m.get("FT", "0-0")).split("-"))
-                mh = m.get("home", m.get("Home", ""))
-                ma = m.get("away", m.get("Away", ""))
+                mh, ma = m.get("home", m.get("Home", "")), m.get("away", m.get("Away", ""))
                 if hg == ag:
                     dr += 1
-                elif (_teams_equal(home_target, mh) and hg > ag) or (_teams_equal(home_target, ma) and ag > hg):
+                elif (_teams_equal(h_row["Team"], mh) and hg > ag) or (_teams_equal(h_row["Team"], ma) and ag > hg):
                     hw += 1
-                elif (_teams_equal(away_target, mh) and hg > ag) or (_teams_equal(away_target, ma) and ag > hg):
+                elif (_teams_equal(a_row["Team"], mh) and hg > ag) or (_teams_equal(a_row["Team"], ma) and ag > hg):
                     aw += 1
             except (TypeError, ValueError):
                 continue
         meetings = hw + dr + aw
         if meetings:
-            denom = meetings + 3.0  # light smoothing for small H2H samples
-            factors.append(("Head-to-head history", w_h2h, (
-                (hw + 1.0) / denom * 100.0,
-                (dr + 1.0) / denom * 100.0,
-                (aw + 1.0) / denom * 100.0,
-            )))
+            denom = meetings + 3.0
+            factors.append(("Recent head-to-head (max five)", weights["h2h"],
+                            ((hw + 1) / denom * 100, (dr + 1) / denom * 100, (aw + 1) / denom * 100)))
 
     if factors:
-        total_factor_weight = sum(item[1] for item in factors) or 1.0
-        p1_raw = sum((wt / total_factor_weight) * probs[0] for _, wt, probs in factors)
-        px_raw = sum((wt / total_factor_weight) * probs[1] for _, wt, probs in factors)
-        p2_raw = sum((wt / total_factor_weight) * probs[2] for _, wt, probs in factors)
-        p1, px, p2 = _fair_round_100(p1_raw, px_raw, p2_raw)
+        total_weight = sum(w for _, w, _ in factors) or 1.0
+        p_raw = [sum((w / total_weight) * probs[i] for _, w, probs in factors) for i in range(3)]
+        p1, px, p2 = _fair_round_100(*p_raw)
         breakdown = []
-        for label, wt, probs in factors:
+        for label, weight, probs in factors:
             b1, bx, b2 = _fair_round_100(*probs)
-            breakdown.append({"Factor": label, "Weight": f"{round(wt / total_factor_weight * 100)}%", "1": f"{b1}%", "X": f"{bx}%", "2": f"{b2}%"})
+            breakdown.append({"Factor": label, "Weight": f"{weight / total_weight * 100:.1f}%",
+                              "1": f"{b1}%", "X": f"{bx}%", "2": f"{b2}%"})
     else:
-        # Neutral prior rather than falling back to bookmaker odds.
         p1, px, p2 = 34, 33, 33
-        breakdown = [{"Factor": "Insufficient team data — neutral prior", "Weight": "100%", "1": "34%", "X": "33%", "2": "33%"}]
+        breakdown = [{"Factor": "Insufficient team-performance data", "Weight": "100%", "1": "34%", "X": "33%", "2": "33%"}]
 
     valid_n = max(len(table_rows), 1)
     return {
@@ -1055,17 +1120,23 @@ with st.container(border=True):
     with st.expander("🎛️ Adjust Model Weights (Optional)", expanded=False):
         use_custom_w = st.checkbox("Use custom factor weights", value=False)
         st.caption("1X2 probabilities are independent of bookmaker odds and similar-match final scores.")
-        wc1, wc2 = st.columns(2)
-        w_venue = wc1.slider("Home/away performance %", 0, 100, 40, 5)
-        w_overall = wc1.slider("Overall season performance %", 0, 100, 25, 5)
-        w_form = wc2.slider("Last-5 form %", 0, 100, 20, 5)
-        w_h2h = wc2.slider("Head-to-head %", 0, 100, 15, 5)
+        st.caption("Weights are normalized across available factors. Odds and similar-match scores never enter 1X2.")
+        wc1, wc2, wc3 = st.columns(3)
+        w_attack = wc1.slider("Attack strength %", 0, 100, 20, 5)
+        w_defence = wc1.slider("Defensive strength %", 0, 100, 20, 5)
+        w_venue = wc2.slider("Home/away performance %", 0, 100, 20, 5)
+        w_form = wc2.slider("Recent form %", 0, 100, 15, 5)
+        w_elo = wc3.slider("Elo team strength %", 0, 100, 15, 5)
+        w_overall = wc3.slider("Overall season %", 0, 100, 5, 5)
+        w_h2h = wc3.slider("Recent H2H %", 0, 100, 5, 5)
 
 custom_weights = None
 if use_custom_w:
     custom_weights = {
-        "venue": w_venue / 100.0, "overall": w_overall / 100.0,
-        "form": w_form / 100.0, "h2h": w_h2h / 100.0,
+        "attack": w_attack / 100.0, "defence": w_defence / 100.0,
+        "venue": w_venue / 100.0, "form": w_form / 100.0,
+        "elo": w_elo / 100.0, "overall": w_overall / 100.0,
+        "h2h": w_h2h / 100.0,
     }
 
 # ==========================================
@@ -1143,7 +1214,7 @@ with st.container(border=True):
         ):
             col.metric(label, f"{probability}%")
             col.progress(probability / 100.0)
-        st.caption("1X2 model uses team performance, home/away splits, recent form and H2H. It does not use bookmaker odds or similar-match final scores. All three outcomes remain possible.")
+        st.caption("1X2 uses attack, defence, home/away splits, recent form and Elo opponent-adjusted strength. Bookmaker odds and similar-match final scores are excluded. Weights are provisional and require historical backtesting; all three outcomes remain possible.")
         if selected_fx and selected_fx.get("has_live"):
             st.caption(f"Input market odds source: {selected_fx.get('odds_source', 'External provider')}")
         else:
@@ -1176,6 +1247,16 @@ tab_weights, tab_table, tab_h2h, tab_export = st.tabs([
 ])
 with tab_weights:
     st.dataframe(res["breakdown"], use_container_width=True, hide_index=True)
+    bt = walk_forward_elo_backtest(league_rows)
+    st.markdown("#### Historical Elo baseline backtest")
+    if bt:
+        bc1, bc2, bc3 = st.columns(3)
+        bc1.metric("Matches evaluated", bt["matches"])
+        bc2.metric("1X2 accuracy", f"{bt['accuracy']:.1f}%")
+        bc3.metric("Brier score", f"{bt['brier']:.3f}")
+        st.caption("Walk-forward Elo baseline: each match is predicted before its result updates ratings. This evaluates the Elo component, not the full blended model. Lower Brier scores are better.")
+    else:
+        st.info("Not enough dated historical matches for a meaningful walk-forward Elo backtest.")
 with tab_table:
     if standings:
         st.dataframe(standings, use_container_width=True, hide_index=True)
