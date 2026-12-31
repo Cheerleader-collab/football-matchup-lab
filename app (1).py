@@ -1248,6 +1248,13 @@ def generate_match_pdf(home_team, away_team, league_name, match_date_str, displa
 
 
 st.title("⚽ Analysis Room")
+# Apply navigation changes BEFORE creating the date_input widget.
+# Streamlit does not allow changing a widget's keyed session_state after
+# that widget has already been instantiated during the current run.
+_pending_match_date = st.session_state.pop("_pending_match_date_picker", None)
+if _pending_match_date is not None:
+    st.session_state["match_date_picker"] = _pending_match_date
+
 status = check_primary_sources()
 if status["Sofascore"] and status["Transfermarkt"]:
     st.caption("🟢 Primary Sources Active: Sofascore & Transfermarkt (+ ESPN, Football-Data.co.uk, SoccerSTATS)")
@@ -1279,7 +1286,9 @@ with st.container(border=True):
                     found_fixtures = candidate_fixtures
                     break
         if found_date is not None:
-            st.session_state["match_date_picker"] = found_date
+            # Defer the widget-key update until the next rerun, before date_input
+            # is instantiated. This avoids StreamlitWidgetAlreadyInstantiatedError.
+            st.session_state["_pending_match_date_picker"] = found_date
             st.session_state["next_match_notice"] = (
                 f"Next available fixture found: {found_fixtures[0]['home']} vs "
                 f"{found_fixtures[0]['away']} on {found_date.strftime('%d %b %Y')}."
