@@ -761,9 +761,14 @@ def _fair_round_100(p1: float, px: float, p2: float):
     return floors[0], floors[1], floors[2]
 
 
-def _symmetric_1x2_curve(diff: float, scale: float = 1.65, base_draw: float = 0.26):
-    """Symmetrical strength-to-probability mapping with zero draw-inflation bias."""
-    draw_p = max(0.16, min(0.36, base_draw * math.exp(-0.35 * (diff ** 2))))
+def _symmetric_1x2_curve(diff: float, scale: float = 1.65, base_draw: float = 0.37):
+    """Map relative strength to 1X2 probabilities while allowing genuine draw favourites.
+
+    A draw probability above one third is possible for closely matched teams.
+    The previous 0.27 default made X mathematically unable to be the largest
+    outcome when strengths were equal, which caused zero predicted draws.
+    """
+    draw_p = max(0.18, min(0.42, base_draw * math.exp(-0.30 * (diff ** 2))))
     rem = 1.0 - draw_p
     home_share = 1.0 / (1.0 + math.exp(-scale * diff))
     return rem * home_share * 100.0, draw_p * 100.0, rem * (1.0 - home_share) * 100.0
@@ -1035,6 +1040,7 @@ def walk_forward_full_model_backtest(matches, min_train=40):
                 "pts": 0, "p": 0, "hpts": 0, "apts": 0, "elo": 1500.0, "form": []}
 
     history, h2h, scored = {}, {}, []
+    league_outcome_counts = {}
     idx = 0
     while idx < len(valid):
         day = valid[idx][0]
@@ -1059,11 +1065,11 @@ def walk_forward_full_model_backtest(matches, min_train=40):
             h_home_ppg = hs["hpts"]/hn if hn else 1.35
             a_away_ppg = aws["apts"]/an if an else 1.15
             feature_diffs = [
-                (.20, (h_att-a_att)/1.15, 1.25, .27),
-                (.20, (a_def-h_def)/1.15, 1.25, .27),
-                (.20, (h_home_ppg-a_away_ppg)/1.5, 1.45, .27),
-                (.15, (hs["elo"]-aws["elo"])/400.0, 1.35, .27),
-                (.05, (h_ppg-a_ppg)/2.0, 1.25, .27),
+                (.20, (h_att-a_att)/1.15, 1.25, .37),
+                (.20, (a_def-h_def)/1.15, 1.25, .37),
+                (.20, (h_home_ppg-a_away_ppg)/1.5, 1.45, .37),
+                (.15, (hs["elo"]-aws["elo"])/400.0, 1.35, .37),
+                (.05, (h_ppg-a_ppg)/2.0, 1.25, .37),
             ]
             factors = [(w, _symmetric_1x2_curve(d, scale=sc, base_draw=bd)) for w,d,sc,bd in feature_diffs]
             hp_form, ap_form = hs["form"][-5:], aws["form"][-5:]
@@ -1071,7 +1077,7 @@ def walk_forward_full_model_backtest(matches, min_train=40):
                 points = {"W":3,"D":1,"L":0}
                 hform = sum(points[x] for x in hp_form)/len(hp_form)
                 aform = sum(points[x] for x in ap_form)/len(ap_form)
-                factors.append((.15, _symmetric_1x2_curve((hform-aform)/2, scale=1.25, base_draw=.28)))
+                factors.append((.15, _symmetric_1x2_curve((hform-aform)/2, scale=1.25, base_draw=.38)))
             meetings = (h2h.get((league,home,away), []) + h2h.get((league,away,home), []))[-5:]
             if meetings:
                 hw = dr = aw = 0
@@ -1096,6 +1102,17 @@ def walk_forward_full_model_backtest(matches, min_train=40):
             probs = tuple(max(1e-6, sum(w/tw * vals[i] for w,vals in factors)/100.0) for i in range(3))
             norm = sum(probs)
             probs = tuple(v/norm for v in probs)
+            # Walk-forward prior calibration: blend a modest league outcome-rate
+            # prior learned strictly from earlier results. Dirichlet smoothing
+            # avoids extreme priors in small samples and reduces systematic
+            # home/away base-rate bias without looking ahead.
+            prior_counts = league_outcome_counts.get(league, [1.0, 1.0, 1.0])
+            prior_total = sum(prior_counts)
+            league_prior = tuple(v / prior_total for v in prior_counts)
+            calibration_strength = min(0.22, 0.22 * prior_total / (prior_total + 80.0))
+            probs = tuple((1.0-calibration_strength)*probs[i] + calibration_strength*league_prior[i] for i in range(3))
+            probs_total = sum(probs) or 1.0
+            probs = tuple(v/probs_total for v in probs)
             actual = 0 if hg>ag else (1 if hg==ag else 2)
             day_predictions.append((probs, actual, league))
 
@@ -1120,6 +1137,8 @@ def walk_forward_full_model_backtest(matches, min_train=40):
                 hs["pts"] += 1; aws["pts"] += 1; hs["hpts"] += 1; aws["apts"] += 1
                 hs["form"].append("D"); aws["form"].append("D")
             h2h.setdefault((league,home,away), []).append((home,away,hg,ag))
+            counts = league_outcome_counts.setdefault(league, [1.0, 1.0, 1.0])
+            counts[0 if hg > ag else (1 if hg == ag else 2)] += 1.0
         scored.extend(day_predictions)
 
     evaluated = scored[min_train:]
@@ -1141,12 +1160,26 @@ def walk_forward_full_model_backtest(matches, min_train=40):
     random_brier_expected = 2.0 / 3.0
     random_log_loss_expected = math.log(3.0)
     outcome_rows = []
+    predicted_classes = [max(range(3), key=lambda i: p[i]) for p, _, _ in evaluated]
+    confusion = [[0, 0, 0] for _ in range(3)]  # rows=actual, columns=predicted
+    for (_, actual, _), predicted_class in zip(evaluated, predicted_classes):
+        confusion[actual][predicted_class] += 1
     for outcome, label in enumerate(("Home win", "Draw", "Away win")):
-        subset = [(p, actual) for p,actual,_ in evaluated if actual == outcome]
-        predicted = sum(max(range(3), key=lambda i: p[i]) == outcome for p,_,_ in evaluated)
-        outcome_rows.append({"Outcome":label, "Actual matches":len(subset),
-                             "Predicted as most likely":predicted,
-                             "Recall":round(sum(max(range(3),key=lambda i:p[i]) == outcome for p,actual,_ in evaluated if actual==outcome)/len(subset)*100,1) if subset else 0.0})
+        actual_count = sum(confusion[outcome])
+        predicted_count = sum(confusion[row][outcome] for row in range(3))
+        true_positive = confusion[outcome][outcome]
+        recall = true_positive / actual_count * 100.0 if actual_count else 0.0
+        precision = true_positive / predicted_count * 100.0 if predicted_count else 0.0
+        outcome_rows.append({"Outcome":label, "Actual matches":actual_count,
+                             "Predicted as most likely":predicted_count,
+                             "Predicted frequency":round(predicted_count/n*100,1),
+                             "Precision":round(precision,1), "Recall":round(recall,1)})
+    confusion_rows = []
+    for actual_idx, actual_label in enumerate(("Actual home", "Actual draw", "Actual away")):
+        confusion_rows.append({"Actual / Predicted": actual_label,
+                               "Home win": confusion[actual_idx][0],
+                               "Draw": confusion[actual_idx][1],
+                               "Away win": confusion[actual_idx][2]})
     bins=[]
     for lo,hi in ((0,.4),(.4,.5),(.5,.6),(.6,.7),(.7,1.001)):
         bucket=[(max(p), actual==max(range(3),key=lambda i:p[i])) for p,actual,_ in evaluated if lo <= max(p) < hi]
@@ -1167,7 +1200,8 @@ def walk_forward_full_model_backtest(matches, min_train=40):
             "random_expected_accuracy":100.0/3.0,
             "random_brier":random_brier_expected,
             "random_log_loss":random_log_loss_expected,
-            "outcomes":outcome_rows,"confidence_bins":bins,"leagues":leagues}
+            "outcomes":outcome_rows,"confusion":confusion_rows,
+            "confidence_bins":bins,"leagues":leagues}
 
 
 def classify_prediction_confidence(probabilities):
@@ -1292,7 +1326,7 @@ def compute_match_metrics(
         ]
         for label, key, diff, scale in feature_specs:
             if weights[key] > 0:
-                probs = _symmetric_1x2_curve(diff, scale=scale, base_draw=0.27)
+                probs = _symmetric_1x2_curve(diff, scale=scale, base_draw=0.37)
                 factors.append((label, weights[key], probs))
 
         hf = h_row.get("Last 5", "-").split()
@@ -1302,7 +1336,7 @@ def compute_match_metrics(
             h_form = sum(points.get(x, 0) for x in hf) / max(1, len(hf))
             a_form = sum(points.get(x, 0) for x in af) / max(1, len(af))
             factors.append(("Recent form (last five)", weights["form"],
-                            _symmetric_1x2_curve((h_form - a_form) / 2.0, scale=1.25, base_draw=.28)))
+                            _symmetric_1x2_curve((h_form - a_form) / 2.0, scale=1.25, base_draw=.38)))
 
     # Recent H2H only: at most five matches, with a low default weight.
     if h2h_list and h_row and a_row and weights["h2h"] > 0:
@@ -1717,6 +1751,10 @@ with tab_weights:
         st.caption(f"Random picks — Home: {full_bt['random_counts'][0]}, Draw: {full_bt['random_counts'][1]}, Away: {full_bt['random_counts'][2]}. Uniform-probability reference scores: Brier {full_bt['random_brier']:.4f}, log loss {full_bt['random_log_loss']:.4f}. Lower scores are better.")
         st.markdown("**Outcome performance**")
         st.dataframe(full_bt["outcomes"], use_container_width=True, hide_index=True)
+        st.caption("Precision = share of predictions for an outcome that were correct. Recall = share of actual outcomes the model identified.")
+        st.markdown("**Three-way confusion matrix**")
+        st.dataframe(full_bt["confusion"], use_container_width=True, hide_index=True)
+        st.caption("Rows are actual results; columns are the model's most-likely predictions. Diagonal cells are correct classifications.")
         st.markdown("**Confidence calibration**")
         if full_bt["confidence_bins"]:
             st.dataframe(full_bt["confidence_bins"], use_container_width=True, hide_index=True)
