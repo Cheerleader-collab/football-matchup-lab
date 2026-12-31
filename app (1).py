@@ -392,7 +392,7 @@ def fetch_openfootball_scores(txt_url):
     matches = []
     try:
         text = fetch_url_text(txt_url, 6)
-        pattern = re.compile(r"^\s*(?:[\d.:]+\s+)?(.+?)\s+(\d+)-(\d+)\s+(.+?)\s*\$")
+        pattern = re.compile(r"^\s*(?:[\d.:]+\s+)?(.+?)\s+(\d+)-(\d+)\s+(.+?)\s*$")
         for line in text.splitlines():
             m = pattern.match(line)
             if m and not line.strip().startswith("#"):
@@ -1106,16 +1106,10 @@ else:
 need_global_pool = (search_scope == "Global Pool (All Leagues)") or (len(selected_league_rows) < sample_size)
 if need_global_pool:
     all_rows = load_global_odds_pool()
-    pool_source_citation = (
-        f"[Football-Data.co.uk Global Multi-League Pool]({FD_UK_ROOT}/data.php) "
-        f"({len(all_rows):,} historical matches across {len(EURO_LEAGUES) + len(EXTRA_ODDS_LEAGUES)} leagues, 2020–2027)"
-    )
+    pool_source_citation = f"[Football-Data.co.uk Global Pool]({FD_UK_ROOT}/data.php) ({len(all_rows):,} matches across {len(EURO_LEAGUES) + len(EXTRA_ODDS_LEAGUES)} leagues)"
 else:
     all_rows = selected_league_rows
-    pool_source_citation = (
-        f"[Football-Data.co.uk (`{active_league}`)]({FD_UK_ROOT}/data.php) "
-        f"({len(all_rows):,} historical matches across 7 seasons)"
-    )
+    pool_source_citation = f"[Football-Data.co.uk (`{active_league}`)]({FD_UK_ROOT}/data.php) ({len(all_rows):,} matches across 7 seasons)"
 
 user_edited_odds = (
     round(ms1, 2) != round(def_ms1, 2) or
@@ -1123,10 +1117,14 @@ user_edited_odds = (
     round(ms2, 2) != round(def_ms2, 2)
 )
 has_real_odds = (selected_fixture["has_live_odds"] if selected_fixture else False) or user_edited_odds
+odds_summary_str = f"`1: {ms1:.2f} | X: {ms0:.2f} | 2: {ms2:.2f}`"
 
 if selected_fixture:
+    src_link = f"[{selected_fixture['source']}]({selected_fixture['source_url']})"
     if selected_fixture["has_live_odds"] and not user_edited_odds:
-        odds_source_citation = (
-            f"[{selected_fixture['source']}]({selected_fixture['source_url']}) — "
-            f"Live market odds via **{selected_fixture['odds_provider']}** (`1: {ms1:.2f} | X: {ms0:.2f} | 2: {ms2:.2f}`)"
-        
+        odds_source_citation = f"{src_link} — Live market odds via **{selected_fixture['odds_provider']}** ({odds_summary_str})"
+    elif user_edited_odds:
+        odds_source_citation = f"{src_link} for schedule + **Custom User Odds** ({odds_summary_str})"
+       else:
+        odds_source_citation = f"{src_link} for schedule + **Model-Estimated Odds** ({odds_summary_str})"
+
