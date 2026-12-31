@@ -1266,6 +1266,88 @@ def classify_prediction_confidence(probabilities):
         color = "secondary"
     return {"label": labels[winner_idx], "probability": top, "gap": gap, "level": level, "color": color}
 
+def apply_match_intelligence(probabilities, context):
+    """Apply small, transparent pre-match context adjustments to 1X2 probabilities.
+
+    Context inputs are manually verified by the user. Managerial changes reduce
+    confidence (shrink toward a neutral prior); they do not automatically favour
+    either team. Market prices are deliberately not used here.
+    """
+    eps = 1e-6
+    probs = [max(eps, float(x) / 100.0) for x in probabilities]
+    total = sum(probs)
+    probs = [x / total for x in probs]
+    logits = [math.log(x) for x in probs]
+
+    # Signed home-v-away evidence. Effects are intentionally capped and modest.
+    abs_home = max(0, min(5, int(context.get("home_key_absences", 0))))
+    abs_away = max(0, min(5, int(context.get("away_key_absences", 0))))
+    rest_home = max(0, min(14, float(context.get("home_rest_days", 5))))
+    rest_away = max(0, min(14, float(context.get("away_rest_days", 5))))
+    lineup_edge = max(-3.0, min(3.0, float(context.get("lineup_edge", 0.0))))
+    xgf_h = context.get("home_xgf")
+    xga_h = context.get("home_xga")
+    xgf_a = context.get("away_xgf")
+    xga_a = context.get("away_xga")
+
+    shift = (abs_away - abs_home) * 0.075
+    shift += (rest_home - rest_away) * 0.025
+    shift += lineup_edge * 0.10
+    xg_used = all(v is not None for v in (xgf_h, xga_h, xgf_a, xga_a))
+    if xg_used:
+        net_h = float(xgf_h) - float(xga_h)
+        net_a = float(xgf_a) - float(xga_a)
+        xg_edge = max(-1.5, min(1.5, net_h - net_a))
+        shift += xg_edge * 0.12
+        total_xg = float(xgf_h) + float(xgf_a)
+        # A low combined scoring expectation modestly increases draw likelihood.
+        logits[1] += max(-0.12, min(0.12, (2.35 - total_xg) * 0.10))
+
+    shift = max(-0.65, min(0.65, shift))
+    logits[0] += shift
+    logits[2] -= shift
+
+    # A new manager is not inherently positive. Treat it as uncertainty and
+    # shrink toward a neutral 1X2 prior rather than inventing a directional edge.
+    manager_change = bool(context.get("home_new_manager")) or bool(context.get("away_new_manager"))
+    if manager_change:
+        shrink = 0.12
+        neutral = [1.0 / 3.0] * 3
+        raw = [math.exp(x - max(logits)) for x in logits]
+        z = sum(raw)
+        raw = [x / z for x in raw]
+        raw = [(1 - shrink) * raw[i] + shrink * neutral[i] for i in range(3)]
+        logits = [math.log(max(eps, x)) for x in raw]
+
+    exps = [math.exp(x - max(logits)) for x in logits]
+    z = sum(exps)
+    adjusted = [x / z * 100.0 for x in exps]
+    rounded = _fair_round_100(*adjusted)
+    return {
+        "probabilities": rounded,
+        "home_away_logit_shift": round(shift, 3),
+        "manager_uncertainty_applied": manager_change,
+        "xg_context_used": xg_used,
+        "context_summary": {
+            "home_key_absences": abs_home, "away_key_absences": abs_away,
+            "home_rest_days": rest_home, "away_rest_days": rest_away,
+            "lineup_edge": lineup_edge,
+        },
+    }
+
+
+def market_probability_comparison(decimal_odds):
+    """Return margin-removed 1X2 market probabilities for comparison only."""
+    try:
+        inv = [1.0 / max(float(decimal_odds[k]), 1.01) for k in ("ms1", "ms0", "ms2")]
+        total = sum(inv)
+        if total <= 0:
+            return None
+        return tuple(round(x / total * 100.0, 1) for x in inv)
+    except (KeyError, TypeError, ValueError, ZeroDivisionError):
+        return None
+
+
 def estimate_odds_from_standings(h_row, a_row):
     if not (h_row and a_row):
         return 2.60, 3.25, 2.60, 1.85, 1.85
@@ -1657,6 +1739,49 @@ if use_custom_w:
         "h2h": w_h2h / 100.0,
     }
 
+# Match intelligence inputs are deliberately explicit: only enter information
+# that has been checked from reliable team news. No unsupported live data is invented.
+with st.expander("🧠 Match Intelligence & Team News (optional)", expanded=False):
+    st.caption("Enter verified pre-match information. These inputs make small, transparent adjustments to the football model. Leave unknown values at their defaults; bookmaker odds are never used as model inputs.")
+    mi1, mi2 = st.columns(2)
+    home_new_manager = mi1.checkbox(f"{home_team}: new manager recently appointed", key="mi_home_manager")
+    away_new_manager = mi2.checkbox(f"{away_team}: new manager recently appointed", key="mi_away_manager")
+    mi3, mi4 = st.columns(2)
+    home_key_absences = mi3.number_input(f"{home_team}: key players unavailable", min_value=0, max_value=5, value=0, step=1, key="mi_home_absences")
+    away_key_absences = mi4.number_input(f"{away_team}: key players unavailable", min_value=0, max_value=5, value=0, step=1, key="mi_away_absences")
+    mi5, mi6 = st.columns(2)
+    home_rest_days = mi5.number_input(f"{home_team}: days since last match", min_value=0, max_value=14, value=5, step=1, key="mi_home_rest")
+    away_rest_days = mi6.number_input(f"{away_team}: days since last match", min_value=0, max_value=14, value=5, step=1, key="mi_away_rest")
+    lineup_edge = st.slider("Confirmed line-up strength advantage (home minus away)", min_value=-3.0, max_value=3.0, value=0.0, step=0.5, help="Use -3 if the away XI is substantially stronger, +3 if the home XI is substantially stronger, and 0 if unknown.", key="mi_lineup_edge")
+    st.markdown("**Recent expected-goals data (optional)**")
+    st.caption("Enter each team's average xG for and xG against over a consistent recent sample, ideally the last five league matches. Leave blank if you do not have reliable data.")
+    xg1, xg2, xg3, xg4 = st.columns(4)
+    home_xgf_raw = xg1.text_input(f"{home_team} xG for", placeholder="e.g. 1.45", key="mi_home_xgf")
+    home_xga_raw = xg2.text_input(f"{home_team} xG against", placeholder="e.g. 1.10", key="mi_home_xga")
+    away_xgf_raw = xg3.text_input(f"{away_team} xG for", placeholder="e.g. 1.30", key="mi_away_xgf")
+    away_xga_raw = xg4.text_input(f"{away_team} xG against", placeholder="e.g. 1.35", key="mi_away_xga")
+
+
+def _optional_float(value):
+    try:
+        return float(value) if str(value).strip() else None
+    except (TypeError, ValueError):
+        return None
+
+match_context = {
+    "home_new_manager": home_new_manager,
+    "away_new_manager": away_new_manager,
+    "home_key_absences": home_key_absences,
+    "away_key_absences": away_key_absences,
+    "home_rest_days": home_rest_days,
+    "away_rest_days": away_rest_days,
+    "lineup_edge": lineup_edge,
+    "home_xgf": _optional_float(home_xgf_raw),
+    "home_xga": _optional_float(home_xga_raw),
+    "away_xgf": _optional_float(away_xgf_raw),
+    "away_xga": _optional_float(away_xga_raw),
+}
+
 # ==========================================
 # 5. EXECUTE ANALYSIS & RENDER ENGLISH CARD LAYOUT
 # ==========================================
@@ -1674,6 +1799,17 @@ with st.spinner("Calculating odds-independent 1X2 probabilities and separate goa
         similar, target_odds, h_row=h_row, a_row=a_row,
         h2h_list=h2h_matches, has_live_odds=has_live, custom_weights=custom_weights,
     )
+    base_1x2 = (res["p1"], res["px"], res["p2"])
+    context_result = apply_match_intelligence(base_1x2, match_context)
+    res["base_probabilities"] = base_1x2
+    res["context_adjustment"] = context_result
+    res["p1"], res["px"], res["p2"] = context_result["probabilities"]
+    if context_result["home_away_logit_shift"] != 0 or context_result["manager_uncertainty_applied"] or context_result["xg_context_used"]:
+        res["breakdown"].append({
+            "Factor": "Verified match-context adjustment",
+            "Weight": "Applied after base model",
+            "1": f"{res['p1']}%", "X": f"{res['px']}%", "2": f"{res['p2']}%",
+        })
 
 display_rows = list(res["table_rows"])
 display_rows.append({
@@ -1732,6 +1868,30 @@ with st.container(border=True):
         ):
             col.metric(label, f"{probability}%")
             col.progress(probability / 100.0)
+        ctx = res.get("context_adjustment", {})
+        ctx_summary = ctx.get("context_summary", {})
+        if ctx:
+            st.markdown("#### Match intelligence adjustments")
+            st.caption(
+                f"Verified inputs: key absences {ctx_summary.get('home_key_absences', 0)}–{ctx_summary.get('away_key_absences', 0)}; "
+                f"rest days {ctx_summary.get('home_rest_days', 5)}–{ctx_summary.get('away_rest_days', 5)}; "
+                f"line-up edge {ctx_summary.get('lineup_edge', 0):+.1f} (home perspective)."
+            )
+            if ctx.get("manager_uncertainty_applied"):
+                st.info("A recent managerial change was reported. The model reduced confidence toward a neutral prior rather than automatically favouring either team.")
+            if ctx.get("xg_context_used"):
+                st.caption("Recent xG for/against inputs were included as a modest attack/defence signal.")
+            else:
+                st.caption("No complete xG set entered; xG was not used in this prediction.")
+        if selected_fx and selected_fx.get("has_live"):
+            market_probs = market_probability_comparison(target_odds)
+            if market_probs:
+                st.markdown("#### Market disagreement (benchmark only)")
+                st.caption("Margin-removed market probabilities are shown for comparison only; they do not feed into the model prediction.")
+                mc1, mc2, mc3 = st.columns(3)
+                mc1.metric("Market home", f"{market_probs[0]:.1f}%", f"{res['p1']-market_probs[0]:+.1f} pp model")
+                mc2.metric("Market draw", f"{market_probs[1]:.1f}%", f"{res['px']-market_probs[1]:+.1f} pp model")
+                mc3.metric("Market away", f"{market_probs[2]:.1f}%", f"{res['p2']-market_probs[2]:+.1f} pp model")
         if res.get("draw_model"):
             draw_info = res["draw_model"]
             draw_pct = res["px"]
