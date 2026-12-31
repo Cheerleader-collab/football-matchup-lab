@@ -795,116 +795,115 @@ def compute_match_metrics(
     weighted_matches, current_odds, h_row=None, a_row=None, h2h_list=None,
     has_live_odds=True, custom_weights=None,
 ):
+    """Calculate goal summaries separately from an odds-independent 1X2 model.
+
+    The 1X2 probabilities use team performance, venue performance, recent form
+    and H2H only. Market prices and similar-odds match outcomes are deliberately
+    excluded so they cannot steer the result probabilities.
+    """
     n = max(len(weighted_matches), 1)
     total_w = sum(w for w, _ in weighted_matches) or 1.0
     o25_hits = o35_hits = o45_hits = btts_hits = total_goals = 0
-    w1_sum = wx_sum = w2_sum = 0.0
     table_rows = []
     for idx, (w, r) in enumerate(weighted_matches, start=1):
-        hg, ag = map(int, r["ft"].split("-"))
+        try:
+            hg, ag = map(int, r["ft"].split("-"))
+        except (KeyError, TypeError, ValueError):
+            continue
         goals = hg + ag
         total_goals += goals
-        is_o25, is_o35, is_o45 = goals > 2.5, goals > 3.5, goals > 4.5
+        is_o25, is_o35, is_o45 = goals >= 3, goals >= 4, goals >= 5
         is_btts = hg > 0 and ag > 0
         o25_hits += int(is_o25)
         o35_hits += int(is_o35)
         o45_hits += int(is_o45)
         btts_hits += int(is_btts)
-        if hg > ag:
-            w1_sum += w
-        elif hg == ag:
-            wx_sum += w
-        else:
-            w2_sum += w
         table_rows.append({
-            "#": idx, "Home": r["home"], "Away": r["away"],
-            "1": f"{r['ms1']:.2f}", "X": f"{r['ms0']:.2f}", "2": f"{r['ms2']:.2f}",
-            "U 2.5": f"{r['u25']:.2f}", "O 2.5": f"{r['o25']:.2f}",
-            "HT": r.get("ht", "-"), "FT": r["ft"],
+            "#": idx, "Home": r.get("home", "-"), "Away": r.get("away", "-"),
+            "1": f"{float(r.get('ms1', 0)):.2f}", "X": f"{float(r.get('ms0', 0)):.2f}",
+            "2": f"{float(r.get('ms2', 0)):.2f}", "U 2.5": f"{float(r.get('u25', 0)):.2f}",
+            "O 2.5": f"{float(r.get('o25', 0)):.2f}", "HT": r.get("ht", "-"), "FT": r.get("ft", "-"),
             "2.5 O/U": "OVER" if is_o25 else "UNDER",
             "3.5 O/U": "OVER" if is_o35 else "UNDER",
             "4.5 O/U": "OVER" if is_o45 else "UNDER",
         })
 
-    inv1 = 1.0 / max(current_odds["ms1"], 1.01)
-    invx = 1.0 / max(current_odds["ms0"], 1.01)
-    inv2 = 1.0 / max(current_odds["ms2"], 1.01)
-    overround = inv1 + invx + inv2
-    imp1, impx, imp2 = (inv1 / overround) * 100.0, (invx / overround) * 100.0, (inv2 / overround) * 100.0
-    hist1, histx, hist2 = (w1_sum / total_w) * 100.0, (wx_sum / total_w) * 100.0, (w2_sum / total_w) * 100.0
-
+    # 1X2 inputs: no bookmaker prices and no similar-odds historical outcomes.
     if custom_weights:
-        w_odds, w_hist = custom_weights["odds"], custom_weights["hist"]
-        w_venue, w_overall = custom_weights["venue"], custom_weights["overall"]
-        w_form, w_h2h = custom_weights["form"], custom_weights["h2h"]
-    elif has_live_odds:
-        # Balanced default: market prices inform the model but do not dominate it.
-        w_odds, w_hist, w_venue, w_overall, w_form, w_h2h = 0.25, 0.15, 0.25, 0.15, 0.10, 0.10
+        w_venue = float(custom_weights.get("venue", 0.40))
+        w_overall = float(custom_weights.get("overall", 0.25))
+        w_form = float(custom_weights.get("form", 0.20))
+        w_h2h = float(custom_weights.get("h2h", 0.15))
     else:
-        # Without live prices, rely more on team performance and less on fallback prices.
-        w_odds, w_hist, w_venue, w_overall, w_form, w_h2h = 0.15, 0.15, 0.30, 0.20, 0.12, 0.08
+        w_venue, w_overall, w_form, w_h2h = 0.40, 0.25, 0.20, 0.15
 
     factors = []
-    if w_odds > 0:
-        factors.append(("De-Vigged Market Odds", w_odds, (imp1, impx, imp2)))
-    if w_hist > 0:
-        factors.append(("Similar-Odds Historical Sample", w_hist, (hist1, histx, hist2)))
     if h_row and a_row:
         if w_venue > 0:
-            # A modest home-field adjustment, not an automatic home-win assumption.
             venue_diff = float(h_row["Home PPG"]) - float(a_row["Away PPG"]) + 0.12
             v1, vx, v2 = _symmetric_1x2_curve(venue_diff)
-            factors.append((f"Venue PPG + home edge ({h_row['Home PPG']} vs {a_row['Away PPG']})", w_venue, (v1, vx, v2)))
+            factors.append(("Home/away venue performance", w_venue, (v1, vx, v2)))
         if w_overall > 0:
             ov1, ovx, ov2 = _symmetric_1x2_curve(float(h_row["PPG"]) - float(a_row["PPG"]))
-            factors.append((f"Season PPG ({h_row['PPG']} vs {a_row['PPG']})", w_overall, (ov1, ovx, ov2)))
-        if w_form > 0 and h_row.get("Last 5") not in (None, "-") and a_row.get("Last 5") not in (None, "-"):
-            hf_tokens, af_tokens = h_row["Last 5"].split(), a_row["Last 5"].split()
-            hf = sum(3 if t == "W" else 1 if t == "D" else 0 for t in hf_tokens) / max(len(hf_tokens), 1)
-            af = sum(3 if t == "W" else 1 if t == "D" else 0 for t in af_tokens) / max(len(af_tokens), 1)
-            f1, fx, f2 = _symmetric_1x2_curve(hf - af, scale=1.35)
-            factors.append((f"Last-5 Form ({h_row['Last 5']} vs {a_row['Last 5']})", w_form, (f1, fx, f2)))
+            factors.append(("Overall season performance", w_overall, (ov1, ovx, ov2)))
+        if w_form > 0:
+            hf_tokens = h_row.get("Last 5", "-").split()
+            af_tokens = a_row.get("Last 5", "-").split()
+            if hf_tokens and af_tokens and hf_tokens != ["-"] and af_tokens != ["-"]:
+                hf = sum(3 if t == "W" else 1 if t == "D" else 0 for t in hf_tokens) / len(hf_tokens)
+                af = sum(3 if t == "W" else 1 if t == "D" else 0 for t in af_tokens) / len(af_tokens)
+                f1, fx, f2 = _symmetric_1x2_curve(hf - af, scale=1.35)
+                factors.append(("Recent form (last five)", w_form, (f1, fx, f2)))
 
     if h2h_list and w_h2h > 0:
         hw = dr = aw = 0
         home_target = h_row["Team"] if h_row else ""
+        away_target = a_row["Team"] if a_row else ""
         for m in h2h_list:
             try:
                 hg, ag = map(int, m.get("ft", m.get("FT", "0-0")).split("-"))
-                mh, ma = m.get("home", m.get("Home", "")), m.get("away", m.get("Away", ""))
+                mh = m.get("home", m.get("Home", ""))
+                ma = m.get("away", m.get("Away", ""))
                 if hg == ag:
                     dr += 1
                 elif (_teams_equal(home_target, mh) and hg > ag) or (_teams_equal(home_target, ma) and ag > hg):
                     hw += 1
-                else:
+                elif (_teams_equal(away_target, mh) and hg > ag) or (_teams_equal(away_target, ma) and ag > hg):
                     aw += 1
-            except Exception:
+            except (TypeError, ValueError):
                 continue
-        tot_h = hw + dr + aw
-        if tot_h > 0:
-            denom = tot_h + 3.0
-            factors.append((
-                f"Head-to-Head ({tot_h} meetings)", w_h2h,
-                (((hw + 1.0) / denom) * 100.0, ((dr + 1.0) / denom) * 100.0, ((aw + 1.0) / denom) * 100.0),
-            ))
-    if not factors:
-        factors.append(("Market Odds", 1.0, (imp1, impx, imp2)))
-    tot_w = sum(item[1] for item in factors) or 1.0
-    p1_raw = sum((item[1] / tot_w) * item[2][0] for item in factors)
-    px_raw = sum((item[1] / tot_w) * item[2][1] for item in factors)
-    p2_raw = sum((item[1] / tot_w) * item[2][2] for item in factors)
-    p1, px, p2 = _fair_round_100(p1_raw, px_raw, p2_raw)
-    breakdown = []
-    for lbl, wt, (f1, fx, f2) in factors:
-        b1, bx, b2 = _fair_round_100(f1, fx, f2)
-        breakdown.append({"Factor": lbl, "Weight": f"{round((wt / tot_w) * 100)}%", "1": f"{b1}%", "X": f"{bx}%", "2": f"{b2}%"})
+        meetings = hw + dr + aw
+        if meetings:
+            denom = meetings + 3.0  # light smoothing for small H2H samples
+            factors.append(("Head-to-head history", w_h2h, (
+                (hw + 1.0) / denom * 100.0,
+                (dr + 1.0) / denom * 100.0,
+                (aw + 1.0) / denom * 100.0,
+            )))
+
+    if factors:
+        total_factor_weight = sum(item[1] for item in factors) or 1.0
+        p1_raw = sum((wt / total_factor_weight) * probs[0] for _, wt, probs in factors)
+        px_raw = sum((wt / total_factor_weight) * probs[1] for _, wt, probs in factors)
+        p2_raw = sum((wt / total_factor_weight) * probs[2] for _, wt, probs in factors)
+        p1, px, p2 = _fair_round_100(p1_raw, px_raw, p2_raw)
+        breakdown = []
+        for label, wt, probs in factors:
+            b1, bx, b2 = _fair_round_100(*probs)
+            breakdown.append({"Factor": label, "Weight": f"{round(wt / total_factor_weight * 100)}%", "1": f"{b1}%", "X": f"{bx}%", "2": f"{b2}%"})
+    else:
+        # Neutral prior rather than falling back to bookmaker odds.
+        p1, px, p2 = 34, 33, 33
+        breakdown = [{"Factor": "Insufficient team data — neutral prior", "Weight": "100%", "1": "34%", "X": "33%", "2": "33%"}]
+
+    valid_n = max(len(table_rows), 1)
     return {
-        "total": len(weighted_matches), "p1": p1, "px": px, "p2": p2,
-        "o25": (o25_hits, round((o25_hits / n) * 100)),
-        "o35": (o35_hits, round((o35_hits / n) * 100)),
-        "o45": (o45_hits, round((o45_hits / n) * 100)),
-        "btts": (btts_hits, round((btts_hits / n) * 100)),
-        "avg_goals": total_goals / n, "table_rows": table_rows, "breakdown": breakdown,
+        "total": len(table_rows), "p1": p1, "px": px, "p2": p2,
+        "o25": (o25_hits, round(o25_hits / valid_n * 100)),
+        "o35": (o35_hits, round(o35_hits / valid_n * 100)),
+        "o45": (o45_hits, round(o45_hits / valid_n * 100)),
+        "btts": (btts_hits, round(btts_hits / valid_n * 100)),
+        "avg_goals": total_goals / valid_n, "table_rows": table_rows, "breakdown": breakdown,
     }
 
 # ==========================================
@@ -1055,18 +1054,16 @@ with st.container(border=True):
     sample_n = st.slider("Historical Similar-Odds Matches to Compare", min_value=5, max_value=50, value=5, step=5)
     with st.expander("🎛️ Adjust Model Weights (Optional)", expanded=False):
         use_custom_w = st.checkbox("Use custom factor weights", value=False)
-        wc1, wc2, wc3 = st.columns(3)
-        w_odds = wc1.slider("Market Odds %", 0, 100, 25, 5)
-        w_hist = wc1.slider("Similar Odds Sample %", 0, 100, 15, 5)
-        w_venue = wc2.slider("Venue PPG %", 0, 100, 25, 5)
-        w_overall = wc2.slider("Season PPG %", 0, 100, 15, 5)
-        w_form = wc3.slider("Last-5 Form %", 0, 100, 10, 5)
-        w_h2h = wc3.slider("Head-to-Head %", 0, 100, 10, 5)
+        st.caption("1X2 probabilities are independent of bookmaker odds and similar-match final scores.")
+        wc1, wc2 = st.columns(2)
+        w_venue = wc1.slider("Home/away performance %", 0, 100, 40, 5)
+        w_overall = wc1.slider("Overall season performance %", 0, 100, 25, 5)
+        w_form = wc2.slider("Last-5 form %", 0, 100, 20, 5)
+        w_h2h = wc2.slider("Head-to-head %", 0, 100, 15, 5)
 
 custom_weights = None
 if use_custom_w:
     custom_weights = {
-        "odds": w_odds / 100.0, "hist": w_hist / 100.0,
         "venue": w_venue / 100.0, "overall": w_overall / 100.0,
         "form": w_form / 100.0, "h2h": w_h2h / 100.0,
     }
@@ -1074,7 +1071,7 @@ if use_custom_w:
 # ==========================================
 # 5. EXECUTE ANALYSIS & RENDER ENGLISH CARD LAYOUT
 # ==========================================
-with st.spinner("Running bias-free 1X2 & goal projections..."):
+with st.spinner("Calculating odds-independent 1X2 probabilities and separate goal summaries..."):
     pool = league_rows if len(league_rows) >= sample_n else load_global_historical_pool()
     h2h_matches = [
         r for r in league_rows
@@ -1136,7 +1133,7 @@ with st.container(border=True):
             f"📊 **OVER 4.5 GOALS:** {o45_cnt}/{tot} (**{o45_pct}%**)  \n"
             f"⚖️ **BIAS-FREE 1X2 SPLIT:** **1:** {res['p1']}% | **X:** {res['px']}% | **2:** {res['p2']}%"
         )
-        st.markdown(f"📌 **Goal Average:** `{res['avg_goals']:.2f}`")
+        st.markdown(f"📌 **Historical goal average (separate from 1X2):** `{res['avg_goals']:.2f}`")
         st.markdown("#### 1X2 outcome probabilities")
         prob_cols = st.columns(3)
         for col, label, probability in zip(
@@ -1146,7 +1143,7 @@ with st.container(border=True):
         ):
             col.metric(label, f"{probability}%")
             col.progress(probability / 100.0)
-        st.caption("These are model estimates, not guarantees. All three outcomes remain possible.")
+        st.caption("1X2 model uses team performance, home/away splits, recent form and H2H. It does not use bookmaker odds or similar-match final scores. All three outcomes remain possible.")
         if selected_fx and selected_fx.get("has_live"):
             st.caption(f"Input market odds source: {selected_fx.get('odds_source', 'External provider')}")
         else:
@@ -1156,18 +1153,11 @@ with st.container(border=True):
             (f"{home_team} Win (1)", res["p1"]), ("Draw (X)", res["px"]), (f"{away_team} Win (2)", res["p2"]),
         ]
         top_1x2_lbl, top_1x2_pct = max(outcomes_1x2, key=lambda x: x[1])
-        if o25_pct >= 60:
-            primary_pick = "OVER 2.5 GOALS"
-            secondary_note = (
-                "Over 3.5 Goals can also be considered as a higher-risk option."
-                if o35_pct >= 50 else f"For match result, **{top_1x2_lbl}** leads at **{top_1x2_pct}%**."
-            )
-        elif o25_pct <= 40:
-            primary_pick = "UNDER 2.5 GOALS"
-            secondary_note = f"For match result, **{top_1x2_lbl}** leads at **{top_1x2_pct}%**."
-        else:
-            primary_pick = top_1x2_lbl.upper()
-            secondary_note = f"Goals lean balanced (**Over 2.5:** {o25_pct}% | **BTTS:** {res['btts'][1]}%)."
+        primary_pick = top_1x2_lbl.upper()
+        secondary_note = (
+            f"1X2 leader: **{top_1x2_lbl}** at **{top_1x2_pct}%**. "
+            f"Separate goal indicators: Over 2.5 **{o25_pct}%**, BTTS **{res['btts'][1]}%**."
+        )
         st.write(f"Our primary expectation for this match is **{primary_pick}**. {secondary_note}")
         st.write("Let's see if the streak continues! 🎉")
         st.success(f"✅ **{home_team.upper()} – {away_team.upper()} | {primary_pick}**")
