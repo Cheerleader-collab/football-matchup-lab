@@ -1091,13 +1091,17 @@ with tab_analysis:
     if home_row and away_row:
         st.markdown("#### 📋 Current Season Form, Venue PPG & Goal Splits")
         fc1, fc2 = st.columns(2)
-        fc1.info(
+        home_card = (
             f"**#{home_row['Pos']} {home_row['Team']}** (Overall: **{home_row['PPG']} PPG**)  \n"
             f"🏠 **Home PPG:** **{home_row['Home PPG']}** | Goals: **{home_row['Home GF/G']}** scored / **{home_row['Home GA/G']}** conceded per game  \n"
             f"Pts: **{home_row['Pts']}** ({home_row['P']} GP) • Last 5: `{home_row['Last 5']}`"
         )
-        fc2.info(
+        away_card = (
             f"**#{away_row['Pos']} {away_row['Team']}** (Overall: **{away_row['PPG']} PPG**)  \n"
             f"✈️ **Away PPG:** **{away_row['Away PPG']}** | Goals: **{away_row['Away GF/G']}** scored / **{away_row['Away GA/G']}** conceded per game  \n"
-                        f"Pts: **{away_row['Pts']}** ({away_row['P']} GP) • Last 5: `{away_row['Last 5']}`"
+            f"Pts: **{away_row['Pts']}** ({away_row['P']} GP) • Last 5: `{away_row['Last 5']}`"
+        )
+        fc1.info(home_card)
+        fc2.info(away_card)
+
 
