@@ -170,15 +170,20 @@ def _american_to_decimal(odds_val):
     return None
 
 @st.cache_data(ttl=900)
-def fetch_the_odds_api_map():
-    odds_map = {}
-    if not THE_ODDS_API_KEY:
-        return odds_map
-    url = f"{ODDS_API_ROOT}?apiKey={THE_ODDS_API_KEY}&regions=eu,uk&markets=h2h,totals"
-    try:
-        events = json.loads(fetch_url_text(url, timeout=6))
-        for ev in events:
-            if "soccer" not in ev.get("sport_key", ""):
+def fetch_url_text(url, timeout=3):
+    req_headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0 Safari/537.36",
+        "Accept": "application/json,text/plain,text/html,*/*",
+    }
+    req = urllib.request.Request(url, headers=req_headers)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        raw = resp.read()
+        for enc in ("utf-8", "windows-1254", "latin-1"):
+            try:
+                return raw.decode(enc)
+            except UnicodeDecodeError:
+                continue
+        return raw.decode("utf-8", errors="ignore")
                 continue
             home = ev.get("home_team", "")
             away = ev.get("away_team", "")
@@ -1097,40 +1102,60 @@ with st.container(border=True):
 # ==========================================
 # 5. LAZY DATA RESOLUTION & CITATION TRACKING
 # ==========================================
-if is_openfootball_only:
-    standings_source_citation = f"[OpenFootball (`{active_league}`)]({league_val}) — {len(current_season_matches)} current-season matches"
-else:
-    sample_url = current_season_matches[0]["source_url"] if current_season_matches else FD_UK_ROOT
-    standings_source_citation = f"[Football-Data.co.uk (`{active_league}`)]({sample_url}) — {len(current_season_matches)} current-season matches"
-
-need_global_pool = (search_scope == "Global Pool (All Leagues)") or (len(selected_league_rows) < sample_size)
-if need_global_pool:
-    all_rows = load_global_odds_pool()
-    pool_source_citation = f"[Football-Data.co.uk Global Pool]({FD_UK_ROOT}/data.php) ({len(all_rows):,} matches across {len(EURO_LEAGUES) + len(EXTRA_ODDS_LEAGUES)} leagues)"
-else:
-    all_rows = selected_league_rows
-    pool_source_citation = f"[Football-Data.co.uk (`{active_league}`)]({FD_UK_ROOT}/data.php) ({len(all_rows):,} matches across 7 seasons)"
-
-user_edited_odds = (
-    round(ms1, 2) != round(def_ms1, 2) or
-    round(ms0, 2) != round(def_ms0, 2) or
-    round(ms2, 2) != round(def_ms2, 2)
-)
-has_real_odds = (selected_fixture["has_live_odds"] if selected_fixture else False) or user_edited_odds
-odds_summary_str = f"`1: {ms1:.2f} | X: {ms0:.2f} | 2: {ms2:.2f}`"
-
-if selected_fixture:
-    src_link = f"[{selected_fixture['source']}]({selected_fixture['source_url']})"
-    if selected_fixture["has_live_odds"] and not user_edited_odds:
-        odds_source_citation = f"{src_link} — Live market odds via **{selected_fixture['odds_provider']}** ({odds_summary_str})"
-    elif user_edited_odds:
-        odds_source_citation = f"{src_link} for schedule + **Custom User Odds** ({odds_summary_str})"
+with st.spinner("⏳ Calculating favorite lean, Poisson xG & historical matches..."):
+    if is_openfootball_only:
+        standings_source_citation = f"[OpenFootball (`{active_league}`)]({league_val}) — {len(current_season_matches)} current-season matches"
     else:
-        odds_source_citation = f"{src_link} for schedule + **Model-Estimated Odds** ({odds_summary_str})"
-else:
-    if user_edited_odds:
-        odds_source_citation = f"**Custom User Odds** ({odds_summary_str})"
+        sample_url = current_season_matches[0]["source_url"] if current_season_matches else FD_UK_ROOT
+        standings_source_citation = f"[Football-Data.co.uk (`{active_league}`)]({sample_url}) — {len(current_season_matches)} current-season matches"
+
+    need_global_pool = (search_scope == "Global Pool (All Leagues)") or (len(selected_league_rows) < sample_size)
+    if need_global_pool:
+        all_rows = load_global_odds_pool()
+        pool_source_citation = f"[Football-Data.co.uk Global Pool]({FD_UK_ROOT}/data.php) ({len(all_rows):,} matches across {len(EURO_LEAGUES) + len(EXTRA_ODDS_LEAGUES)} leagues)"
     else:
-        odds_source_citation = f"**Model-Estimated Odds** from Venue PPG & Goals ({odds_summary_str})"
+        all_rows = selected_league_rows
+        pool_source_citation = f"[Football-Data.co.uk (`{active_league}`)]({FD_UK_ROOT}/data.php) ({len(all_rows):,} matches across 7 seasons)"
+
+    user_edited_odds = (
+        round(ms1, 2) != round(def_ms1, 2) or
+        round(ms0, 2) != round(def_ms0, 2) or
+        round(ms2, 2) != round(def_ms2, 2)
+    )
+    has_real_odds = (selected_fixture["has_live_odds"] if selected_fixture else False) or user_edited_odds
+    odds_summary_str = f"`1: {ms1:.2f} | X: {ms0:.2f} | 2: {ms2:.2f}`"
+
+    if selected_fixture:
+        src_link = f"[{selected_fixture['source']}]({selected_fixture['source_url']})"
+        if selected_fixture["has_live_odds"] and not user_edited_odds:
+            odds_source_citation = f"{src_link} — Live market odds via **{selected_fixture['odds_provider']}** ({odds_summary_str})"
+        elif user_edited_odds:
+            odds_source_citation = f"{src_link} for schedule + **Custom User Odds** ({odds_summary_str})"
+        else:
+            odds_source_citation = f"{src_link} for schedule + **Model-Estimated Odds** ({odds_summary_str})"
+    else:
+        if user_edited_odds:
+            odds_source_citation = f"**Custom User Odds** ({odds_summary_str})"
+        else:
+            odds_source_citation = f"**Model-Estimated Odds** from Venue PPG & Goals ({odds_summary_str})"
+
+    home_row = next((s for s in standings_data if _teams_match(home_team, s["Team"])), None) if standings_data else None
+    away_row = next((s for s in standings_data if _teams_match(away_team, s["Team"])), None) if standings_data else None
+
+    h2h_source = of_league_matches if is_openfootball_only else selected_league_rows
+    h2h_matches = find_h2h_matches(h2h_source, home_team, away_team)
+    h2h_provider_lbl = "OpenFootball" if is_openfootball_only else "Football-Data.co.uk"
+    h2h_source_citation = f"{h2h_provider_lbl} (`{active_league}`) — **{len(h2h_matches)}** past head-to-head meetings found"
+
+    target_odds = {"ms1": ms1, "ms0": ms0, "ms2": ms2, "u25": u25, "o25": o25}
+    history = find_similar_matches(all_rows, target_odds, limit=sample_size)
+    stats = calculate_stats(history, target_odds)
+    poisson_proj = calculate_poisson_goal_projection(home_row, away_row)
+    fav_lean = calculate_composite_favorite_lean(
+        home_team, away_team, stats, home_row, away_row, h2h_matches, has_real_odds=has_real_odds
+    )
+
+    matched_leagues_used = sorted({r.get("league", active_league) for r in history})
+
 
 
