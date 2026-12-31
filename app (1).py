@@ -1136,7 +1136,17 @@ with tab_analysis:
     )
 
 with tab_batch:
-    st.subheader(f"⚡ All Matches on {formatted_date_display} (Ranked by Probability)")
-    if day_matches:
-        batch_pool = load_global_odds_pool() if league_choice == "🌐 All Leagues on Selected Date" else all_rows
-        st.caption(f"Sources: ESPN League Scoreboard
+            st.caption(f"Sources: ESPN League Scoreboard APIs (`{date_str}`) + Current-Season Standings & Venue PPG + Football-Data.co.uk ({len(batch_pool):,} matches)")
+        batch_table = build_batch_slate_summary(day_matches, batch_pool, sample_size=sample_size)
+        st.dataframe(batch_table, use_container_width=True, hide_index=True)
+        batch_csv = convert_rows_to_csv(batch_table).encode("utf-8")
+        st.download_button(
+            label=f"📥 Download Full {formatted_date_display} Slate Summary (CSV)",
+            data=batch_csv,
+            file_name=f"batch_slate_{date_str}.csv",
+            mime="text/csv",
+            key="batch_download"
+        )
+    else:
+        st.info(f"No scheduled fixtures found for **{league_choice}** on **{formatted_date_display}**. Try selecting **🌐 All Leagues on Selected Date** or another date.")
+
