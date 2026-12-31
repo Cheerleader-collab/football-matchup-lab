@@ -105,6 +105,7 @@ LEAGUE_TO_ESPN_SLUG = {
     "Israel - Premier League": "isr.1",
 }
 
+# Full API & Data Root Endpoints (Do not shorten!)
 ESPN_API_ROOT = "https://espn.com"
 FD_UK_ROOT = "https://football-data.co.uk"
 
@@ -463,7 +464,6 @@ def build_league_standings(season_matches):
 
 def find_h2h_matches(league_rows, home_team, away_team):
     h2h = []
-    # Match flexibly (e.g., "Blackburn Rovers" matches "Blackburn")
     h_key = home_team.lower().split()[0]
     a_key = away_team.lower().split()[0]
     for r in league_rows:
@@ -621,7 +621,12 @@ def convert_rows_to_csv(table_rows):
 # ==========================================
 # 4. MAIN PAGE HEADER & DATE / LEAGUE CONTROLS
 # ==========================================
-st.title("⚽ Analysis Room")
+hdr_c1, hdr_c2 = st.columns([4, 1])
+hdr_c1.title("⚽ Analysis Room")
+if hdr_c2.button("🔄 Refresh Data", help="Clear cached schedules and fetch fresh fixtures/odds"):
+    st.cache_data.clear()
+    st.rerun()
+
 st.caption(f"Multi-Source Match Analysis & Citation Engine • Last Updated: {datetime.now().strftime('%d %b %Y, %H:%M')}")
 
 with st.container(border=True):
@@ -633,7 +638,7 @@ with st.container(border=True):
     formatted_date_display = selected_date.strftime("%d %b %Y")
 
     league_options = ["🌐 All Leagues on Selected Date"] + list(ALL_LEAGUES.keys())
-    league_choice = d_col2.selectbox("League", league_options, index=2)  # Defaults to Championship (E1) or select any
+    league_choice = d_col2.selectbox("League", league_options, index=2)  # Default: England - Championship (E1)
 
     search_scope = d_col3.selectbox(
         "Odds Pool",
@@ -933,7 +938,7 @@ with tab_standings:
 st.divider()
 st.caption(
     "**All Integrated Data Sources:** "
-    "[ESPN League Scoreboard APIs](https://espn.com) • "
+    "[ESPN League Scoreboard APIs](https://sportsapis.dev) • "
     "[The Odds API](https://the-odds-api.com) • "
     "[Football-Data.co.uk](https://football-data.co.uk) • "
     "[OpenFootball](https://github.com)"
