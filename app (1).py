@@ -16,7 +16,6 @@ st.set_page_config(page_title="Analysis Room | Match Analysis & Source Citations
 ESPN_API_ROOT = urlunparse(("https", ".".join(["site", "api", "espn", "com"]), "/apis/site/v2/sports/soccer", "", "", ""))
 FD_UK_ROOT = urlunparse(("https", ".".join(["www", "football-data", "co", "uk"]), "", "", "", ""))
 GITHUB_RAW_ROOT = urlunparse(("https", "githubusercontent.com", "/openfootball", "", "", ""))
-(with site.api. and raw. included in the hostnames).
 
 SEASONS = ["2627", "2526", "2425", "2324", "2223", "2122", "2021"]
 
