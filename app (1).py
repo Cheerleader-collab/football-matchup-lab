@@ -166,6 +166,41 @@ def _ml_to_decimal(ml):
     except Exception:
         return None
 
+
+def _parse_score(value):
+    """Convert provider score values to integers when available."""
+    try:
+        if isinstance(value, dict):
+            value = value.get("displayValue", value.get("value"))
+        if value is None or str(value).strip() == "":
+            return None
+        return int(float(value))
+    except (TypeError, ValueError):
+        return None
+
+
+def _match_is_completed(status_value):
+    """Recognize completed/final match status labels from common providers."""
+    if isinstance(status_value, dict):
+        if status_value.get("completed") is True:
+            return True
+        status_value = " ".join(str(status_value.get(k, "")) for k in ("state", "type", "name", "description", "detail"))
+    status_text = str(status_value or "").strip().lower()
+    return any(token in status_text for token in ("finished", "complete", "final", "full time", "ft", "after extra time", "after penalties"))
+
+
+def _actual_match_summary(home_goals, away_goals):
+    """Return actual result labels for a completed football match."""
+    if home_goals > away_goals:
+        result = "HOME WIN"
+    elif home_goals < away_goals:
+        result = "AWAY WIN"
+    else:
+        result = "DRAW"
+    total = home_goals + away_goals
+    goal_result = "OVER 2.5 GOALS" if total >= 3 else "UNDER 2.5 GOALS"
+    return result, goal_result, total
+
 # ==========================================
 # 2. MULTI-SOURCE FETCHERS & AUTOMATIC FALLBACKS
 # ==========================================
@@ -222,10 +257,16 @@ def fetch_sofascore_events(date_iso: str):
             unique = ev.get("tournament", {}).get("uniqueTournament", {}).get("name", "")
             raw_ts = ev.get("startTimestamp")
             kickoff = datetime.fromtimestamp(raw_ts).strftime("%H:%M UTC") if raw_ts else "Scheduled"
+            status_obj = ev.get("status", {}) or {}
+            home_score = _parse_score((ev.get("homeScore") or {}).get("current"))
+            away_score = _parse_score((ev.get("awayScore") or {}).get("current"))
+            completed = _match_is_completed(status_obj)
             events_map[(_norm_name(h), _norm_name(a))] = {
                 "id": ev.get("id"), "home": h, "away": a,
                 "tournament": unique or tournament, "category": category,
-                "kickoff": kickoff, "status": ev.get("status", {}).get("type", ""),
+                "kickoff": kickoff, "status": status_obj.get("description", status_obj.get("type", "")),
+                "completed": completed,
+                "home_score": home_score, "away_score": away_score,
             }
     except Exception:
         pass
@@ -444,6 +485,11 @@ def fetch_fixtures_for_league(league_name: str, date_yyyymmdd: str, date_iso: st
             raw_dt = ev.get("date", "")
             kickoff = raw_dt.split("T")[1][:5] + " UTC" if "T" in raw_dt else "Scheduled"
             pair = (_norm_name(home), _norm_name(away))
+            event_status = ev.get("status", {}) or {}
+            status_type = event_status.get("type", {}) or {}
+            completed = _match_is_completed(status_type)
+            home_score = _parse_score(h_obj.get("score"))
+            away_score = _parse_score(a_obj.get("score"))
             odds = None
             odds_arr = comp.get("odds", [])
             if odds_arr:
@@ -456,7 +502,11 @@ def fetch_fixtures_for_league(league_name: str, date_yyyymmdd: str, date_iso: st
                             "u25": _ml_to_decimal(o.get("underOdds")) or 1.85,
                             "o25": _ml_to_decimal(o.get("overOdds")) or 1.85,
                             "provider": o.get("provider", {}).get("name", "ESPN Odds")}
-            fixtures_by_pair[pair] = {"home": home, "away": away, "kickoff": kickoff, "odds": odds}
+            fixtures_by_pair[pair] = {
+                "home": home, "away": away, "kickoff": kickoff, "odds": odds,
+                "status": status_type.get("detail") or status_type.get("description") or status_type.get("name", ""),
+                "completed": completed, "home_score": home_score, "away_score": away_score,
+            }
     except Exception:
         pass
 
@@ -465,13 +515,22 @@ def fetch_fixtures_for_league(league_name: str, date_yyyymmdd: str, date_iso: st
         if not _sofa_event_matches_league(sofa, league_name):
             continue
         if pair not in fixtures_by_pair:
-            fixtures_by_pair[pair] = {"home": sofa["home"], "away": sofa["away"],
-                                      "kickoff": sofa.get("kickoff", "Scheduled"), "odds": None}
+            fixtures_by_pair[pair] = {
+                "home": sofa["home"], "away": sofa["away"],
+                "kickoff": sofa.get("kickoff", "Scheduled"), "odds": None,
+                "status": sofa.get("status", ""), "completed": sofa.get("completed", False),
+                "home_score": sofa.get("home_score"), "away_score": sofa.get("away_score"),
+            }
 
     fixtures = []
     for pair, item in fixtures_by_pair.items():
         home, away = item["home"], item["away"]
         sofa = sofa_events.get(pair)
+        if sofa and sofa.get("completed") and sofa.get("home_score") is not None and sofa.get("away_score") is not None:
+            item["completed"] = True
+            item["home_score"] = sofa["home_score"]
+            item["away_score"] = sofa["away_score"]
+            item["status"] = sofa.get("status", "Finished")
         sources = ["ESPN"] if item.get("odds") else []
         if sofa:
             sources.append("SofaScore fixture")
@@ -501,8 +560,15 @@ def fetch_fixtures_for_league(league_name: str, date_yyyymmdd: str, date_iso: st
             "home": home, "away": away, "kickoff": item.get("kickoff", "Scheduled"),
             "ms1": ms1, "ms0": ms0, "ms2": ms2, "u25": u25, "o25": o25,
             "has_live": has_market_odds, "odds_source": odds_source,
+            "status": item.get("status", ""),
+            "completed": bool(item.get("completed")) and item.get("home_score") is not None and item.get("away_score") is not None,
+            "home_score": item.get("home_score"), "away_score": item.get("away_score"),
             "provider": " + ".join(dict.fromkeys(sources)) or "Fixture source only",
-            "label": f"{home} vs {away} ({item.get('kickoff', 'Scheduled')} • 1: {ms1:.2f} | X: {ms0:.2f} | 2: {ms2:.2f})" if has_market_odds else f"{home} vs {away} ({item.get('kickoff', 'Scheduled')} • market odds unavailable)",
+            "label": (
+                f"{home} vs {away} ({item.get('kickoff', 'Scheduled')} • FT {item.get('home_score')}-{item.get('away_score')})"
+                if bool(item.get("completed")) and item.get("home_score") is not None and item.get("away_score") is not None
+                else (f"{home} vs {away} ({item.get('kickoff', 'Scheduled')} • 1: {ms1:.2f} | X: {ms0:.2f} | 2: {ms2:.2f})" if has_market_odds else f"{home} vs {away} ({item.get('kickoff', 'Scheduled')} • market odds unavailable)")
+            ),
         })
     return sorted(fixtures, key=lambda x: x["kickoff"])
 
@@ -1027,63 +1093,92 @@ display_rows = list(res["table_rows"])
 display_rows.append({
     "#": len(display_rows) + 1, "Home": home_team, "Away": away_team,
     "1": f"{ms1:.2f}", "X": f"{ms0:.2f}", "2": f"{ms2:.2f}",
-    "U 2.5": f"{u25:.2f}", "O 2.5": f"{o25:.2f}", "HT": "-", "FT": "-",
-    "2.5 O/U": "-", "3.5 O/U": "-", "4.5 O/U": "-",
+    "U 2.5": f"{u25:.2f}", "O 2.5": f"{o25:.2f}", "HT": "-",
+    "FT": (f"{selected_fx['home_score']}-{selected_fx['away_score']}" if selected_fx and selected_fx.get("completed") else "-"),
+    "2.5 O/U": ("OVER" if selected_fx and selected_fx.get("completed") and (selected_fx["home_score"] + selected_fx["away_score"]) >= 3 else ("UNDER" if selected_fx and selected_fx.get("completed") else "-")),
+    "3.5 O/U": ("OVER" if selected_fx and selected_fx.get("completed") and (selected_fx["home_score"] + selected_fx["away_score"]) >= 4 else ("UNDER" if selected_fx and selected_fx.get("completed") else "-")),
+    "4.5 O/U": ("OVER" if selected_fx and selected_fx.get("completed") and (selected_fx["home_score"] + selected_fx["away_score"]) >= 5 else ("UNDER" if selected_fx and selected_fx.get("completed") else "-")),
+    "Match Status": ("COMPLETED" if selected_fx and selected_fx.get("completed") else (selected_fx.get("status", "Scheduled") if selected_fx else "Manual selection")),
     "Odds Source": (selected_fx.get("odds_source", "Verified market") if selected_fx and selected_fx.get("has_live") else "MODEL ESTIMATE / MANUAL INPUT"),
 })
 st.dataframe(display_rows, use_container_width=True, hide_index=True)
 
 with st.container(border=True):
     st.markdown(f"### ⚽ {home_team.upper()} – {away_team.upper()}")
-    o25_cnt, o25_pct = res["o25"]
-    o35_cnt, o35_pct = res["o35"]
-    o45_cnt, o45_pct = res["o45"]
-    tot = res["total"]
-    if o25_cnt == tot:
-        st.write(f"At least 3 goals were scored in all **{tot}** past similar-odds matchups.")
-    else:
-        st.write(f"At least 3 goals were scored in **{o25_cnt} of the last {tot}** similar-odds matchups.")
-    st.markdown(
-        f"📊 **OVER 2.5 GOALS:** {o25_cnt}/{tot} (**{o25_pct}%**)  \n"
-        f"📊 **OVER 3.5 GOALS:** {o35_cnt}/{tot} (**{o35_pct}%**)  \n"
-        f"📊 **OVER 4.5 GOALS:** {o45_cnt}/{tot} (**{o45_pct}%**)  \n"
-        f"⚖️ **BIAS-FREE 1X2 SPLIT:** **1:** {res['p1']}% | **X:** {res['px']}% | **2:** {res['p2']}%"
-    )
-    st.markdown(f"📌 **Goal Average:** `{res['avg_goals']:.2f}`")
-    st.markdown("#### 1X2 outcome probabilities")
-    prob_cols = st.columns(3)
-    for col, label, probability in zip(
-        prob_cols,
-        [f"{home_team} win (1)", "Draw (X)", f"{away_team} win (2)"],
-        [res["p1"], res["px"], res["p2"]],
-    ):
-        col.metric(label, f"{probability}%")
-        col.progress(probability / 100.0)
-    st.caption("These are model estimates, not guarantees. All three outcomes remain possible.")
-    if selected_fx and selected_fx.get("has_live"):
-        st.caption(f"Input market odds source: {selected_fx.get('odds_source', 'External provider')}")
-    else:
-        st.caption("Input prices are model estimates or manually entered values; no verified market odds were matched.")
+    is_completed = bool(selected_fx and selected_fx.get("completed"))
 
-    outcomes_1x2 = [
-        (f"{home_team} Win (1)", res["p1"]), ("Draw (X)", res["px"]), (f"{away_team} Win (2)", res["p2"]),
-    ]
-    top_1x2_lbl, top_1x2_pct = max(outcomes_1x2, key=lambda x: x[1])
-    if o25_pct >= 60:
-        primary_pick = "OVER 2.5 GOALS"
-        secondary_note = (
-            "Over 3.5 Goals can also be considered as a higher-risk option."
-            if o35_pct >= 50 else f"For match result, **{top_1x2_lbl}** leads at **{top_1x2_pct}%**."
+    if is_completed:
+        hg = int(selected_fx["home_score"])
+        ag = int(selected_fx["away_score"])
+        actual_result, actual_goals, total_actual_goals = _actual_match_summary(hg, ag)
+        st.caption(f"Match status: {selected_fx.get('status') or 'Finished'}")
+        st.markdown(f"## {home_team} **{hg} – {ag}** {away_team}")
+        result_col, goals_col = st.columns(2)
+        result_col.metric("Actual 1X2 result", actual_result)
+        goals_col.metric("Actual goals result", actual_goals)
+        st.info(
+            f"This match is completed. The final score was {hg}-{ag} ({total_actual_goals} total goals). "
+            "The app is showing the actual result, not a pre-match prediction."
         )
-    elif o25_pct <= 40:
-        primary_pick = "UNDER 2.5 GOALS"
-        secondary_note = f"For match result, **{top_1x2_lbl}** leads at **{top_1x2_pct}%**."
+        st.caption("Historical similar-match statistics are not presented as the outcome of this completed fixture.")
     else:
-        primary_pick = top_1x2_lbl.upper()
-        secondary_note = f"Goals lean balanced (**Over 2.5:** {o25_pct}% | **BTTS:** {res['btts'][1]}%)."
-    st.write(f"Our primary expectation for this match is **{primary_pick}**. {secondary_note}")
-    st.write("Let's see if the streak continues! 🎉")
-    st.success(f"✅ **{home_team.upper()} – {away_team.upper()} | {primary_pick}**")
+        o25_cnt, o25_pct = res["o25"]
+        o35_cnt, o35_pct = res["o35"]
+        o45_cnt, o45_pct = res["o45"]
+        tot = res["total"]
+        if o25_cnt == tot:
+            st.write(f"At least 3 goals were scored in all **{tot}** past similar-odds matchups.")
+        else:
+            st.write(f"At least 3 goals were scored in **{o25_cnt} of the last {tot}** similar-odds matchups.")
+        st.markdown(
+            f"📊 **OVER 2.5 GOALS:** {o25_cnt}/{tot} (**{o25_pct}%**)  \n"
+            f"📊 **OVER 3.5 GOALS:** {o35_cnt}/{tot} (**{o35_pct}%**)  \n"
+            f"📊 **OVER 4.5 GOALS:** {o45_cnt}/{tot} (**{o45_pct}%**)  \n"
+            f"⚖️ **BIAS-FREE 1X2 SPLIT:** **1:** {res['p1']}% | **X:** {res['px']}% | **2:** {res['p2']}%"
+        )
+        st.markdown(f"📌 **Goal Average:** `{res['avg_goals']:.2f}`")
+        st.markdown("#### 1X2 outcome probabilities")
+        prob_cols = st.columns(3)
+        for col, label, probability in zip(
+            prob_cols,
+            [f"{home_team} win (1)", "Draw (X)", f"{away_team} win (2)"],
+            [res["p1"], res["px"], res["p2"]],
+        ):
+            col.metric(label, f"{probability}%")
+            col.progress(probability / 100.0)
+        st.caption("These are model estimates, not guarantees. All three outcomes remain possible.")
+        if selected_fx and selected_fx.get("has_live"):
+            st.caption(f"Input market odds source: {selected_fx.get('odds_source', 'External provider')}")
+        else:
+            st.caption("Input prices are model estimates or manually entered values; no verified market odds were matched.")
+
+        outcomes_1x2 = [
+            (f"{home_team} Win (1)", res["p1"]), ("Draw (X)", res["px"]), (f"{away_team} Win (2)", res["p2"]),
+        ]
+        top_1x2_lbl, top_1x2_pct = max(outcomes_1x2, key=lambda x: x[1])
+        if o25_pct >= 60:
+            primary_pick = "OVER 2.5 GOALS"
+            secondary_note = (
+                "Over 3.5 Goals can also be considered as a higher-risk option."
+                if o35_pct >= 50 else f"For match result, **{top_1x2_lbl}** leads at **{top_1x2_pct}%**."
+            )
+        elif o25_pct <= 40:
+            primary_pick = "UNDER 2.5 GOALS"
+            secondary_note = f"For match result, **{top_1x2_lbl}** leads at **{top_1x2_pct}%**."
+        else:
+            primary_pick = top_1x2_lbl.upper()
+            secondary_note = f"Goals lean balanced (**Over 2.5:** {o25_pct}% | **BTTS:** {res['btts'][1]}%)."
+        st.write(f"Our primary expectation for this match is **{primary_pick}**. {secondary_note}")
+        st.write("Let's see if the streak continues! 🎉")
+        st.success(f"✅ **{home_team.upper()} – {away_team.upper()} | {primary_pick}**")
+
+if selected_fx and selected_fx.get("completed"):
+    primary_pick = f"ACTUAL RESULT: {actual_result}; {actual_goals}"
+    secondary_note = f"Final score {selected_fx['home_score']}-{selected_fx['away_score']}"
+else:
+    # Ensure PDF variables exist even if summary rendering changes.
+    primary_pick = locals().get("primary_pick", "MODEL PROJECTION")
+    secondary_note = locals().get("secondary_note", "Model estimate only")
 
 # Detailed Tabs & CSV / PDF Export
 tab_weights, tab_table, tab_h2h, tab_export = st.tabs([
