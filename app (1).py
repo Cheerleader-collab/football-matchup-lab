@@ -761,6 +761,75 @@ def _symmetric_1x2_curve(diff: float, scale: float = 1.65, base_draw: float = 0.
     return rem * home_share * 100.0, draw_p * 100.0, rem * (1.0 - home_share) * 100.0
 
 
+def _poisson_pmf(k, rate):
+    """Poisson probability for a non-negative goal count."""
+    rate = max(0.05, min(float(rate), 5.0))
+    return math.exp(-rate) * (rate ** k) / math.factorial(k)
+
+
+def dixon_coles_1x2(h_row, a_row, rho=-0.08, max_goals=8):
+    """Estimate 1X2 probabilities from attack/defence rates with low-score DC correction.
+
+    Rates are shrunk toward conservative league-neutral priors to reduce noise
+    when a team has played only a few home/away matches. No odds or current
+    fixture result is used.
+    """
+    if not h_row or not a_row:
+        return None
+    try:
+        def value(row, key, default=0.0):
+            return max(0.0, float(row.get(key, default)))
+
+        h_att = value(h_row, "Home GF/G")
+        a_def = value(a_row, "Away GA/G")
+        a_att = value(a_row, "Away GF/G")
+        h_def = value(h_row, "Home GA/G")
+        h_n = value(h_row, "HP", value(h_row, "P", 0))
+        a_n = value(a_row, "AP", value(a_row, "P", 0))
+
+        raw_home = math.sqrt(max(0.05, h_att) * max(0.05, a_def))
+        raw_away = math.sqrt(max(0.05, a_att) * max(0.05, h_def))
+        h_reliability = h_n / (h_n + 8.0)
+        a_reliability = a_n / (a_n + 8.0)
+        lam_home = h_reliability * raw_home + (1.0 - h_reliability) * 1.40
+        lam_away = a_reliability * raw_away + (1.0 - a_reliability) * 1.15
+        lam_home = max(0.25, min(3.5, lam_home))
+        lam_away = max(0.25, min(3.5, lam_away))
+
+        matrix = []
+        for hg in range(max_goals + 1):
+            row_probs = []
+            for ag in range(max_goals + 1):
+                tau = 1.0
+                if hg == 0 and ag == 0:
+                    tau = 1.0 - lam_home * lam_away * rho
+                elif hg == 0 and ag == 1:
+                    tau = 1.0 + lam_home * rho
+                elif hg == 1 and ag == 0:
+                    tau = 1.0 + lam_away * rho
+                elif hg == 1 and ag == 1:
+                    tau = 1.0 - rho
+                probability = _poisson_pmf(hg, lam_home) * _poisson_pmf(ag, lam_away) * max(0.05, tau)
+                row_probs.append(probability)
+            matrix.append(row_probs)
+
+        total = sum(sum(row) for row in matrix) or 1.0
+        p_home = sum(matrix[hg][ag] for hg in range(max_goals + 1) for ag in range(max_goals + 1) if hg > ag) / total
+        p_draw = sum(matrix[g][g] for g in range(max_goals + 1)) / total
+        p_away = sum(matrix[hg][ag] for hg in range(max_goals + 1) for ag in range(max_goals + 1) if hg < ag) / total
+        scorelines = sorted(
+            ((matrix[hg][ag] / total, hg, ag) for hg in range(4) for ag in range(4) if hg == ag),
+            reverse=True,
+        )[:3]
+        return {
+            "p1": p_home * 100.0, "px": p_draw * 100.0, "p2": p_away * 100.0,
+            "lambda_home": lam_home, "lambda_away": lam_away,
+            "draw_scorelines": [(f"{hg}-{ag}", round(prob * 100.0, 1)) for prob, hg, ag in scorelines],
+        }
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
 def walk_forward_elo_backtest(matches, min_train=10):
     """Leakage-safe Elo baseline backtest using only earlier matches per prediction."""
     valid = []
@@ -948,6 +1017,16 @@ def compute_match_metrics(
             factors.append(("Recent head-to-head (max five)", weights["h2h"],
                             ((hw + 1) / denom * 100, (dr + 1) / denom * 100, (aw + 1) / denom * 100)))
 
+    # Dedicated low-score draw layer. It is independent of bookmaker odds and
+    # historical similar-odds outcomes; its evidence comes from attack/defence rates.
+    draw_model = dixon_coles_1x2(h_row, a_row)
+    if draw_model:
+        # Keep the existing factor relationships while reserving 20% for the
+        # scoreline model. This improves draw estimation without forcing draws.
+        factors = [(label, weight * 0.80, probs) for label, weight, probs in factors]
+        factors.append(("Dixon-Coles low-score model", 0.20,
+                        (draw_model["p1"], draw_model["px"], draw_model["p2"])))
+
     if factors:
         total_weight = sum(w for _, w, _ in factors) or 1.0
         p_raw = [sum((w / total_weight) * probs[i] for _, w, probs in factors) for i in range(3)]
@@ -969,6 +1048,8 @@ def compute_match_metrics(
         "o45": (o45_hits, round(o45_hits / valid_n * 100)),
         "btts": (btts_hits, round(btts_hits / valid_n * 100)),
         "avg_goals": total_goals / valid_n, "table_rows": table_rows, "breakdown": breakdown,
+        "draw_model": draw_model,
+        "draw_level": ("Strong draw candidate" if px >= 30 else ("Draw possibility" if px >= 25 else "Lower draw expectation")),
     }
 
 # ==========================================
@@ -1214,7 +1295,18 @@ with st.container(border=True):
         ):
             col.metric(label, f"{probability}%")
             col.progress(probability / 100.0)
-        st.caption("1X2 uses attack, defence, home/away splits, recent form and Elo opponent-adjusted strength. Bookmaker odds and similar-match final scores are excluded. Weights are provisional and require historical backtesting; all three outcomes remain possible.")
+        if res.get("draw_model"):
+            draw_info = res["draw_model"]
+            draw_pct = res["px"]
+            if draw_pct >= 30:
+                st.warning(f"🤝 Draw alert: {draw_pct}% draw probability — {res['draw_level']}.")
+            elif draw_pct >= 25:
+                st.info(f"🤝 Draw watch: {draw_pct}% draw probability — {res['draw_level']}.")
+            else:
+                st.caption(f"Draw assessment: {draw_pct}% — {res['draw_level']}.")
+            score_text = ", ".join(f"{score} ({chance}%)" for score, chance in draw_info["draw_scorelines"])
+            st.caption(f"Dixon–Coles low-score model: expected goals {draw_info['lambda_home']:.2f}–{draw_info['lambda_away']:.2f}; leading draw scorelines: {score_text}.")
+        st.caption("1X2 uses team performance, opponent-adjusted strength and a separate Dixon–Coles low-score model. Bookmaker odds and similar-match final scores are excluded. Draw alerts are probability signals, not guarantees.")
         if selected_fx and selected_fx.get("has_live"):
             st.caption(f"Input market odds source: {selected_fx.get('odds_source', 'External provider')}")
         else:
