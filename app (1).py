@@ -38,7 +38,7 @@ import requests
 import streamlit as st
 
 APP_TITLE = "Football Matchup Lab"
-MODEL_VERSION = "F15-full-quality-hardening"
+MODEL_VERSION = "F16-form-diagnostics-reliability"
 MACKOLIK_PROGRAM = "https://arsiv.mackolik.com/Program/Program.aspx?st=1"
 MACKOLIK_FEED = "https://vd.mackolik.com/livedata"
 OPENFOOTBALL_RAW = "https://raw.githubusercontent.com/openfootball/football.json/master"
@@ -530,7 +530,7 @@ def market_probabilities(mat):
 def poisson_tail_over(lam,line):
     # P(total goals > line), exact integer/half-line threshold
     threshold=int(math.floor(line))+1
-    return 1-sum(poisson_pmf(lam,k) for k in range(threshold))
+    return float(np.clip(1-sum(poisson_pmf(lam,k) for k in range(threshold)),0.0,1.0))
 
 def calc_prediction(match,history):
     lh,la,hf,af,h2h,bh,ba=derive_lambdas(match,history)
@@ -951,13 +951,21 @@ with scan_tab:
         output=[]
         for _,m in view.iterrows():
             p=calc_prediction(m,hist);cal,note=calibrate(p["probs"],st.session_state.archive,m.match_date)
+            hf=p.get("form_home") or {}; af=p.get("form_away") or {}
+            def form_label(f):
+                if not f: return "0 games —"
+                return f'{int(f.get("games",0))}g | GF {f.get("gf_pg",float("nan")):.2f} | GA {f.get("ga_pg",float("nan")):.2f}'
             output.append({"Kickoff":m.kickoff,"Country":m.country,"League":m.league,"Home":m.home_team,"Away":m.away_team,
-              "1 %":round(cal[0]*100,1),"X %":round(cal[1]*100,1),"2 %":round(cal[2]*100,1),
+              "1 %":round(cal[0]*100,1) if np.isfinite(cal[0]) else np.nan,"X %":round(cal[1]*100,1) if np.isfinite(cal[1]) else np.nan,"2 %":round(cal[2]*100,1) if np.isfinite(cal[2]) else np.nan,
               "xG":(f'{p["xgh"]:.2f}-{p["xga"]:.2f}' if np.isfinite(p["xgh"]) and np.isfinite(p["xga"]) else "—"),
+              "Home form":form_label(hf),"Away form":form_label(af),
+              "Home form games":int(hf.get("games",0)),"Away form games":int(af.get("games",0)),
+              "Home GF/g":hf.get("gf_pg",np.nan),"Home GA/g":hf.get("ga_pg",np.nan),
+              "Away GF/g":af.get("gf_pg",np.nan),"Away GA/g":af.get("ga_pg",np.nan),
               "Odds 1":m.odds_home,"Odds X":m.odds_draw,"Odds 2":m.odds_away,
-              "Over 1.5 %":round(p["over15"]*100,1),"Under 1.5 %":round(p["under15"]*100,1),
-              "Over 2.5 %":round(p["over25"]*100,1),"Under 2.5 %":round(p["under25"]*100,1),
-              "Over 3.5 %":round(p["over35"]*100,1),"Under 3.5 %":round(p["under35"]*100,1),
+              "Over 1.5 %":round(p["over15"]*100,1) if np.isfinite(p["over15"]) else np.nan,"Under 1.5 %":round(p["under15"]*100,1) if np.isfinite(p["under15"]) else np.nan,
+              "Over 2.5 %":round(p["over25"]*100,1) if np.isfinite(p["over25"]) else np.nan,"Under 2.5 %":round(p["under25"]*100,1) if np.isfinite(p["under25"]) else np.nan,
+              "Over 3.5 %":round(p["over35"]*100,1) if np.isfinite(p["over35"]) else np.nan,"Under 3.5 %":round(p["under35"]*100,1) if np.isfinite(p["under35"]) else np.nan,
               "Data":p["quality"]})
         output_df=pd.DataFrame(output)
         st.dataframe(output_df,use_container_width=True,hide_index=True)
@@ -970,10 +978,18 @@ with scan_tab:
         if blank_odds:
             st.info(f"{blank_odds} fixtures have no complete 1X2 odds. Odds remain blank until a source supplies all three valid prices or an authorised Oddstake CSV is imported.")
         if duplicate_mask.any():
-            duplicate_rows=output_df.loc[duplicate_mask,["League","Home","Away"]+numeric_signature]
-            st.warning("Some fixtures have identical model output signatures. This can be legitimate when inputs are similar, but review the team-form diagnostics before relying on those forecasts.")
+            duplicate_cols=["League","Home","Away"]+numeric_signature+["Home form","Away form"]
+            duplicate_rows=output_df.loc[duplicate_mask,duplicate_cols]
+            st.warning("Some fixtures have identical rounded model outputs. Compare the displayed team-form counts and GF/GA rates: if those inputs also match, inspect the source history for team-name or fixture-matching errors.")
             st.dataframe(duplicate_rows,use_container_width=True,hide_index=True)
-        st.caption("1X2 bookmaker odds are shown only when a source supplies verified numeric prices. The current Mackolik array feed does not expose a reliably decoded odds schema, so those fields may remain blank. Probabilities are model estimates, not bookmaker odds.")
+            with st.expander("Detailed form inputs for all visible fixtures"):
+                form_cols=["League","Home","Away","Home form games","Home GF/g","Home GA/g","Away form games","Away GF/g","Away GA/g","Data"]
+                st.dataframe(output_df[form_cols],use_container_width=True,hide_index=True)
+        elif not output_df.empty:
+            with st.expander("Team-form inputs used by the model"):
+                form_cols=["League","Home","Away","Home form games","Home GF/g","Home GA/g","Away form games","Away GF/g","Away GA/g","Data"]
+                st.dataframe(output_df[form_cols],use_container_width=True,hide_index=True)
+        st.caption("Team-form columns show the exact recent sample size and per-game goals used for each side. 1X2 bookmaker odds are shown only when a source supplies verified numeric prices. The current Mackolik array feed does not expose a reliably decoded odds schema, so those fields may remain blank. Probabilities are model estimates, not bookmaker odds.")
         if st.button("Archive all visible predictions"):
             old=st.session_state.archive.copy();new=[]
             for _,m in view.iterrows():
@@ -1248,10 +1264,13 @@ with diag_tab:
                     st.write(f"Loaded {len(odd_df)} Oddstake rows across {len(comps)} competition labels.")
                     mapping={}
                     app_leagues=sorted(set(st.session_state.fixtures.get("league",pd.Series(dtype=str)).dropna().astype(str)))
+                    # Include the full canonical competition catalogue so mappings remain possible
+                    # even before a fixture scan has populated the session.
+                    canonical_leagues=sorted(set(app_leagues) | set(competition_codes.keys()))
                     # Explicit mapping controls: default only exact string matches.
                     for comp in comps:
-                        default=comp if comp in app_leagues else ""
-                        choices=[""]+app_leagues
+                        default=comp if comp in canonical_leagues else ""
+                        choices=[""]+canonical_leagues
                         mapping[comp]=st.selectbox(f"Map Oddstake competition: {comp}",choices,
                             index=choices.index(default) if default in choices else 0,key="oddmap_"+re.sub(r"\W+","_",comp))
                     if st.button("Apply Oddstake odds to current fixtures",key="apply_oddstake_csv"):
