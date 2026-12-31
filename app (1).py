@@ -6,7 +6,7 @@ import os
 import re
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from urllib.parse import urlencode, urlunparse
 
 import streamlit as st
@@ -882,6 +882,116 @@ def walk_forward_elo_backtest(matches, min_train=10):
     return {"matches": len(evaluated), "accuracy": correct / len(evaluated) * 100.0, "brier": brier}
 
 
+
+def walk_forward_draw_backtest(matches, min_train=40, max_goals=8):
+    """Leakage-safe Dixon-Coles draw calibration across dated leagues/seasons.
+
+    Every match on a calendar date is predicted from results strictly before
+    that date. Results from the date are added only after all predictions for
+    that date have been generated. Team histories are isolated by league.
+    """
+    valid = []
+    for row in matches:
+        try:
+            hg, ag = map(int, str(row.get("ft", "")).split("-"))
+            raw_date = str(row.get("date", "")).strip()
+            parsed = None
+            for fmt in ("%d/%m/%y", "%d/%m/%Y", "%Y-%m-%d", "%Y%m%d"):
+                try:
+                    parsed = datetime.strptime(raw_date, fmt).date()
+                    break
+                except ValueError:
+                    continue
+            if parsed and row.get("home") and row.get("away") and hg >= 0 and ag >= 0:
+                valid.append((parsed, row, hg, ag))
+        except (TypeError, ValueError):
+            continue
+    if len(valid) <= min_train:
+        return None
+    valid.sort(key=lambda item: item[0])
+
+    # History shape: [home matches, away matches, home GF, home GA,
+    # away GF, away GA, points, played, recent outcomes].
+    history = {}
+    scored = []
+    idx = 0
+    while idx < len(valid):
+        match_date = valid[idx][0]
+        same_day = []
+        while idx < len(valid) and valid[idx][0] == match_date:
+            same_day.append(valid[idx])
+            idx += 1
+
+        day_predictions = []
+        for _, row, hg, ag in same_day:
+            league = str(row.get("league", "Unknown league"))
+            home = row["home"]
+            away = row["away"]
+            hkey = (league, home)
+            akey = (league, away)
+            hs = history.get(hkey, {"hp": 0, "ap": 0, "hgf": 0, "hga": 0,
+                                    "agf": 0, "aga": 0, "pts": 0, "p": 0})
+            aws = history.get(akey, {"hp": 0, "ap": 0, "hgf": 0, "hga": 0,
+                                     "agf": 0, "aga": 0, "pts": 0, "p": 0})
+
+            # Use prior venue-specific rates with explicit league-average shrinkage.
+            h_home_n, a_away_n = hs["hp"], aws["ap"]
+            h_home_gf = hs["hgf"] / h_home_n if h_home_n else 1.40
+            h_home_ga = hs["hga"] / h_home_n if h_home_n else 1.15
+            a_away_gf = aws["agf"] / a_away_n if a_away_n else 1.15
+            a_away_ga = aws["aga"] / a_away_n if a_away_n else 1.40
+            hrow = {"Home GF/G": h_home_gf, "Home GA/G": h_home_ga, "HP": h_home_n}
+            arow = {"Away GF/G": a_away_gf, "Away GA/G": a_away_ga, "AP": a_away_n}
+            dc = dixon_coles_1x2(hrow, arow, max_goals=max_goals)
+            if dc:
+                p_draw = max(0.001, min(0.999, dc["px"] / 100.0))
+                actual_draw = 1 if hg == ag else 0
+                day_predictions.append((p_draw, actual_draw, league))
+
+        # No same-day result enters another same-day prediction.
+        for _, row, hg, ag in same_day:
+            league = str(row.get("league", "Unknown league"))
+            home, away = row["home"], row["away"]
+            hs = history.setdefault((league, home), {"hp": 0, "ap": 0, "hgf": 0,
+                "hga": 0, "agf": 0, "aga": 0, "pts": 0, "p": 0})
+            aws = history.setdefault((league, away), {"hp": 0, "ap": 0, "hgf": 0,
+                "hga": 0, "agf": 0, "aga": 0, "pts": 0, "p": 0})
+            hs["hp"] += 1; hs["hgf"] += hg; hs["hga"] += ag; hs["p"] += 1
+            aws["ap"] += 1; aws["agf"] += ag; aws["aga"] += hg; aws["p"] += 1
+        scored.extend(day_predictions)
+
+    evaluated = scored[min_train:]
+    if not evaluated:
+        return None
+    n = len(evaluated)
+    brier = sum((p - y) ** 2 for p, y, _ in evaluated) / n
+    eps = 1e-9
+    log_loss = -sum(y * math.log(max(eps, p)) + (1-y) * math.log(max(eps, 1-p))
+                    for p, y, _ in evaluated) / n
+    observed = sum(y for _, y, _ in evaluated) / n
+    mean_predicted = sum(p for p, _, _ in evaluated) / n
+    bins = []
+    for lo in (0.0, .10, .20, .30, .40, .50):
+        hi = lo + .10
+        bucket = [(p, y) for p, y, _ in evaluated if lo <= p < hi or (hi > .59 and p <= 1.0 and lo <= p <= hi)]
+        if bucket:
+            bins.append({"Draw probability band": f"{lo:.0%}–{hi:.0%}", "Matches": len(bucket),
+                         "Mean predicted draw %": round(sum(p for p, _ in bucket) / len(bucket) * 100, 1),
+                         "Actual draw %": round(sum(y for _, y in bucket) / len(bucket) * 100, 1)})
+
+    league_rows = []
+    for league in sorted({lg for _, _, lg in evaluated}):
+        subset = [(p, y) for p, y, lg in evaluated if lg == league]
+        if len(subset) < 5:
+            continue
+        league_rows.append({"League": league, "Matches": len(subset),
+                            "Predicted draw %": round(sum(p for p, _ in subset) / len(subset) * 100, 1),
+                            "Actual draw %": round(sum(y for _, y in subset) / len(subset) * 100, 1),
+                            "Draw Brier": round(sum((p-y)**2 for p, y in subset) / len(subset), 4)})
+    return {"matches": n, "brier": brier, "log_loss": log_loss,
+            "observed_draw_pct": observed * 100, "predicted_draw_pct": mean_predicted * 100,
+            "bins": bins, "leagues": league_rows}
+
 def estimate_odds_from_standings(h_row, a_row):
     if not (h_row and a_row):
         return 2.60, 3.25, 2.60, 1.85, 1.85
@@ -1147,10 +1257,44 @@ else:
 
 with st.container(border=True):
     col_date, col_league = st.columns([1, 2])
-    selected_date = col_date.date_input("Match Date", value=date.today())
+    selected_date = col_date.date_input("Match Date", value=date.today(), key="match_date_picker")
+    selected_league = col_league.selectbox("Select League (1st & 2nd Divisions Globally)", list(LEAGUES.keys()), index=0)
+
+    # Find the next date with a scheduled fixture so users can review matches
+    # without manually selecting both clubs. Search is bounded to avoid long waits.
+    next_col, hint_col = st.columns([1, 2])
+    if next_col.button("➡️ Review next match", use_container_width=True, key="review_next_match"):
+        found_date = None
+        found_fixtures = []
+        with st.spinner("Searching upcoming fixtures for this league..."):
+            for day_offset in range(0, 31):
+                candidate_date = selected_date + timedelta(days=day_offset)
+                candidate_iso = candidate_date.strftime("%Y-%m-%d")
+                candidate_yyyymmdd = candidate_date.strftime("%Y%m%d")
+                candidate_fixtures = fetch_fixtures_for_league(
+                    selected_league, candidate_yyyymmdd, candidate_iso
+                )
+                if candidate_fixtures:
+                    found_date = candidate_date
+                    found_fixtures = candidate_fixtures
+                    break
+        if found_date is not None:
+            st.session_state["match_date_picker"] = found_date
+            st.session_state["next_match_notice"] = (
+                f"Next available fixture found: {found_fixtures[0]['home']} vs "
+                f"{found_fixtures[0]['away']} on {found_date.strftime('%d %b %Y')}."
+            )
+            st.rerun()
+        else:
+            st.session_state["next_match_notice"] = (
+                "No fixtures were found for this league in the next 30 days. "
+                "You can still choose teams manually."
+            )
+    if st.session_state.get("next_match_notice"):
+        hint_col.caption(st.session_state.pop("next_match_notice"))
+
     date_yyyymmdd = selected_date.strftime("%Y%m%d")
     date_iso = selected_date.strftime("%Y-%m-%d")
-    selected_league = col_league.selectbox("Select League (1st & 2nd Divisions Globally)", list(LEAGUES.keys()), index=0)
     day_fixtures = fetch_fixtures_for_league(selected_league, date_yyyymmdd, date_iso)
     league_rows = fetch_historical_odds_for_league(selected_league)
     _, _, kind, ss_code = LEAGUES[selected_league]
@@ -1349,6 +1493,28 @@ with tab_weights:
         st.caption("Walk-forward Elo baseline: each match is predicted before its result updates ratings. This evaluates the Elo component, not the full blended model. Lower Brier scores are better.")
     else:
         st.info("Not enough dated historical matches for a meaningful walk-forward Elo backtest.")
+
+    st.markdown("#### Draw probability backtest and calibration")
+    st.caption("Predictions are generated using only matches dated earlier than each fixture. Same-day results are withheld until all same-day predictions are made. Bookmaker odds are not used.")
+    all_leagues_scope = st.checkbox("Include all available leagues (may take longer)", value=False, key="draw_bt_all_leagues")
+    draw_bt_pool = load_global_historical_pool() if all_leagues_scope else league_rows
+    draw_bt = walk_forward_draw_backtest(draw_bt_pool)
+    if draw_bt:
+        dc1, dc2, dc3, dc4 = st.columns(4)
+        dc1.metric("Matches evaluated", draw_bt["matches"])
+        dc2.metric("Predicted draw rate", f"{draw_bt['predicted_draw_pct']:.1f}%")
+        dc3.metric("Actual draw rate", f"{draw_bt['observed_draw_pct']:.1f}%")
+        dc4.metric("Draw Brier score", f"{draw_bt['brier']:.4f}")
+        st.metric("Draw log loss", f"{draw_bt['log_loss']:.4f}")
+        st.markdown("**Probability calibration bands**")
+        if draw_bt["bins"]:
+            st.dataframe(draw_bt["bins"], use_container_width=True, hide_index=True)
+        if draw_bt["leagues"]:
+            st.markdown("**League-by-league results (minimum five evaluated matches)**")
+            st.dataframe(draw_bt["leagues"], use_container_width=True, hide_index=True)
+        st.caption("Lower Brier and log-loss scores are better. Compare predicted draw rate with actual draw rate; calibration bands show whether matches assigned a given draw probability actually draw at a similar frequency. Small samples are noisy and should not be used to tune weights.")
+    else:
+        st.info("Not enough dated historical matches for draw backtesting. At least 41 valid dated results are required.")
 with tab_table:
     if standings:
         st.dataframe(standings, use_container_width=True, hide_index=True)
