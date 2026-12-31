@@ -22,7 +22,9 @@ st.set_page_config(page_title="Analysis Room | Global Match Analytics", page_ico
 # ==========================================
 ESPN_BASE = "https://site.api.espn.com/apis/site/v2/sports/soccer"
 FDUK_BASE = "https://www.football-data.co.uk"
-MACKOLIK_BASE = "https://www.mackolik.com/Program/Program.aspx?st=1"
+MACKOLIK_BASE = "https://arsiv.mackolik.com/Program/Program.aspx?st=1"
+MACKOLIK_LIVE_DATA = "https://goapi.mackolik.com/livedata"
+MACKOLIK_MATCH_URL = "https://arsiv.mackolik.com/Match/Default.aspx?id={}"
 ODDSTAKE_BASE = "https://oddstake.com/tips/"
 SOCCERSTATS_BASE = "https://www.soccerstats.com"
 SOFASCORE_BASE = "https://www.sofascore.com/api/v1"
@@ -351,79 +353,81 @@ def fetch_transfermarkt_fixtures():
     return tm_fixtures
 
 
-@st.cache_data(ttl=900)
-def fetch_fallback_odds_sources():
-    """Fallback odds & tips from The Odds API, Oddstake, and Mackolik Program."""
-    odds_map = {}
-    if ODDS_API_KEY:
+def _valid_decimal_odds(values):
+    """Return the first three plausible decimal prices, or None."""
+    out = []
+    for value in values:
         try:
-            params = urlencode({"apiKey": ODDS_API_KEY, "regions": "uk", "markets": "h2h,totals", "oddsFormat": "decimal"})
-            events = json.loads(fetch_url_content(f"{ODDS_API_BASE}?{params}", timeout=3))
-            for ev in events:
-                h, a = ev.get("home_team", ""), ev.get("away_team", "")
-                bms = ev.get("bookmakers", [])
-                if not (h and a and bms):
-                    continue
-                ms1 = ms0 = ms2 = None
-                u25 = o25 = 1.85
-                for m in bms[0].get("markets", []):
-                    if m.get("key") == "h2h":
-                        for out in m.get("outcomes", []):
-                            if out["name"] == h:
-                                ms1 = float(out["price"])
-                            elif out["name"] == a:
-                                ms2 = float(out["price"])
-                            elif out["name"] == "Draw":
-                                ms0 = float(out["price"])
-                    elif m.get("key") == "totals":
-                        for out in m.get("outcomes", []):
-                            if out.get("point") == 2.5:
-                                if out["name"] == "Over":
-                                    o25 = float(out["price"])
-                                elif out["name"] == "Under":
-                                    u25 = float(out["price"])
-                if ms1 and ms0 and ms2:
-                    odds_map[(_norm_name(h), _norm_name(a))] = {
-                        "ms1": ms1, "ms0": ms0, "ms2": ms2,
-                        "u25": u25, "o25": o25, "provider": "The Odds API",
-                    }
-        except Exception:
-            pass
+            number = float(str(value).replace(",", ".").strip())
+            if 1.01 <= number <= 100:
+                out.append(number)
+        except (TypeError, ValueError):
+            continue
+    return out[:3] if len(out) >= 3 else None
+
+
+def _mackolik_match_odds(match_id):
+    """Read the 1/X/2 row from a Mackolik match detail page."""
     try:
-        html = fetch_url_content(ODDSTAKE_BASE, timeout=4)
-        rows = re.findall(r"<tr[^>]*>(.*?)</tr>", html, re.S | re.I)
-        for row in rows:
-            cells = [re.sub(r"<[^>]+>", "", c).strip() for c in re.findall(r"<td[^>]*>(.*?)</td>", row, re.S | re.I)]
-            if len(cells) >= 7:
-                t1, t2 = cells[0], cells[1]
-                try:
-                    odd_val = float(cells[5])
-                    tip = cells[6].strip()
-                    if t1 and t2 and odd_val > 1.0:
-                        est_1 = odd_val if tip == "1" else 2.75
-                        est_x = odd_val if tip == "X" else 3.25
-                        est_2 = odd_val if tip == "2" else 2.75
-                        odds_map.setdefault((_norm_name(t1), _norm_name(t2)), {
-                            "ms1": est_1, "ms0": est_x, "ms2": est_2,
-                            "u25": 1.85, "o25": 1.85, "provider": "Oddstake Tips",
-                        })
-                except ValueError:
-                    continue
-    except Exception:
-        pass
-    try:
-        html = fetch_url_content(MACKOLIK_BASE, timeout=4)
-        matches = re.findall(
-            r"([A-Za-z0-9\s\.\-\(\)]+?)\s*-\s*([A-Za-z0-9\s\.\-\(\)]+?)\s+(\d+\.\d{2})\s+(\d+\.\d{2})\s+(\d+\.\d{2})",
-            html,
+        html = fetch_url_content(MACKOLIK_MATCH_URL.format(match_id), timeout=5)
+        tables = re.findall(
+            r'<table[^>]*class=["\'][^"\']*iddaa-ms-h[^"\']*["\'][^>]*>(.*?)</table>',
+            html, re.S | re.I,
         )
-        for h, a, o1, ox, o2 in matches:
-            odds_map.setdefault((_norm_name(h), _norm_name(a)), {
-                "ms1": float(o1), "ms0": float(ox), "ms2": float(o2),
-                "u25": 1.85, "o25": 1.85, "provider": "Mackolik Program",
-            })
+        for table in tables:
+            rows = re.findall(r'<tr(.*?)>(.*?)</tr>', table, re.S | re.I)
+            for attrs, row_html in rows:
+                if 'iddaa-tab-alt' in attrs.lower():
+                    continue
+                cells = [re.sub(r'<[^>]+>', ' ', cell) for cell in re.findall(r'<td[^>]*>(.*?)</td>', row_html, re.S | re.I)]
+                cells = [re.sub(r'\s+', ' ', x).strip() for x in cells]
+                # Mackolik's first market is Maç Sonucu: home / draw / away.
+                prices = _valid_decimal_odds(cells)
+                if prices:
+                    return {"ms1": prices[0], "ms0": prices[1], "ms2": prices[2],
+                            "u25": 1.85, "o25": 1.85, "provider": "Mackolik archive"}
     except Exception:
         pass
+    return None
+
+
+@st.cache_data(ttl=900)
+def fetch_fallback_odds_sources(date_iso: str, fixture_pairs: tuple = ()):
+    """Fetch dated Mackolik 1/X/2 odds; never fabricate a full market from a tip price."""
+    odds_map = {}
+    target_pairs = list(fixture_pairs or ())
+
+    # Mackolik exposes a date-specific match feed. Fetch detailed odds only for
+    # fixtures already present in the selected league/date, avoiding a site-wide scrape.
+    try:
+        parsed_date = datetime.strptime(date_iso, "%Y-%m-%d")
+        date_arg = parsed_date.strftime("%d/%m/%Y")
+        feed_url = f"{MACKOLIK_LIVE_DATA}?{urlencode({'date': date_arg})}"
+        payload = json.loads(fetch_url_content(feed_url, timeout=5))
+        for row in payload.get("m", []) if isinstance(payload, dict) else []:
+            try:
+                if len(row) <= 23 or row[23] != 1 or not row[0] or not row[2] or not row[4]:
+                    continue
+                home, away, match_id = str(row[2]), str(row[4]), str(row[0])
+                # Match orientation matters for 1/X/2. Accept normalized aliases,
+                # but do not reverse home and away.
+                if target_pairs and not any(
+                    _teams_equal(home, pair[0]) and _teams_equal(away, pair[1])
+                    for pair in target_pairs
+                ):
+                    continue
+                prices = _mackolik_match_odds(match_id)
+                if prices:
+                    odds_map[(_norm_name(home), _norm_name(away))] = prices
+            except Exception:
+                continue
+    except Exception:
+        pass
+
+    # Oddstake publishes a single recommended-tip price (not a complete 1/X/2
+    # market). Do not invent the two missing outcomes from that one price.
+    # It can be added later as a separate tip/signal field without contaminating
+    # the bookmaker 1X2 inputs.
     return odds_map
 
 
@@ -466,7 +470,6 @@ def fetch_fixtures_for_league(league_name: str, date_yyyymmdd: str, date_iso: st
     slug, _, _, _ = LEAGUES[league_name]
     sofa_events = fetch_sofascore_events(date_iso)
     tm_events = fetch_transfermarkt_fixtures()
-    fallback_odds = fetch_fallback_odds_sources()
     fixtures_by_pair = {}
 
     # ESPN fixtures and any odds explicitly supplied by ESPN.
@@ -522,6 +525,10 @@ def fetch_fixtures_for_league(league_name: str, date_yyyymmdd: str, date_iso: st
                 "home_score": sofa.get("home_score"), "away_score": sofa.get("away_score"),
             }
 
+    fallback_odds = fetch_fallback_odds_sources(
+        date_iso, tuple((item["home"], item["away"]) for item in fixtures_by_pair.values())
+    )
+
     fixtures = []
     for pair, item in fixtures_by_pair.items():
         home, away = item["home"], item["away"]
@@ -541,11 +548,11 @@ def fetch_fixtures_for_league(league_name: str, date_yyyymmdd: str, date_iso: st
         # Prefer verified SofaScore odds when ESPN odds are absent.
         if not odds and sofa and sofa.get("id"):
             odds = _sofascore_odds_for_event(sofa["id"])
-        # Other providers are used only when the exact home/away pair matches.
-        if not odds and date_iso == date.today().isoformat() and pair in fallback_odds:
-            # These scrapers do not expose reliable event timestamps; never attach
-            # their prices to a historical or future fixture by team names alone.
-            odds = fallback_odds[pair]
+        # Dated Mackolik archive odds are matched to this exact fixture/date.
+        if not odds:
+            mackolik_pair = next((k for k in fallback_odds if _teams_equal(k[0], home) and _teams_equal(k[1], away)), None)
+            if mackolik_pair:
+                odds = fallback_odds[mackolik_pair]
         if odds:
             sources.append(odds.get("provider", "External odds"))
             ms1, ms0, ms2 = odds["ms1"], odds["ms0"], odds["ms2"]
