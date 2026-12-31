@@ -607,8 +607,8 @@ def calculate_composite_favorite_lean(
     home_team, away_team, stats, home_row, away_row, h2h_matches, has_real_odds=True
 ):
     """
-    Balanced 1X2 composite model that shifts 83%+ weight onto actual Venue PPG, Overall PPG,
-    and Form whenever live bookmaker odds are absent (neutral 2.70/3.20/2.70 placeholder).
+    Balanced 1X2 composite model that boosts Draw probability when two teams are
+    evenly matched in PPG/Form, project low total goals, or have high season draw rates.
     """
     factors = []
 
@@ -616,6 +616,31 @@ def calculate_composite_favorite_lean(
         w_odds, w_hist, w_venue, w_overall, w_form, w_h2h = 0.30, 0.25, 0.20, 0.10, 0.10, 0.05
     else:
         w_odds, w_hist, w_venue, w_overall, w_form, w_h2h = 0.05, 0.05, 0.40, 0.25, 0.18, 0.07
+
+    # Calculate Draw-Environment Bonus (Low Goals + High Club Draw Rates)
+    draw_bonus = 0.0
+    under25_pct = 100.0 - float(stats["o25"][1])
+    if under25_pct >= 55.0:
+        draw_bonus += (under25_pct - 55.0) * 0.22  # Up to +10% in low-scoring matchups
+
+    if home_row and away_row:
+        try:
+            exp_goals = (
+                float(home_row["Home GF/G"]) + float(away_row["Away GA/G"]) +
+                float(away_row["Away GF/G"]) + float(home_row["Home GA/G"])
+            ) / 2.0
+            if exp_goals < 2.30:
+                draw_bonus += (2.30 - exp_goals) * 7.5  # Tight defensive games favor 0-0 / 1-1
+
+            h_draw_rate = float(home_row["D"]) / max(float(home_row["P"]), 1.0)
+            a_draw_rate = float(away_row["D"]) / max(float(away_row["P"]), 1.0)
+            avg_draw_rate = (h_draw_rate + a_draw_rate) / 2.0
+            if avg_draw_rate > 0.26:
+                draw_bonus += (avg_draw_rate - 0.26) * 35.0
+        except (ValueError, KeyError):
+            pass
+
+    draw_bonus = max(0.0, min(14.0, draw_bonus))
 
     # Factor 1: Opening Market Odds
     o1, ox, o2 = float(stats["w1"][2]), float(stats["wx"][2]), float(stats["w2"][2])
@@ -625,13 +650,13 @@ def calculate_composite_favorite_lean(
     h1, hx, h2 = float(stats["w1"][1]), float(stats["wx"][1]), float(stats["w2"][1])
     factors.append(("Similar-Odds Historical Sample", w_hist, (h1, hx, h2)))
 
-    # Factor 3: Venue Strength (Home PPG vs Away PPG — unbiased 0.50 neutral center)
+    # Factor 3: Venue Strength (Home PPG vs Away PPG + Draw Environment)
     if home_row and away_row:
         try:
             h_ppg = float(home_row["Home PPG"])
             a_ppg = float(away_row["Away PPG"])
             diff = h_ppg - a_ppg
-            draw_p = max(18.0, min(36.0, 28.0 - abs(diff) * 4.5))
+            draw_p = max(16.0, min(46.0, 30.0 + draw_bonus - abs(diff) * 6.5))
             rem = 100.0 - draw_p
             home_share = max(0.12, min(0.88, 0.50 + (diff / 4.2)))
             v1 = rem * home_share
@@ -640,13 +665,13 @@ def calculate_composite_favorite_lean(
         except (ValueError, KeyError):
             pass
 
-    # Factor 4: Overall Season Strength (Total PPG)
+    # Factor 4: Overall Season Strength (Total PPG + Draw Environment)
     if home_row and away_row:
         try:
             tot_h = float(home_row["PPG"])
             tot_a = float(away_row["PPG"])
             o_diff = tot_h - tot_a
-            draw_o = max(18.0, min(36.0, 28.0 - abs(o_diff) * 4.5))
+            draw_o = max(16.0, min(46.0, 30.0 + draw_bonus - abs(o_diff) * 6.5))
             rem_o = 100.0 - draw_o
             home_o_share = max(0.12, min(0.88, 0.50 + (o_diff / 4.2)))
             ov1 = rem_o * home_o_share
@@ -655,13 +680,13 @@ def calculate_composite_favorite_lean(
         except (ValueError, KeyError):
             pass
 
-    # Factor 5: Last-5 Form Momentum (unbiased 0.50 neutral center)
+    # Factor 5: Last-5 Form Momentum
     if home_row and away_row:
         hf = _form_str_to_ppg(home_row.get("Last 5", ""))
         af = _form_str_to_ppg(away_row.get("Last 5", ""))
         if hf is not None and af is not None:
             f_diff = hf - af
-            draw_f = max(18.0, min(35.0, 27.0 - abs(f_diff) * 4.0))
+            draw_f = max(16.0, min(45.0, 29.0 + draw_bonus - abs(f_diff) * 5.5))
             rem_f = 100.0 - draw_f
             home_f_share = max(0.12, min(0.88, 0.50 + (f_diff / 4.5)))
             f1 = rem_f * home_f_share
@@ -739,6 +764,7 @@ def calculate_composite_favorite_lean(
         "confidence": confidence,
         "breakdown": breakdown,
     }
+
 
 def _get_standings_for_league(league_name):
     """Helper to fetch current-season standings for any mapped league in the batch slate."""
