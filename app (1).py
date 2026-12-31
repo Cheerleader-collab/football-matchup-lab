@@ -207,21 +207,91 @@ def check_primary_sources():
 
 @st.cache_data(ttl=900)
 def fetch_sofascore_events(date_iso: str):
+    """Fetch fixtures from SofaScore, retaining event IDs for a separate odds lookup."""
     events_map = {}
     try:
         url = f"{SOFASCORE_BASE}/sport/football/scheduled-events/{date_iso}"
-        data = json.loads(fetch_url_content(url, timeout=4))
+        data = json.loads(fetch_url_content(url, timeout=5))
         for ev in data.get("events", []):
             h = ev.get("homeTeam", {}).get("name", "")
             a = ev.get("awayTeam", {}).get("name", "")
-            if h and a:
-                events_map[(_norm_name(h), _norm_name(a))] = {
-                    "home": h, "away": a,
-                    "tournament": ev.get("tournament", {}).get("name", ""),
-                }
+            if not (h and a):
+                continue
+            tournament = ev.get("tournament", {}).get("name", "")
+            category = ev.get("tournament", {}).get("category", {}).get("name", "")
+            unique = ev.get("tournament", {}).get("uniqueTournament", {}).get("name", "")
+            raw_ts = ev.get("startTimestamp")
+            kickoff = datetime.fromtimestamp(raw_ts).strftime("%H:%M UTC") if raw_ts else "Scheduled"
+            events_map[(_norm_name(h), _norm_name(a))] = {
+                "id": ev.get("id"), "home": h, "away": a,
+                "tournament": unique or tournament, "category": category,
+                "kickoff": kickoff, "status": ev.get("status", {}).get("type", ""),
+            }
     except Exception:
         pass
     return events_map
+
+
+def _sofascore_odds_for_event(event_id):
+    """Return decimal 1X2 and O/U 2.5 prices when SofaScore exposes them."""
+    if not event_id:
+        return None
+    urls = (
+        f"{SOFASCORE_BASE}/event/{event_id}/odds/1",
+        f"{SOFASCORE_BASE}/event/{event_id}/odds/1/all",
+    )
+    for url in urls:
+        try:
+            data = json.loads(fetch_url_content(url, timeout=4))
+            markets = data.get("markets", [])
+            for market in markets:
+                market_name = str(market.get("marketName", market.get("name", ""))).lower()
+                choices = market.get("choices", [])
+                if not choices:
+                    continue
+                vals = {}
+                for choice in choices:
+                    name = str(choice.get("name", "")).strip().lower()
+                    raw = choice.get("decimalValue") or choice.get("odds") or choice.get("fractionalValue")
+                    try:
+                        value = float(raw)
+                        if value > 1.0:
+                            vals[name] = value
+                    except (TypeError, ValueError):
+                        continue
+                if any(k in market_name for k in ("full time", "1x2", "match winner", "winner")):
+                    one = vals.get("1") or vals.get("home")
+                    draw = vals.get("x") or vals.get("draw")
+                    two = vals.get("2") or vals.get("away")
+                    if one and draw and two:
+                        result = {"ms1": one, "ms0": draw, "ms2": two,
+                                  "u25": 1.85, "o25": 1.85, "provider": "SofaScore"}
+                        for m2 in markets:
+                            nm = str(m2.get("marketName", m2.get("name", ""))).lower()
+                            if "over/under" in nm or "total goals" in nm:
+                                for c in m2.get("choices", []):
+                                    cn = str(c.get("name", "")).lower()
+                                    try:
+                                        v = float(c.get("decimalValue") or c.get("odds"))
+                                    except (TypeError, ValueError):
+                                        continue
+                                    if v > 1 and "2.5" in cn:
+                                        if "over" in cn: result["o25"] = v
+                                        if "under" in cn: result["u25"] = v
+                        return result
+        except Exception:
+            continue
+    return None
+
+
+def _sofa_event_matches_league(event, league_name):
+    """Conservative league filter to avoid mixing same-day fixtures from other competitions."""
+    country, _, competition = league_name.partition(" - ")
+    haystack = " ".join((event.get("category", ""), event.get("tournament", ""))).lower()
+    country_ok = country.lower() in haystack or (country == "USA" and "united states" in haystack)
+    comp_words = [w.lower() for w in re.findall(r"[A-Za-z]+", competition) if len(w) > 3]
+    comp_ok = any(w in haystack for w in comp_words)
+    return country_ok and comp_ok
 
 
 @st.cache_data(ttl=900)
@@ -351,14 +421,17 @@ def fetch_soccerstats_standings(ss_code: str):
 
 @st.cache_data(ttl=900)
 def fetch_fixtures_for_league(league_name: str, date_yyyymmdd: str, date_iso: str):
+    """Merge ESPN and league-matched SofaScore fixtures; attach only verified market odds."""
     slug, _, _, _ = LEAGUES[league_name]
     sofa_events = fetch_sofascore_events(date_iso)
     tm_events = fetch_transfermarkt_fixtures()
     fallback_odds = fetch_fallback_odds_sources()
-    fixtures = []
-    url = f"{ESPN_BASE}/{slug}/scoreboard?dates={date_yyyymmdd}"
+    fixtures_by_pair = {}
+
+    # ESPN fixtures and any odds explicitly supplied by ESPN.
     try:
-        data = json.loads(fetch_url_content(url, timeout=4))
+        url = f"{ESPN_BASE}/{slug}/scoreboard?dates={date_yyyymmdd}"
+        data = json.loads(fetch_url_content(url, timeout=5))
         for ev in data.get("events", []):
             comp = ev.get("competitions", [{}])[0]
             comps = comp.get("competitors", [])
@@ -370,46 +443,68 @@ def fetch_fixtures_for_league(league_name: str, date_yyyymmdd: str, date_iso: st
             away = a_obj.get("team", {}).get("displayName", "Away")
             raw_dt = ev.get("date", "")
             kickoff = raw_dt.split("T")[1][:5] + " UTC" if "T" in raw_dt else "Scheduled"
-            ms1, ms0, ms2, u25, o25 = 2.60, 3.25, 2.60, 1.85, 1.85
-            has_live = False
-            sources_used = ["ESPN"]
-            pair_key = (_norm_name(home), _norm_name(away))
-            if pair_key in sofa_events:
-                sources_used.insert(0, "Sofascore")
-            if pair_key in tm_events:
-                sources_used.append("Transfermarkt")
+            pair = (_norm_name(home), _norm_name(away))
+            odds = None
             odds_arr = comp.get("odds", [])
             if odds_arr:
                 o = odds_arr[0]
                 h_ml = _ml_to_decimal(o.get("homeTeamOdds", {}).get("moneyLine"))
                 a_ml = _ml_to_decimal(o.get("awayTeamOdds", {}).get("moneyLine"))
                 d_ml = _ml_to_decimal(o.get("drawOdds", {}).get("moneyLine"))
-                if h_ml and a_ml:
-                    has_live = True
-                    ms1, ms2 = h_ml, a_ml
-                    if d_ml:
-                        ms0 = d_ml
-                    sources_used.append(o.get("provider", {}).get("name", "ESPN Odds"))
-                ov = _ml_to_decimal(o.get("overOdds"))
-                un = _ml_to_decimal(o.get("underOdds"))
-                if ov:
-                    o25 = ov
-                if un:
-                    u25 = un
-            if not has_live and pair_key in fallback_odds:
-                fb = fallback_odds[pair_key]
-                has_live = True
-                ms1, ms0, ms2, u25, o25 = fb["ms1"], fb["ms0"], fb["ms2"], fb["u25"], fb["o25"]
-                sources_used.append(fb["provider"])
-            fixtures.append({
-                "home": home, "away": away, "kickoff": kickoff,
-                "ms1": ms1, "ms0": ms0, "ms2": ms2, "u25": u25, "o25": o25,
-                "has_live": has_live, "provider": " + ".join(dict.fromkeys(sources_used)),
-                "label": f"{home} vs {away} ({kickoff} • 1: {ms1:.2f} | X: {ms0:.2f} | 2: {ms2:.2f})",
-            })
+                if h_ml and a_ml and d_ml:
+                    odds = {"ms1": h_ml, "ms0": d_ml, "ms2": a_ml,
+                            "u25": _ml_to_decimal(o.get("underOdds")) or 1.85,
+                            "o25": _ml_to_decimal(o.get("overOdds")) or 1.85,
+                            "provider": o.get("provider", {}).get("name", "ESPN Odds")}
+            fixtures_by_pair[pair] = {"home": home, "away": away, "kickoff": kickoff, "odds": odds}
     except Exception:
         pass
-    return fixtures
+
+    # SofaScore can supply fixtures even when ESPN has none for the selected date.
+    for pair, sofa in sofa_events.items():
+        if not _sofa_event_matches_league(sofa, league_name):
+            continue
+        if pair not in fixtures_by_pair:
+            fixtures_by_pair[pair] = {"home": sofa["home"], "away": sofa["away"],
+                                      "kickoff": sofa.get("kickoff", "Scheduled"), "odds": None}
+
+    fixtures = []
+    for pair, item in fixtures_by_pair.items():
+        home, away = item["home"], item["away"]
+        sofa = sofa_events.get(pair)
+        sources = ["ESPN"] if item.get("odds") else []
+        if sofa:
+            sources.append("SofaScore fixture")
+        if pair in tm_events:
+            sources.append("Transfermarkt fixture")
+
+        odds = item.get("odds")
+        # Prefer verified SofaScore odds when ESPN odds are absent.
+        if not odds and sofa and sofa.get("id"):
+            odds = _sofascore_odds_for_event(sofa["id"])
+        # Other providers are used only when the exact home/away pair matches.
+        if not odds and date_iso == date.today().isoformat() and pair in fallback_odds:
+            # These scrapers do not expose reliable event timestamps; never attach
+            # their prices to a historical or future fixture by team names alone.
+            odds = fallback_odds[pair]
+        if odds:
+            sources.append(odds.get("provider", "External odds"))
+            ms1, ms0, ms2 = odds["ms1"], odds["ms0"], odds["ms2"]
+            u25, o25 = odds.get("u25", 1.85), odds.get("o25", 1.85)
+            has_market_odds = True
+            odds_source = odds.get("provider", "External odds")
+        else:
+            ms1, ms0, ms2, u25, o25 = 2.60, 3.25, 2.60, 1.85, 1.85
+            has_market_odds = False
+            odds_source = "Unavailable — model estimate required"
+        fixtures.append({
+            "home": home, "away": away, "kickoff": item.get("kickoff", "Scheduled"),
+            "ms1": ms1, "ms0": ms0, "ms2": ms2, "u25": u25, "o25": o25,
+            "has_live": has_market_odds, "odds_source": odds_source,
+            "provider": " + ".join(dict.fromkeys(sources)) or "Fixture source only",
+            "label": f"{home} vs {away} ({item.get('kickoff', 'Scheduled')} • 1: {ms1:.2f} | X: {ms0:.2f} | 2: {ms2:.2f})" if has_market_odds else f"{home} vs {away} ({item.get('kickoff', 'Scheduled')} • market odds unavailable)",
+        })
+    return sorted(fixtures, key=lambda x: x["kickoff"])
 
 
 @st.cache_data(ttl=3600)
@@ -865,8 +960,13 @@ with st.container(border=True):
     a_row = next((s for s in standings if _teams_equal(away_team, s["Team"])), None)
     if selected_fx and selected_fx["has_live"]:
         def_1, def_x, def_2, def_u25, def_o25 = selected_fx["ms1"], selected_fx["ms0"], selected_fx["ms2"], selected_fx["u25"], selected_fx["o25"]
+        st.success(f"Verified market odds loaded from: {selected_fx.get('odds_source', selected_fx.get('provider', 'External provider'))}")
     else:
         def_1, def_x, def_2, def_u25, def_o25 = estimate_odds_from_standings(h_row, a_row)
+        if selected_fx:
+            st.warning("Fixture found, but verified bookmaker odds are unavailable for this match/date. The displayed starting prices below are model estimates, not SofaScore or live market odds. You can edit them manually.")
+        else:
+            st.warning("No fixture/market odds were matched for this selection. Starting prices are model estimates from standings, not bookmaker odds.")
     oc1, oc2, oc3, oc4, oc5 = st.columns(5)
     ms1 = oc1.number_input("1", min_value=1.01, value=float(def_1), step=0.05)
     ms0 = oc2.number_input("X", min_value=1.01, value=float(def_x), step=0.05)
@@ -916,6 +1016,7 @@ display_rows.append({
     "1": f"{ms1:.2f}", "X": f"{ms0:.2f}", "2": f"{ms2:.2f}",
     "U 2.5": f"{u25:.2f}", "O 2.5": f"{o25:.2f}", "HT": "-", "FT": "-",
     "2.5 O/U": "-", "3.5 O/U": "-", "4.5 O/U": "-",
+    "Odds Source": (selected_fx.get("odds_source", "Verified market") if selected_fx and selected_fx.get("has_live") else "MODEL ESTIMATE / MANUAL INPUT"),
 })
 st.dataframe(display_rows, use_container_width=True, hide_index=True)
 
@@ -946,6 +1047,10 @@ with st.container(border=True):
         col.metric(label, f"{probability}%")
         col.progress(probability / 100.0)
     st.caption("These are model estimates, not guarantees. All three outcomes remain possible.")
+    if selected_fx and selected_fx.get("has_live"):
+        st.caption(f"Input market odds source: {selected_fx.get('odds_source', 'External provider')}")
+    else:
+        st.caption("Input prices are model estimates or manually entered values; no verified market odds were matched.")
 
     outcomes_1x2 = [
         (f"{home_team} Win (1)", res["p1"]), ("Draw (X)", res["px"]), (f"{away_team} Win (2)", res["p2"]),
