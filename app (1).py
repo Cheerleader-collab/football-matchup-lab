@@ -8,222 +8,978 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, datetime
 from urllib.parse import urlencode, urlunparse
+
 import streamlit as st
+from reportlab.lib import colors
+from reportlab.lib.pagesizes import A4, landscape
+from reportlab.lib.styles import getSampleStyleSheet
+from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 
-st.set_page_config(page_title="Analysis Room | Complete Match Analytics", page_icon="⚽", layout="centered")
+st.set_page_config(page_title="Analysis Room | Global Match Analytics", page_icon="⚽", layout="centered")
 
 # ==========================================
-# 1. FULL ENDPOINT ROOTS & COMPREHENSIVE LEAGUE CONFIGS
+# 1. ENDPOINT ROOTS & GLOBAL LEAGUES
 # ==========================================
-ESPN_API_ROOT = urlunparse(("https", ".".join(["site", "api", "espn", "com"]), "/apis/site/v2/sports/soccer", "", "", ""))
-FD_UK_ROOT = urlunparse(("https", ".".join(["www", "football-data", "co", "uk"]), "", "", "", ""))
-GITHUB_RAW_ROOT = urlunparse(("https", ".".join(["raw", "githubusercontent", "com"]), "/openfootball", "", "", ""))
-ODDS_API_ROOT = urlunparse(("https", ".".join(["api", "the-odds-api", "com"]), "/v4/sports/upcoming/odds", "", "", ""))
-THE_ODDS_API_KEY = os.getenv("THE_ODDS_API_KEY", "")
+ESPN_BASE = "https://site.api.espn.com/apis/site/v2/sports/soccer"
+FDUK_BASE = "https://www.football-data.co.uk"
+MACKOLIK_BASE = "https://www.mackolik.com/Program/Program.aspx?st=1"
+ODDSTAKE_BASE = "https://oddstake.com/tips/"
+SOCCERSTATS_BASE = "https://www.soccerstats.com"
+SOFASCORE_BASE = "https://www.sofascore.com/api/v1"
+TRANSFERMARKT_BASE = "https://www.transfermarkt.com"
+ODDS_API_BASE = "https://api.the-odds-api.com/v4/sports/upcoming/odds"
+ODDS_API_KEY = os.getenv("THE_ODDS_API_KEY", "")
 
-# Secondary reference portals (Automatic fallback chain when Sofascore/Transfermarkt are unavailable)
-PORTAL_MACKOLIK_URL = "https://mackolik.com"
-PORTAL_SOFASCORE_URL = "https://sofascore.com"
-PORTAL_TRANSFERMARKT_URL = "https://transfermarkt.com"
-PORTAL_SOCCERSTATS_URL = "https://soccerstats.com"
-PORTAL_ODDSTAKE_URL = "https://oddstake.com"
+SEASONS = ["2627", "2526", "2425", "2324", "2223"]
 
-SEASONS = ["2627", "2526", "2425", "2324", "2223", "2122", "2021"]
-
-# Football-Data.co.uk European CSV Codes (Includes England Tiers 1-5 & Scotland Tiers 1-4)
-EURO_LEAGUES = {
-    "England - Premier League (E0)": "E0",
-    "England - Championship (E1)": "E1",
-    "England - League One (E2)": "E2",
-    "England - League Two (E3)": "E3",
-    "England - National League (EC)": "EC",
-    "Scotland - Premiership (SC0)": "SC0",
-    "Scotland - Championship (SC1)": "SC1",
-    "Scotland - League One (SC2)": "SC2",
-    "Scotland - League Two (SC3)": "SC3",
-    "Spain - La Liga (SP1)": "SP1",
-    "Spain - Segunda División (SP2)": "SP2",
-    "Italy - Serie A (I1)": "I1",
-    "Italy - Serie B (I2)": "I2",
-    "Germany - Bundesliga (D1)": "D1",
-    "Germany - 2. Bundesliga (D2)": "D2",
-    "France - Ligue 1 (F1)": "F1",
-    "France - Ligue 2 (F2)": "F2",
-    "Turkey - Süper Lig (T1)": "T1",
-    "Netherlands - Eredivisie (N1)": "N1",
-    "Belgium - Pro League (B1)": "B1",
-    "Portugal - Primeira Liga (P1)": "P1",
-    "Greece - Super League (G1)": "G1",
+# Format: "Display Name": ("espn_slug", "fduk_code_or_None", "source_type", "soccerstats_code_or_None")
+LEAGUES = {
+    "England - Premier League": ("eng.1", "E0", "euro", "england"),
+    "England - Championship": ("eng.2", "E1", "euro", "england2"),
+    "England - League One": ("eng.3", "E2", "euro", "england3"),
+    "England - League Two": ("eng.4", "E3", "euro", "england4"),
+    "England - National League": ("eng.5", "EC", "euro", "england5"),
+    "Scotland - Premiership": ("sco.1", "SC0", "euro", "scotland"),
+    "Scotland - Championship": ("sco.2", "SC1", "euro", "scotland2"),
+    "Scotland - League One": ("sco.3", "SC2", "euro", "scotland3"),
+    "Scotland - League Two": ("sco.4", "SC3", "euro", "scotland4"),
+    "Spain - La Liga": ("esp.1", "SP1", "euro", "spain"),
+    "Spain - Segunda Division": ("esp.2", "SP2", "euro", "spain2"),
+    "Italy - Serie A": ("ita.1", "I1", "euro", "italy"),
+    "Italy - Serie B": ("ita.2", "I2", "euro", "italy2"),
+    "Germany - Bundesliga": ("ger.1", "D1", "euro", "germany"),
+    "Germany - 2. Bundesliga": ("ger.2", "D2", "euro", "germany2"),
+    "France - Ligue 1": ("fra.1", "F1", "euro", "france"),
+    "France - Ligue 2": ("fra.2", "F2", "euro", "france2"),
+    "Netherlands - Eredivisie": ("ned.1", "N1", "euro", "netherlands"),
+    "Netherlands - Eerste Divisie": ("ned.2", None, "espn", "netherlands2"),
+    "Portugal - Primeira Liga": ("por.1", "P1", "euro", "portugal"),
+    "Portugal - Liga Portugal 2": ("por.2", None, "espn", "portugal2"),
+    "Belgium - Pro League": ("bel.1", "B1", "euro", "belgium"),
+    "Belgium - Challenger Pro League": ("bel.2", None, "espn", "belgium2"),
+    "Turkey - Super Lig": ("tur.1", "T1", "euro", "turkey"),
+    "Turkey - 1. Lig": ("tur.2", None, "espn", "turkey2"),
+    "Greece - Super League": ("gre.1", "G1", "euro", "greece"),
+    "Greece - Super League 2": ("gre.2", None, "espn", None),
+    "Austria - Bundesliga": ("aut.1", "AUT", "extra", "austria"),
+    "Austria - 2. Liga": ("aut.2", None, "espn", "austria2"),
+    "Switzerland - Super League": ("sui.1", "SWZ", "extra", "switzerland"),
+    "Switzerland - Challenge League": ("sui.2", None, "espn", "switzerland2"),
+    "Denmark - Superliga": ("den.1", "DNK", "extra", "denmark"),
+    "Denmark - 1st Division": ("den.2", None, "espn", "denmark2"),
+    "Norway - Eliteserien": ("nor.1", "NOR", "extra", "norway"),
+    "Norway - 1. Divisjon": ("nor.2", None, "espn", "norway2"),
+    "Sweden - Allsvenskan": ("swe.1", "SWE", "extra", "sweden"),
+    "Sweden - Superettan": ("swe.2", None, "espn", "sweden2"),
+    "Poland - Ekstraklasa": ("pol.1", "POL", "extra", "poland"),
+    "Poland - I Liga": ("pol.2", None, "espn", "poland2"),
+    "Romania - Liga 1": ("rou.1", "ROU", "extra", "romania"),
+    "Romania - Liga 2": ("rou.2", None, "espn", None),
+    "Russia - Premier League": ("rus.1", "RUS", "extra", "russia"),
+    "Russia - First League": ("rus.2", None, "espn", None),
+    "Japan - J1 League": ("jpn.1", "JPN", "extra", "japan"),
+    "Japan - J2 League": ("jpn.2", None, "espn", "japan2"),
+    "South Korea - K League 1": ("kor.1", None, "espn", "southkorea"),
+    "South Korea - K League 2": ("kor.2", None, "espn", "southkorea2"),
+    "China - Super League": ("chn.1", "CHN", "extra", "china"),
+    "China - League One": ("chn.2", None, "espn", None),
+    "Saudi Arabia - Pro League": ("ksa.1", None, "espn", "saudiarabia"),
+    "Saudi Arabia - First Division": ("ksa.2", None, "espn", None),
+    "Australia - A-League Men": ("aus.1", None, "espn", "australia"),
+    "USA - MLS": ("usa.1", "USA", "extra", "usa"),
+    "USA - USL Championship": ("usa.2", None, "espn", "usa2"),
+    "Mexico - Liga MX": ("mex.1", "MEX", "extra", "mexico"),
+    "Mexico - Liga de Expansion MX": ("mex.2", None, "espn", None),
+    "Brazil - Serie A": ("bra.1", "BRA", "extra", "brazil"),
+    "Brazil - Serie B": ("bra.2", None, "espn", "brazil2"),
+    "Argentina - Liga Profesional": ("arg.1", "ARG", "extra", "argentina"),
+    "Argentina - Primera Nacional": ("arg.2", None, "espn", "argentina2"),
+    "Colombia - Primera A": ("col.1", None, "espn", "colombia"),
+    "Colombia - Primera B": ("col.2", None, "espn", None),
+    "Chile - Primera Division": ("chi.1", None, "espn", "chile"),
+    "Chile - Primera B": ("chi.2", None, "espn", None),
 }
 
-# Football-Data.co.uk Extra Global CSVs
-EXTRA_ODDS_LEAGUES = {
-    "Russia - Premier League": "RUS",
-    "Austria - Bundesliga": "AUT",
-    "Denmark - Superliga": "DNK",
-    "Switzerland - Super League": "SWZ",
-    "Poland - Ekstraklasa": "POL",
-    "Romania - Liga 1": "ROU",
-    "Finland - Veikkausliiga": "FIN",
-    "Ireland - Premier Division": "IRL",
-    "Norway - Eliteserien": "NOR",
-    "Sweden - Allsvenskan": "SWE",
-    "Japan - J1 League": "JPN",
-    "China - Super League": "CHN",
-    "USA - MLS": "USA",
-    "Mexico - Liga MX": "MEX",
-    "Brazil - Serie A": "BRA",
-    "Argentina - Primera División": "ARG",
-}
-
-# Additional European 2nd Divisions, Asian, North & South American 1st & 2nd Divisions (ESPN + Live Roster)
-EXTENDED_GLOBAL_LEAGUES = {
-    # Additional European 2nd Divisions
-    "Netherlands - Eerste Divisie (2nd Div)": "ned.2",
-    "Portugal - Liga Portugal 2 (2nd Div)": "por.2",
-    "Belgium - Challenger Pro League (2nd Div)": "bel.2",
-    "Turkey - 1. Lig (2nd Div)": "tur.2",
-    "Greece - Super League 2 (2nd Div)": "gre.2",
-    "Austria - 2. Liga (2nd Div)": "aut.2",
-    "Switzerland - Challenge League (2nd Div)": "sui.2",
-    "Denmark - 1st Division (2nd Div)": "den.2",
-    "Norway - OBOS-ligaen (2nd Div)": "nor.2",
-    "Sweden - Superettan (2nd Div)": "swe.2",
-    "Poland - I Liga (2nd Div)": "pol.2",
-    "Romania - Liga II (2nd Div)": "rou.2",
-    "Russia - First League (2nd Div)": "rus.2",
-    # Asia (1st & 2nd Divisions)
-    "Japan - J2 League (2nd Div)": "jpn.2",
-    "South Korea - K League 1": "kor.1",
-    "South Korea - K League 2 (2nd Div)": "kor.2",
-    "Saudi Arabia - Pro League": "ksa.1",
-    "Australia - A-League": "aus.1",
-    "India - Indian Super League": "ind.1",
-    "Thailand - Thai League 1": "tha.1",
-    "Israel - Premier League": "isr.1",
-    # North America (1st & 2nd Divisions)
-    "USA - USL Championship (2nd Div)": "usa.2",
-    "Mexico - Liga de Expansión MX (2nd Div)": "mex.2",
-    "Canada - Canadian Premier League": "can.1",
-    # South America (1st & 2nd Divisions)
-    "Brazil - Serie B (2nd Div)": "bra.2",
-    "Argentina - Primera Nacional (2nd Div)": "arg.2",
-    "Colombia - Categoría Primera A": "col.1",
-    "Colombia - Categoría Primera B (2nd Div)": "col.2",
-    "Chile - Primera División": "chi.1",
-    "Peru - Liga 1": "per.1",
-}
-
-OPENFOOTBALL_LEAGUES = {
-    "Egypt - Premier League": f"{GITHUB_RAW_ROOT}/world/master/africa/egypt/2026-27/1-premierleague.txt",
-    "Kazakhstan - Premier League": f"{GITHUB_RAW_ROOT}/europe/master/kazakhstan/2026/1-premierleague.txt",
-}
-
-ALL_LEAGUES = {**EURO_LEAGUES, **EXTRA_ODDS_LEAGUES, **EXTENDED_GLOBAL_LEAGUES, **OPENFOOTBALL_LEAGUES}
-
-LEAGUE_TO_ESPN_SLUG = {
-    # England (Tiers 1 to 5)
-    "England - Premier League (E0)": "eng.1",
-    "England - Championship (E1)": "eng.2",
-    "England - League One (E2)": "eng.3",
-    "England - League Two (E3)": "eng.4",
-    "England - National League (EC)": "eng.5",
-    # Scotland (Tiers 1 to 4)
-    "Scotland - Premiership (SC0)": "sco.1",
-    "Scotland - Championship (SC1)": "sco.2",
-    "Scotland - League One (SC2)": "sco.3",
-    "Scotland - League Two (SC3)": "sco.4",
-    # Europe 1st & 2nd Divisions
-    "Spain - La Liga (SP1)": "esp.1",
-    "Spain - Segunda División (SP2)": "esp.2",
-    "Italy - Serie A (I1)": "ita.1",
-    "Italy - Serie B (I2)": "ita.2",
-    "Germany - Bundesliga (D1)": "ger.1",
-    "Germany - 2. Bundesliga (D2)": "ger.2",
-    "France - Ligue 1 (F1)": "fra.1",
-    "France - Ligue 2 (F2)": "fra.2",
-    "Turkey - Süper Lig (T1)": "tur.1",
-    "Turkey - 1. Lig (2nd Div)": "tur.2",
-    "Netherlands - Eredivisie (N1)": "ned.1",
-    "Netherlands - Eerste Divisie (2nd Div)": "ned.2",
-    "Belgium - Pro League (B1)": "bel.1",
-    "Belgium - Challenger Pro League (2nd Div)": "bel.2",
-    "Portugal - Primeira Liga (P1)": "por.1",
-    "Portugal - Liga Portugal 2 (2nd Div)": "por.2",
-    "Greece - Super League (G1)": "gre.1",
-    "Greece - Super League 2 (2nd Div)": "gre.2",
-    "Russia - Premier League": "rus.1",
-    "Russia - First League (2nd Div)": "rus.2",
-    "Austria - Bundesliga": "aut.1",
-    "Austria - 2. Liga (2nd Div)": "aut.2",
-    "Denmark - Superliga": "den.1",
-    "Denmark - 1st Division (2nd Div)": "den.2",
-    "Switzerland - Super League": "sui.1",
-    "Switzerland - Challenge League (2nd Div)": "sui.2",
-    "Poland - Ekstraklasa": "pol.1",
-    "Poland - I Liga (2nd Div)": "pol.2",
-    "Romania - Liga 1": "rou.1",
-    "Romania - Liga II (2nd Div)": "rou.2",
-    "Finland - Veikkausliiga": "fin.1",
-    "Ireland - Premier Division": "irl.1",
-    "Norway - Eliteserien": "nor.1",
-    "Norway - OBOS-ligaen (2nd Div)": "nor.2",
-    "Sweden - Allsvenskan": "swe.1",
-    "Sweden - Superettan (2nd Div)": "swe.2",
-    # Asia
-    "Japan - J1 League": "jpn.1",
-    "Japan - J2 League (2nd Div)": "jpn.2",
-    "South Korea - K League 1": "kor.1",
-    "South Korea - K League 2 (2nd Div)": "kor.2",
-    "China - Super League": "chn.1",
-    "Saudi Arabia - Pro League": "ksa.1",
-    "Australia - A-League": "aus.1",
-    "India - Indian Super League": "ind.1",
-    "Thailand - Thai League 1": "tha.1",
-    "Israel - Premier League": "isr.1",
-    # North America
-    "USA - MLS": "usa.1",
-    "USA - USL Championship (2nd Div)": "usa.2",
-    "Mexico - Liga MX": "mex.1",
-    "Mexico - Liga de Expansión MX (2nd Div)": "mex.2",
-    "Canada - Canadian Premier League": "can.1",
-    # South America
-    "Brazil - Serie A": "bra.1",
-    "Brazil - Serie B (2nd Div)": "bra.2",
-    "Argentina - Primera División": "arg.1",
-    "Argentina - Primera Nacional (2nd Div)": "arg.2",
-    "Colombia - Categoría Primera A": "col.1",
-    "Colombia - Categoría Primera B (2nd Div)": "col.2",
-    "Chile - Primera División": "chi.1",
-    "Peru - Liga 1": "per.1",
-    # Africa / Eurasia
-    "Egypt - Premier League": "egy.1",
-    "Kazakhstan - Premier League": "kaz.1",
-}
-
-FALLBACK_HISTORY = [
-    {"date": "-", "home": "Rushden & D", "away": "Barnet", "league": "Fallback Sample", "ms1": 2.51, "ms0": 3.26, "ms2": 2.22, "u25": 1.72, "o25": 1.66, "ht": "0-0", "ft": "1-2"},
-    {"date": "-", "home": "Cheltenham", "away": "Barnet", "league": "Fallback Sample", "ms1": 2.56, "ms0": 3.25, "ms2": 2.12, "u25": 1.76, "o25": 2.01, "ht": "2-1", "ft": "3-1"},
-    {"date": "-", "home": "Barrow", "away": "Barnet", "league": "Fallback Sample", "ms1": 3.75, "ms0": 3.41, "ms2": 1.63, "u25": 1.75, "o25": 1.64, "ht": "1-0", "ft": "2-2"},
-    {"date": "-", "home": "Walsall", "away": "Barnet", "league": "Fallback Sample", "ms1": 3.09, "ms0": 3.20, "ms2": 2.26, "u25": 1.66, "o25": 2.10, "ht": "0-1", "ft": "1-3"},
-    {"date": "-", "home": "Rochdale", "away": "Barnet", "league": "Fallback Sample", "ms1": 3.31, "ms0": 3.76, "ms2": 1.81, "u25": 2.30, "o25": 1.38, "ht": "1-1", "ft": "3-1"},
+DEFAULT_SAMPLE = [
+    {"date": "-", "home": "Rushden & D", "away": "Barnet", "ms1": 2.51, "ms0": 3.26, "ms2": 2.22, "u25": 1.72, "o25": 1.66, "ht": "0-0", "ft": "1-2"},
+    {"date": "-", "home": "Cheltenham", "away": "Barnet", "ms1": 2.56, "ms0": 3.25, "ms2": 2.12, "u25": 1.76, "o25": 2.01, "ht": "2-1", "ft": "3-1"},
+    {"date": "-", "home": "Barrow", "away": "Barnet", "ms1": 3.75, "ms0": 3.41, "ms2": 1.63, "u25": 1.75, "o25": 1.64, "ht": "1-0", "ft": "2-2"},
+    {"date": "-", "home": "Walsall", "away": "Barnet", "ms1": 3.09, "ms0": 3.20, "ms2": 2.26, "u25": 1.66, "o25": 2.10, "ht": "0-1", "ft": "1-3"},
+    {"date": "-", "home": "Rochdale", "away": "Barnet", "ms1": 3.31, "ms0": 3.76, "ms2": 1.81, "u25": 2.30, "o25": 1.38, "ht": "1-1", "ft": "3-1"},
 ]
 
-# ==========================================
-# 1B. TEAM NAME NORMALIZATION & BIAS-FREE HELPERS
-# ==========================================
 TEAM_ALIASES = {
-    "man united": "manchester united",
-    "man city": "manchester city",
-    "nottm forest": "nottingham forest",
-    "sheff utd": "sheffield united",
-    "sheff wed": "sheffield wednesday",
-    "wolves": "wolverhampton wanderers",
-    "spurs": "tottenham hotspur",
-    "newcastle": "newcastle united",
-    "west ham": "west ham united",
-    "brighton": "brighton and hove albion",
-    "leicester": "leicester city",
-    "leeds": "leeds united",
-    "norwich": "norwich city",
-    "luton": "luton town",
+    "man united": "manchester united", "man city": "manchester city", "nottm forest": "nottingham forest",
+    "sheff utd": "sheffield united", "sheff wed": "sheffield wednesday", "wolves": "wolverhampton wanderers",
+    "spurs": "tottenham hotspur", "newcastle": "newcastle united", "west ham": "west ham united",
+    "brighton": "brighton and hove albion", "leicester": "leicester city", "leeds": "leeds united",
+    "qpr": "queens park rangers", "west brom": "west bromwich albion", "preston": "preston north end",
+    "blackburn": "blackburn rovers", "bolton": "bolton wanderers", "peterboro": "peterborough united",
+    "mk dons": "milton keynes dons", "afc wimbledon": "wimbledon", "bristol rvs": "bristol rovers",
+    "hearts": "heart of midlothian", "hibs": "hibernian", "dundee utd": "dundee united",
+    "ath madrid": "atletico madrid", "ath bilbao": "athletic club", "betis": "real betis",
+    "sociedad": "real sociedad", "espanol": "espanyol", "vallecano": "rayo vallecano",
+    "inter": "internazionale", "milan": "ac milan", "verona": "hellas verona",
+    "bayern munich": "bayern munchen", "dortmund": "borussia dortmund", "mgladbach": "borussia monchengladbach",
+    "leverkusen": "bayer leverkusen", "ein frankfurt": "eintracht frankfurt", "rb leipzig": "leipzig",
+    "paris sg": "paris saint germain", "psg": "paris saint germain", "st etienne": "saint etienne",
+    "sp lisbon": "sporting cp", "sporting": "sporting cp", "porto": "fc porto", "benfica": "sl benfica",
+    "guimaraes": "vitoria guimaraes", "az alkmaar": "az", "psv eindhoven": "psv",
+    "st gillis": "union saint gilloise", "union sg": "union saint gilloise",
+    "bodo glimt": "bodoglimt", "fc copenhagen": "kobenhavn", "copenhagen": "kobenhavn",
+    "malmo ff": "malmo", "djurgarden": "djurgardens", "atletico mg": "atletico mineiro",
+    "athletico pr": "athletico paranaense", "vasco": "vasco da gama", "rb bragantino": "red bull bragantino",
+}
+
+
+def _norm_name(name: str) -> str:
+    if not name:
+        return ""
+    char_map = {
+        "ø": "o", "ö": "o", "ó": "o", "ò": "o", "ô": "o",
+        "å": "a", "ä": "a", "á": "a", "à": "a", "â": "a",
+        "ü": "u", "ú": "u", "ù": "u", "é": "e", "è": "e", "ê": "e",
+        "í": "i", "ì": "i", "ñ": "n", "ç": "c", "ş": "s", "ğ": "g", "ı": "i",
+    }
+    low = name.lower()
+    for k, v in char_map.items():
+        low = low.replace(k, v)
+    clean = re.sub(r"[^a-z0-9\s]", "", low).strip()
+    clean = re.sub(r"\b(fc|cf|sc|ac|afc|fk|sk|sv|vfb|vfl|tsg|fsv|rc|rcd|cd|ud|sd|ca|ec|bk|if|ik|club)\b", "", clean)
+    clean = re.sub(r"\s+", " ", clean).strip()
+    return TEAM_ALIASES.get(clean, clean)
+
+
+def _teams_equal(a: str, b: str) -> bool:
+    na, nb = _norm_name(a), _norm_name(b)
+    if not na or not nb:
+        return False
+    return na == nb or (len(na) >= 5 and len(nb) >= 5 and (na in nb or nb in na))
+
+
+def _ml_to_decimal(ml):
+    try:
+        val = float(str(ml).replace("+", "").strip())
+        if val == 0:
+            return None
+        return round(1.0 + (val / 100.0), 2) if val > 0 else round(1.0 + (100.0 / abs(val)), 2)
+    except Exception:
+        return None
+
+# ==========================================
+# 2. MULTI-SOURCE FETCHERS & AUTOMATIC FALLBACKS
+# ==========================================
+@st.cache_data(ttl=900)
+def fetch_url_content(url: str, timeout: int = 4) -> str:
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/125.0 Safari/537.36",
+        "Accept": "application/json,text/plain,text/html,*/*",
+        "Accept-Language": "en-US,en;q=0.9",
+    }
+    req = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        raw = resp.read()
+    for enc in ("utf-8", "windows-1254", "latin-1"):
+        try:
+            return raw.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("utf-8", errors="ignore")
+
+
+@st.cache_data(ttl=900)
+def check_primary_sources():
+    """Verify Sofascore & Transfermarkt availability; activate fallbacks if blocked."""
+    status = {"Sofascore": False, "Transfermarkt": False}
+    try:
+        today_iso = date.today().strftime("%Y-%m-%d")
+        txt = fetch_url_content(f"{SOFASCORE_BASE}/sport/football/scheduled-events/{today_iso}", timeout=3)
+        status["Sofascore"] = "events" in txt
+    except Exception:
+        status["Sofascore"] = False
+    try:
+        txt = fetch_url_content(TRANSFERMARKT_BASE, timeout=3)
+        status["Transfermarkt"] = "Transfermarkt" in txt
+    except Exception:
+        status["Transfermarkt"] = False
+    return status
+
+
+@st.cache_data(ttl=900)
+def fetch_sofascore_events(date_iso: str):
+    events_map = {}
+    try:
+        url = f"{SOFASCORE_BASE}/sport/football/scheduled-events/{date_iso}"
+        data = json.loads(fetch_url_content(url, timeout=4))
+        for ev in data.get("events", []):
+            h = ev.get("homeTeam", {}).get("name", "")
+            a = ev.get("awayTeam", {}).get("name", "")
+            if h and a:
+                events_map[(_norm_name(h), _norm_name(a))] = {
+                    "home": h, "away": a,
+                    "tournament": ev.get("tournament", {}).get("name", ""),
+                }
+    except Exception:
+        pass
+    return events_map
+
+
+@st.cache_data(ttl=900)
+def fetch_transfermarkt_fixtures():
+    tm_fixtures = set()
+    try:
+        html = fetch_url_content(TRANSFERMARKT_BASE, timeout=3)
+        pairs = re.findall(
+            r'title="([^"]+)"[^>]*>[^<]*</a>\s*</td>\s*<td[^>]*>[^<]*</td>\s*<td[^>]*>\s*<a[^>]*title="([^"]+)"',
+            html,
+        )
+        for h, a in pairs:
+            tm_fixtures.add((_norm_name(h), _norm_name(a)))
+    except Exception:
+        pass
+    return tm_fixtures
+
+
+@st.cache_data(ttl=900)
+def fetch_fallback_odds_sources():
+    """Fallback odds & tips from The Odds API, Oddstake, and Mackolik Program."""
+    odds_map = {}
+    if ODDS_API_KEY:
+        try:
+            params = urlencode({"apiKey": ODDS_API_KEY, "regions": "uk", "markets": "h2h,totals", "oddsFormat": "decimal"})
+            events = json.loads(fetch_url_content(f"{ODDS_API_BASE}?{params}", timeout=3))
+            for ev in events:
+                h, a = ev.get("home_team", ""), ev.get("away_team", "")
+                bms = ev.get("bookmakers", [])
+                if not (h and a and bms):
+                    continue
+                ms1 = ms0 = ms2 = None
+                u25 = o25 = 1.85
+                for m in bms[0].get("markets", []):
+                    if m.get("key") == "h2h":
+                        for out in m.get("outcomes", []):
+                            if out["name"] == h:
+                                ms1 = float(out["price"])
+                            elif out["name"] == a:
+                                ms2 = float(out["price"])
+                            elif out["name"] == "Draw":
+                                ms0 = float(out["price"])
+                    elif m.get("key") == "totals":
+                        for out in m.get("outcomes", []):
+                            if out.get("point") == 2.5:
+                                if out["name"] == "Over":
+                                    o25 = float(out["price"])
+                                elif out["name"] == "Under":
+                                    u25 = float(out["price"])
+                if ms1 and ms0 and ms2:
+                    odds_map[(_norm_name(h), _norm_name(a))] = {
+                        "ms1": ms1, "ms0": ms0, "ms2": ms2,
+                        "u25": u25, "o25": o25, "provider": "The Odds API",
+                    }
+        except Exception:
+            pass
+    try:
+        html = fetch_url_content(ODDSTAKE_BASE, timeout=4)
+        rows = re.findall(r"<tr[^>]*>(.*?)</tr>", html, re.S | re.I)
+        for row in rows:
+            cells = [re.sub(r"<[^>]+>", "", c).strip() for c in re.findall(r"<td[^>]*>(.*?)</td>", row, re.S | re.I)]
+            if len(cells) >= 7:
+                t1, t2 = cells[0], cells[1]
+                try:
+                    odd_val = float(cells[5])
+                    tip = cells[6].strip()
+                    if t1 and t2 and odd_val > 1.0:
+                        est_1 = odd_val if tip == "1" else 2.75
+                        est_x = odd_val if tip == "X" else 3.25
+                        est_2 = odd_val if tip == "2" else 2.75
+                        odds_map.setdefault((_norm_name(t1), _norm_name(t2)), {
+                            "ms1": est_1, "ms0": est_x, "ms2": est_2,
+                            "u25": 1.85, "o25": 1.85, "provider": "Oddstake Tips",
+                        })
+                except ValueError:
+                    continue
+    except Exception:
+        pass
+    try:
+        html = fetch_url_content(MACKOLIK_BASE, timeout=4)
+        matches = re.findall(
+            r"([A-Za-z0-9\s\.\-\(\)]+?)\s*-\s*([A-Za-z0-9\s\.\-\(\)]+?)\s+(\d+\.\d{2})\s+(\d+\.\d{2})\s+(\d+\.\d{2})",
+            html,
+        )
+        for h, a, o1, ox, o2 in matches:
+            odds_map.setdefault((_norm_name(h), _norm_name(a)), {
+                "ms1": float(o1), "ms0": float(ox), "ms2": float(o2),
+                "u25": 1.85, "o25": 1.85, "provider": "Mackolik Program",
+            })
+    except Exception:
+        pass
+    return odds_map
+
+
+@st.cache_data(ttl=3600)
+def fetch_soccerstats_standings(ss_code: str):
+    """Fallback standings & PPG scraper from SoccerSTATS when Football-Data CSV is unavailable."""
+    if not ss_code:
+        return []
+    standings = []
+    try:
+        url = f"{SOCCERSTATS_BASE}/latest.asp?league={ss_code}"
+        html = fetch_url_content(url, timeout=4)
+        rows = re.findall(r"<tr[^>]*class=['\"]odd['\"][^>]*>(.*?)</tr>", html, re.S | re.I)
+        for pos, row in enumerate(rows, 1):
+            cells = [re.sub(r"<[^>]+>", "", c).strip() for c in re.findall(r"<td[^>]*>(.*?)</td>", row, re.S | re.I)]
+            if len(cells) >= 10 and cells[1]:
+                try:
+                    gp = int(cells[2])
+                    w, d, l = int(cells[3]), int(cells[4]), int(cells[5])
+                    gf, ga, pts = int(cells[6]), int(cells[7]), int(cells[9])
+                    ppg, gfg, gag = pts / max(gp, 1), gf / max(gp, 1), ga / max(gp, 1)
+                    standings.append({
+                        "Pos": pos, "Team": cells[1], "P": gp, "W": w, "D": d, "L": l,
+                        "GF:GA": f"{gf}:{ga}", "GD": f"{gf - ga:+d}", "Pts": pts,
+                        "PPG": f"{ppg:.2f}", "Home PPG": f"{ppg:.2f}",
+                        "Home GF/G": f"{gfg:.2f}", "Home GA/G": f"{gag:.2f}",
+                        "Away PPG": f"{ppg:.2f}", "Away GF/G": f"{gfg:.2f}",
+                        "Away GA/G": f"{gag:.2f}", "Last 5": "-",
+                    })
+                except ValueError:
+                    continue
+    except Exception:
+        pass
+    return standings
+
+
+@st.cache_data(ttl=900)
+def fetch_fixtures_for_league(league_name: str, date_yyyymmdd: str, date_iso: str):
+    slug, _, _, _ = LEAGUES[league_name]
+    sofa_events = fetch_sofascore_events(date_iso)
+    tm_events = fetch_transfermarkt_fixtures()
+    fallback_odds = fetch_fallback_odds_sources()
+    fixtures = []
+    url = f"{ESPN_BASE}/{slug}/scoreboard?dates={date_yyyymmdd}"
+    try:
+        data = json.loads(fetch_url_content(url, timeout=4))
+        for ev in data.get("events", []):
+            comp = ev.get("competitions", [{}])[0]
+            comps = comp.get("competitors", [])
+            if len(comps) < 2:
+                continue
+            h_obj = next((c for c in comps if c.get("homeAway") == "home"), comps[0])
+            a_obj = next((c for c in comps if c.get("homeAway") == "away"), comps[1])
+            home = h_obj.get("team", {}).get("displayName", "Home")
+            away = a_obj.get("team", {}).get("displayName", "Away")
+            raw_dt = ev.get("date", "")
+            kickoff = raw_dt.split("T")[1][:5] + " UTC" if "T" in raw_dt else "Scheduled"
+            ms1, ms0, ms2, u25, o25 = 2.60, 3.25, 2.60, 1.85, 1.85
+            has_live = False
+            sources_used = ["ESPN"]
+            pair_key = (_norm_name(home), _norm_name(away))
+            if pair_key in sofa_events:
+                sources_used.insert(0, "Sofascore")
+            if pair_key in tm_events:
+                sources_used.append("Transfermarkt")
+            odds_arr = comp.get("odds", [])
+            if odds_arr:
+                o = odds_arr[0]
+                h_ml = _ml_to_decimal(o.get("homeTeamOdds", {}).get("moneyLine"))
+                a_ml = _ml_to_decimal(o.get("awayTeamOdds", {}).get("moneyLine"))
+                d_ml = _ml_to_decimal(o.get("drawOdds", {}).get("moneyLine"))
+                if h_ml and a_ml:
+                    has_live = True
+                    ms1, ms2 = h_ml, a_ml
+                    if d_ml:
+                        ms0 = d_ml
+                    sources_used.append(o.get("provider", {}).get("name", "ESPN Odds"))
+                ov = _ml_to_decimal(o.get("overOdds"))
+                un = _ml_to_decimal(o.get("underOdds"))
+                if ov:
+                    o25 = ov
+                if un:
+                    u25 = un
+            if not has_live and pair_key in fallback_odds:
+                fb = fallback_odds[pair_key]
+                has_live = True
+                ms1, ms0, ms2, u25, o25 = fb["ms1"], fb["ms0"], fb["ms2"], fb["u25"], fb["o25"]
+                sources_used.append(fb["provider"])
+            fixtures.append({
+                "home": home, "away": away, "kickoff": kickoff,
+                "ms1": ms1, "ms0": ms0, "ms2": ms2, "u25": u25, "o25": o25,
+                "has_live": has_live, "provider": " + ".join(dict.fromkeys(sources_used)),
+                "label": f"{home} vs {away} ({kickoff} • 1: {ms1:.2f} | X: {ms0:.2f} | 2: {ms2:.2f})",
+            })
+    except Exception:
+        pass
+    return fixtures
+
+
+@st.cache_data(ttl=3600)
+def fetch_all_teams_in_league(league_name: str):
+    """Fetch complete club list for a league from ESPN Teams endpoint."""
+    slug, _, _, _ = LEAGUES[league_name]
+    teams = set()
+    try:
+        url = f"{ESPN_BASE}/{slug}/teams"
+        data = json.loads(fetch_url_content(url, timeout=4))
+        for sp in data.get("sports", []):
+            for lg in sp.get("leagues", []):
+                for t_wrap in lg.get("teams", []):
+                    t_name = t_wrap.get("team", {}).get("displayName")
+                    if t_name:
+                        teams.add(t_name)
+    except Exception:
+        pass
+    return sorted(teams)
+
+
+def _parse_fduk_csv(text: str, league_name: str, season_tag: str):
+    rows = []
+    for r in csv.DictReader(io.StringIO(text)):
+        try:
+            h = r.get("HomeTeam") or r.get("Home")
+            a = r.get("AwayTeam") or r.get("Away")
+            hg, ag = r.get("FTHG") or r.get("HG"), r.get("FTAG") or r.get("AG")
+            ms1 = r.get("B365H") or r.get("AvgH") or r.get("MaxH")
+            ms0 = r.get("B365D") or r.get("AvgD") or r.get("MaxD")
+            ms2 = r.get("B365A") or r.get("AvgA") or r.get("MaxA")
+            o25 = r.get("B365>2.5") or r.get("Avg>2.5")
+            u25 = r.get("B365<2.5") or r.get("Avg<2.5")
+            if not (h and a and hg is not None and ag is not None and ms1 and ms0 and ms2):
+                continue
+            f1, fx, f2 = float(ms1), float(ms0), float(ms2)
+            if f1 <= 1.0 or fx <= 1.0 or f2 <= 1.0:
+                continue
+            ht_h, ht_a = r.get("HTHG"), r.get("HTAG")
+            ht_str = f"{int(float(ht_h))}-{int(float(ht_a))}" if ht_h and ht_a else "-"
+            ft_str = f"{int(float(hg))}-{int(float(ag))}"
+            rows.append({
+                "date": r.get("Date", "-"), "season": r.get("Season") or season_tag,
+                "league": league_name, "home": h.strip(), "away": a.strip(),
+                "ms1": f1, "ms0": fx, "ms2": f2,
+                "u25": float(u25) if u25 and float(u25) > 1.0 else 1.85,
+                "o25": float(o25) if o25 and float(o25) > 1.0 else 1.85,
+                "ht": ht_str, "ft": ft_str,
+            })
+        except Exception:
+            continue
+    return rows
+
+
+@st.cache_data(ttl=3600)
+def fetch_historical_odds_for_league(league_name: str):
+    _, code, kind, _ = LEAGUES[league_name]
+    if not code:
+        return []
+    rows = []
+    if kind == "euro":
+        urls = [(s, f"{FDUK_BASE}/mmz4281/{s}/{code}.csv") for s in SEASONS]
+        with ThreadPoolExecutor(max_workers=5) as ex:
+            futs = {ex.submit(fetch_url_content, u, 4): s for s, u in urls}
+            by_season = {}
+            for fut in as_completed(futs):
+                s = futs[fut]
+                try:
+                    by_season[s] = _parse_fduk_csv(fut.result(), league_name, s)
+                except Exception:
+                    by_season[s] = []
+            for s in SEASONS:
+                rows.extend(by_season.get(s, []))
+    elif kind == "extra":
+        try:
+            rows.extend(_parse_fduk_csv(fetch_url_content(f"{FDUK_BASE}/new/{code}.csv", 4), league_name, "latest"))
+        except Exception:
+            pass
+    return rows
+
+
+@st.cache_data(ttl=3600)
+def load_global_historical_pool():
+    pool = []
+    coded = [lg for lg, (_, code, _, _) in LEAGUES.items() if code]
+    with ThreadPoolExecutor(max_workers=10) as ex:
+        futs = [ex.submit(fetch_historical_odds_for_league, lg) for lg in coded]
+        for fut in as_completed(futs):
+            try:
+                pool.extend(fut.result())
+            except Exception:
+                continue
+    return pool
+
+# ==========================================
+# 3. STANDINGS, H2H, POISSON xG & BIAS-FREE 1X2 ENGINE
+# ==========================================
+def build_standings_from_matches(season_matches):
+    table = {}
+    for m in season_matches:
+        try:
+            hg, ag = map(int, m["ft"].split("-"))
+        except Exception:
+            continue
+        h, a = m["home"], m["away"]
+        for t in (h, a):
+            if t not in table:
+                table[t] = {
+                    "Team": t, "P": 0, "W": 0, "D": 0, "L": 0, "GF": 0, "GA": 0, "Pts": 0,
+                    "HP": 0, "HPts": 0, "HGF": 0, "HGA": 0,
+                    "AP": 0, "APts": 0, "AGF": 0, "AGA": 0, "form": [],
+                }
+        table[h]["P"] += 1
+        table[a]["P"] += 1
+        table[h]["HP"] += 1
+        table[a]["AP"] += 1
+        table[h]["GF"] += hg
+        table[h]["GA"] += ag
+        table[h]["HGF"] += hg
+        table[h]["HGA"] += ag
+        table[a]["GF"] += ag
+        table[a]["GA"] += hg
+        table[a]["AGF"] += ag
+        table[a]["AGA"] += hg
+        if hg > ag:
+            table[h]["W"] += 1
+            table[h]["Pts"] += 3
+            table[h]["HPts"] += 3
+            table[a]["L"] += 1
+            table[h]["form"].append("W")
+            table[a]["form"].append("L")
+        elif hg < ag:
+            table[a]["W"] += 1
+            table[a]["Pts"] += 3
+            table[a]["APts"] += 3
+            table[h]["L"] += 1
+            table[a]["form"].append("W")
+            table[h]["form"].append("L")
+        else:
+            table[h]["D"] += 1
+            table[a]["D"] += 1
+            table[h]["Pts"] += 1
+            table[a]["Pts"] += 1
+            table[h]["HPts"] += 1
+            table[a]["APts"] += 1
+            table[h]["form"].append("D")
+            table[a]["form"].append("D")
+    ranked = sorted(table.values(), key=lambda x: (x["Pts"], x["GF"] - x["GA"], x["GF"]), reverse=True)
+    out = []
+    for pos, r in enumerate(ranked, 1):
+        p, hp, ap = max(r["P"], 1), max(r["HP"], 1), max(r["AP"], 1)
+        out.append({
+            "Pos": pos, "Team": r["Team"], "P": r["P"], "W": r["W"], "D": r["D"], "L": r["L"],
+            "GF:GA": f"{r['GF']}:{r['GA']}", "GD": f"{r['GF'] - r['GA']:+d}", "Pts": r["Pts"],
+            "PPG": f"{r['Pts'] / p:.2f}", "Home PPG": f"{r['HPts'] / hp:.2f}",
+            "Home GF/G": f"{r['HGF'] / hp:.2f}", "Home GA/G": f"{r['HGA'] / hp:.2f}",
+            "Away PPG": f"{r['APts'] / ap:.2f}", "Away GF/G": f"{r['AGF'] / ap:.2f}",
+            "Away GA/G": f"{r['AGA'] / ap:.2f}", "Last 5": " ".join(r["form"][-5:]),
+        })
+    return out
+
+
+def _fair_round_100(p1: float, px: float, p2: float):
+    """Largest-remainder rounding so 1, X, 2 sum to 100 without penalizing any outcome."""
+    raw = [max(0.0, p1), max(0.0, px), max(0.0, p2)]
+    tot = sum(raw) or 1.0
+    scaled = [(x / tot) * 100.0 for x in raw]
+    floors = [int(math.floor(x)) for x in scaled]
+    order = sorted(range(3), key=lambda i: scaled[i] - floors[i], reverse=True)
+    for idx_i in range(100 - sum(floors)):
+        floors[order[idx_i]] += 1
+    return floors[0], floors[1], floors[2]
+
+
+def _symmetric_1x2_curve(diff: float, scale: float = 1.65, base_draw: float = 0.26):
+    """Symmetrical strength-to-probability mapping with zero draw-inflation bias."""
+    draw_p = max(0.16, min(0.36, base_draw * math.exp(-0.35 * (diff ** 2))))
+    rem = 1.0 - draw_p
+    home_share = 1.0 / (1.0 + math.exp(-scale * diff))
+    return rem * home_share * 100.0, draw_p * 100.0, rem * (1.0 - home_share) * 100.0
+
+
+def estimate_odds_from_standings(h_row, a_row):
+    if not (h_row and a_row):
+        return 2.60, 3.25, 2.60, 1.85, 1.85
+    try:
+        p1, px, p2 = _symmetric_1x2_curve(float(h_row["Home PPG"]) - float(a_row["Away PPG"]))
+        margin = 1.05
+        est_1 = round(max(1.15, min(15.0, 1.0 / ((p1 / 100.0) * margin))), 2)
+        est_x = round(max(2.50, min(7.50, 1.0 / ((px / 100.0) * margin))), 2)
+        est_2 = round(max(1.15, min(15.0, 1.0 / ((p2 / 100.0) * margin))), 2)
+        exp_g = (
+            float(h_row["Home GF/G"]) + float(a_row["Away GA/G"]) +
+            float(a_row["Away GF/G"]) + float(h_row["Home GA/G"])
+        ) / 2.0
+        over_p = max(0.25, min(0.75, 0.50 + (exp_g - 2.55) * 0.22))
+        est_o25 = round(max(1.25, min(4.50, 1.0 / (over_p * margin))), 2)
+        est_u25 = round(max(1.25, min(4.50, 1.0 / ((1.0 - over_p) * margin))), 2)
+        return est_1, est_x, est_2, est_u25, est_o25
+    except Exception:
+        return 2.60, 3.25, 2.60, 1.85, 1.85
+
+
+def find_similar_matches(pool, target_odds, limit=5):
+    if not pool:
+        return [(1.0, r) for r in DEFAULT_SAMPLE[:limit]]
+    scored = []
+    for r in pool:
+        d = math.sqrt(
+            (r["ms1"] - target_odds["ms1"]) ** 2 +
+            (r["ms0"] - target_odds["ms0"]) ** 2 +
+            (r["ms2"] - target_odds["ms2"]) ** 2 +
+            (r["u25"] - target_odds["u25"]) ** 2 +
+            (r["o25"] - target_odds["o25"]) ** 2
+        )
+        scored.append((d, 1.0 / (d + 0.05), r))
+    scored.sort(key=lambda x: x[0])
+    return [(w, r) for _, w, r in scored[:limit]]
+
+
+def compute_match_metrics(
+    weighted_matches, current_odds, h_row=None, a_row=None, h2h_list=None,
+    has_live_odds=True, custom_weights=None,
+):
+    n = max(len(weighted_matches), 1)
+    total_w = sum(w for w, _ in weighted_matches) or 1.0
+    o25_hits = o35_hits = o45_hits = btts_hits = total_goals = 0
+    w1_sum = wx_sum = w2_sum = 0.0
+    table_rows = []
+    for idx, (w, r) in enumerate(weighted_matches, start=1):
+        hg, ag = map(int, r["ft"].split("-"))
+        goals = hg + ag
+        total_goals += goals
+        is_o25, is_o35, is_o45 = goals > 2.5, goals > 3.5, goals > 4.5
+        is_btts = hg > 0 and ag > 0
+        o25_hits += int(is_o25)
+        o35_hits += int(is_o35)
+        o45_hits += int(is_o45)
+        btts_hits += int(is_btts)
+        if hg > ag:
+            w1_sum += w
+        elif hg == ag:
+            wx_sum += w
+        else:
+            w2_sum += w
+        table_rows.append({
+            "#": idx, "Home": r["home"], "Away": r["away"],
+            "1": f"{r['ms1']:.2f}", "X": f"{r['ms0']:.2f}", "2": f"{r['ms2']:.2f}",
+            "U 2.5": f"{r['u25']:.2f}", "O 2.5": f"{r['o25']:.2f}",
+            "HT": r.get("ht", "-"), "FT": r["ft"],
+            "2.5 O/U": "OVER" if is_o25 else "UNDER",
+            "3.5 O/U": "OVER" if is_o35 else "UNDER",
+            "4.5 O/U": "OVER" if is_o45 else "UNDER",
+        })
+
+    inv1 = 1.0 / max(current_odds["ms1"], 1.01)
+    invx = 1.0 / max(current_odds["ms0"], 1.01)
+    inv2 = 1.0 / max(current_odds["ms2"], 1.01)
+    overround = inv1 + invx + inv2
+    imp1, impx, imp2 = (inv1 / overround) * 100.0, (invx / overround) * 100.0, (inv2 / overround) * 100.0
+    hist1, histx, hist2 = (w1_sum / total_w) * 100.0, (wx_sum / total_w) * 100.0, (w2_sum / total_w) * 100.0
+
+    if custom_weights:
+        w_odds, w_hist = custom_weights["odds"], custom_weights["hist"]
+        w_venue, w_overall = custom_weights["venue"], custom_weights["overall"]
+        w_form, w_h2h = custom_weights["form"], custom_weights["h2h"]
+    elif has_live_odds:
+        w_odds, w_hist, w_venue, w_overall, w_form, w_h2h = 0.35, 0.25, 0.20, 0.10, 0.05, 0.05
+    else:
+        w_odds, w_hist, w_venue, w_overall, w_form, w_h2h = 0.10, 0.15, 0.35, 0.20, 0.12, 0.08
+
+    factors = []
+    if w_odds > 0:
+        factors.append(("De-Vigged Market Odds", w_odds, (imp1, impx, imp2)))
+    if w_hist > 0:
+        factors.append(("Similar-Odds Historical Sample", w_hist, (hist1, histx, hist2)))
+    if h_row and a_row:
+        if w_venue > 0:
+            v1, vx, v2 = _symmetric_1x2_curve(float(h_row["Home PPG"]) - float(a_row["Away PPG"]))
+            factors.append((f"Venue PPG ({h_row['Home PPG']} vs {a_row['Away PPG']})", w_venue, (v1, vx, v2)))
+        if w_overall > 0:
+            ov1, ovx, ov2 = _symmetric_1x2_curve(float(h_row["PPG"]) - float(a_row["PPG"]))
+            factors.append((f"Season PPG ({h_row['PPG']} vs {a_row['PPG']})", w_overall, (ov1, ovx, ov2)))
+        if w_form > 0 and h_row.get("Last 5") not in (None, "-") and a_row.get("Last 5") not in (None, "-"):
+            hf_tokens, af_tokens = h_row["Last 5"].split(), a_row["Last 5"].split()
+            hf = sum(3 if t == "W" else 1 if t == "D" else 0 for t in hf_tokens) / max(len(hf_tokens), 1)
+            af = sum(3 if t == "W" else 1 if t == "D" else 0 for t in af_tokens) / max(len(af_tokens), 1)
+            f1, fx, f2 = _symmetric_1x2_curve(hf - af, scale=1.35)
+            factors.append((f"Last-5 Form ({h_row['Last 5']} vs {a_row['Last 5']})", w_form, (f1, fx, f2)))
+
+    if h2h_list and w_h2h > 0:
+        hw = dr = aw = 0
+        home_target = h_row["Team"] if h_row else ""
+        for m in h2h_list:
+            try:
+                hg, ag = map(int, m.get("ft", m.get("FT", "0-0")).split("-"))
+                mh, ma = m.get("home", m.get("Home", "")), m.get("away", m.get("Away", ""))
+                if hg == ag:
+                    dr += 1
+                elif (_teams_equal(home_target, mh) and hg > ag) or (_teams_equal(home_target, ma) and ag > hg):
+                    hw += 1
+                else:
+                    aw += 1
+            except Exception:
+                continue
+        tot_h = hw + dr + aw
+        if tot_h > 0:
+            denom = tot_h + 3.0
+            factors.append((
+                f"Head-to-Head ({tot_h} meetings)", w_h2h,
+                (((hw + 1.0) / denom) * 100.0, ((dr + 1.0) / denom) * 100.0, ((aw + 1.0) / denom) * 100.0),
+            ))
+    if not factors:
+        factors.append(("Market Odds", 1.0, (imp1, impx, imp2)))
+    tot_w = sum(item[1] for item in factors) or 1.0
+    p1_raw = sum((item[1] / tot_w) * item[2][0] for item in factors)
+    px_raw = sum((item[1] / tot_w) * item[2][1] for item in factors)
+    p2_raw = sum((item[1] / tot_w) * item[2][2] for item in factors)
+    p1, px, p2 = _fair_round_100(p1_raw, px_raw, p2_raw)
+    breakdown = []
+    for lbl, wt, (f1, fx, f2) in factors:
+        b1, bx, b2 = _fair_round_100(f1, fx, f2)
+        breakdown.append({"Factor": lbl, "Weight": f"{round((wt / tot_w) * 100)}%", "1": f"{b1}%", "X": f"{bx}%", "2": f"{b2}%"})
+    return {
+        "total": len(weighted_matches), "p1": p1, "px": px, "p2": p2,
+        "o25": (o25_hits, round((o25_hits / n) * 100)),
+        "o35": (o35_hits, round((o35_hits / n) * 100)),
+        "o45": (o45_hits, round((o45_hits / n) * 100)),
+        "btts": (btts_hits, round((btts_hits / n) * 100)),
+        "avg_goals": total_goals / n, "table_rows": table_rows, "breakdown": breakdown,
+    }
+
+# ==========================================
+# 4. EXPORT HELPERS & DATE / LEAGUE / TEAM SEARCH UI
+# ==========================================
+def convert_to_csv(rows):
+    buf = io.StringIO()
+    if not rows:
+        return ""
+    writer = csv.DictWriter(buf, fieldnames=list(rows[0].keys()))
+    writer.writeheader()
+    writer.writerows(rows)
+    return buf.getvalue()
+
+
+def generate_match_pdf(home_team, away_team, league_name, match_date_str, display_rows, res, primary_pick, secondary_note):
+    """Build a landscape A4 PDF report matching the comparison table and English summary card."""
+    buf = io.BytesIO()
+    doc = SimpleDocTemplate(buf, pagesize=landscape(A4), leftMargin=24, rightMargin=24, topMargin=24, bottomMargin=24)
+    styles = getSampleStyleSheet()
+    story = [
+        Paragraph(f"<b>Analysis Room | {home_team.upper()} vs {away_team.upper()}</b>", styles["Title"]),
+        Paragraph(f"Competition: {league_name} &nbsp;|&nbsp; Date: {match_date_str}", styles["Normal"]),
+        Spacer(1, 12),
+    ]
+    if display_rows:
+        headers = list(display_rows[0].keys())
+        table_data = [headers] + [[str(row.get(h, "-")) for h in headers] for row in display_rows]
+        tbl = Table(table_data, repeatRows=1)
+        tbl.setStyle(TableStyle([
+            ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#1f2937")),
+            ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+            ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
+            ("FONTSIZE", (0, 0), (-1, -1), 8),
+            ("ALIGN", (0, 0), (-1, -1), "CENTER"),
+            ("GRID", (0, 0), (-1, -1), 0.4, colors.HexColor("#cbd5e1")),
+            ("ROWBACKGROUNDS", (0, 1), (-1, -2), [colors.white, colors.HexColor("#f8fafc")]),
+            ("BACKGROUND", (0, -1), (-1, -1), colors.HexColor("#fef3c7")),
+            ("FONTNAME", (0, -1), (-1, -1), "Helvetica-Bold"),
+        ]))
+        story.extend([tbl, Spacer(1, 14)])
+    o25_cnt, o25_pct = res["o25"]
+    o35_cnt, o35_pct = res["o35"]
+    o45_cnt, o45_pct = res["o45"]
+    tot = res["total"]
+    summary_lines = [
+        f"<b>MATCH SUMMARY: {home_team.upper()} - {away_team.upper()}</b>",
+        f"• <b>OVER 2.5 GOALS:</b> {o25_cnt}/{tot} ({o25_pct}%)",
+        f"• <b>OVER 3.5 GOALS:</b> {o35_cnt}/{tot} ({o35_pct}%)",
+        f"• <b>OVER 4.5 GOALS:</b> {o45_cnt}/{tot} ({o45_pct}%)",
+        f"• <b>BIAS-FREE 1X2 SPLIT:</b> 1: {res['p1']}% &nbsp;|&nbsp; X: {res['px']}% &nbsp;|&nbsp; 2: {res['p2']}%",
+        f"• <b>GOAL AVERAGE:</b> {res['avg_goals']:.2f}",
+        f"• <b>PRIMARY EXPECTATION:</b> {primary_pick} — {secondary_note}",
+    ]
+    for line in summary_lines:
+        story.extend([Paragraph(line, styles["Normal"]), Spacer(1, 5)])
+    if res.get("breakdown"):
+        story.extend([Spacer(1, 10), Paragraph("<b>1X2 Model Weight Breakdown</b>", styles["Heading3"])])
+        b_headers = list(res["breakdown"][0].keys())
+        b_data = [b_headers] + [[str(r.get(h, "-")) for h in b_headers] for r in res["breakdown"]]
+        b_tbl = Table(b_data, repeatRows=1)
+        b_tbl.setStyle(TableStyle([
+            ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#334155")),
+            ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+            ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
+            ("FONTSIZE", (0, 0), (-1, -1), 8),
+            ("ALIGN", (1, 0), (-1, -1), "CENTER"),
+            ("GRID", (0, 0), (-1, -1), 0.4, colors.HexColor("#cbd5e1")),
+        ]))
+        story.append(b_tbl)
+    doc.build(story)
+    return buf.getvalue()
+
+
+st.title("⚽ Analysis Room")
+status = check_primary_sources()
+if status["Sofascore"] and status["Transfermarkt"]:
+    st.caption("🟢 Primary Sources Active: Sofascore & Transfermarkt (+ ESPN, Football-Data.co.uk, SoccerSTATS)")
+else:
+    offline = [k for k, v in status.items() if not v]
+    st.caption(f"🟡 Automatic Fallback Active ({', '.join(offline)} unavailable) • Using ESPN, Football-Data.co.uk, Mackolik, Oddstake & SoccerSTATS")
+
+with st.container(border=True):
+    col_date, col_league = st.columns([1, 2])
+    selected_date = col_date.date_input("Match Date", value=date.today())
+    date_yyyymmdd = selected_date.strftime("%Y%m%d")
+    date_iso = selected_date.strftime("%Y-%m-%d")
+    selected_league = col_league.selectbox("Select League (1st & 2nd Divisions Globally)", list(LEAGUES.keys()), index=0)
+    day_fixtures = fetch_fixtures_for_league(selected_league, date_yyyymmdd, date_iso)
+    league_rows = fetch_historical_odds_for_league(selected_league)
+    _, _, kind, ss_code = LEAGUES[selected_league]
+    if league_rows:
+        latest_season = league_rows[0].get("season", "")
+        current_matches = [r for r in league_rows if r.get("season") == latest_season] if kind == "euro" else league_rows[-306:]
+        standings = build_standings_from_matches(current_matches)
+    else:
+        standings = fetch_soccerstats_standings(ss_code)
+    team_set = set(fetch_all_teams_in_league(selected_league))
+    for s in standings:
+        team_set.add(s["Team"])
+    for fx in day_fixtures:
+        team_set.add(fx["home"])
+        team_set.add(fx["away"])
+    all_league_teams = sorted(team_set) if team_set else ["Home Team", "Away Team"]
+    fixture_options = [fx["label"] for fx in day_fixtures] + ["✍️ Search / Select Any Teams in League"]
+    chosen_label = st.selectbox(
+        f"Available Matches on {selected_date.strftime('%d %b %Y')} ({len(day_fixtures)} scheduled)",
+        fixture_options, index=0,
+    )
+    selected_fx = None
+    if chosen_label != "✍️ Search / Select Any Teams in League":
+        selected_fx = day_fixtures[fixture_options.index(chosen_label)]
+    tc1, tc2 = st.columns(2)
+    def_h = all_league_teams.index(selected_fx["home"]) if (selected_fx and selected_fx["home"] in all_league_teams) else 0
+    def_a = all_league_teams.index(selected_fx["away"]) if (selected_fx and selected_fx["away"] in all_league_teams) else min(1, len(all_league_teams) - 1)
+    home_team = tc1.selectbox("Home Team (Search Bar)", all_league_teams, index=def_h)
+    away_team = tc2.selectbox("Away Team (Search Bar)", all_league_teams, index=def_a)
+    h_row = next((s for s in standings if _teams_equal(home_team, s["Team"])), None)
+    a_row = next((s for s in standings if _teams_equal(away_team, s["Team"])), None)
+    if selected_fx and selected_fx["has_live"]:
+        def_1, def_x, def_2, def_u25, def_o25 = selected_fx["ms1"], selected_fx["ms0"], selected_fx["ms2"], selected_fx["u25"], selected_fx["o25"]
+    else:
+        def_1, def_x, def_2, def_u25, def_o25 = estimate_odds_from_standings(h_row, a_row)
+    oc1, oc2, oc3, oc4, oc5 = st.columns(5)
+    ms1 = oc1.number_input("1", min_value=1.01, value=float(def_1), step=0.05)
+    ms0 = oc2.number_input("X", min_value=1.01, value=float(def_x), step=0.05)
+    ms2 = oc3.number_input("2", min_value=1.01, value=float(def_2), step=0.05)
+    u25 = oc4.number_input("2.5 UNDER", min_value=1.01, value=float(def_u25), step=0.05)
+    o25 = oc5.number_input("2.5 OVER", min_value=1.01, value=float(def_o25), step=0.05)
+    sample_n = st.slider("Historical Similar-Odds Matches to Compare", min_value=5, max_value=50, value=5, step=5)
+    with st.expander("🎛️ Adjust Model Weights (Optional)", expanded=False):
+        use_custom_w = st.checkbox("Use custom factor weights", value=False)
+        wc1, wc2, wc3 = st.columns(3)
+        w_odds = wc1.slider("Market Odds %", 0, 100, 35, 5)
+        w_hist = wc1.slider("Similar Odds Sample %", 0, 100, 25, 5)
+        w_venue = wc2.slider("Venue PPG %", 0, 100, 20, 5)
+        w_overall = wc2.slider("Season PPG %", 0, 100, 10, 5)
+        w_form = wc3.slider("Last-5 Form %", 0, 100, 5, 5)
+        w_h2h = wc3.slider("Head-to-Head %", 0, 100, 5, 5)
+
+custom_weights = None
+if use_custom_w:
+    custom_weights = {
+        "odds": w_odds / 100.0, "hist": w_hist / 100.0,
+        "venue": w_venue / 100.0, "overall": w_overall / 100.0,
+        "form": w_form / 100.0, "h2h": w_h2h / 100.0,
+    }
+
+# ==========================================
+# 5. EXECUTE ANALYSIS & RENDER ENGLISH CARD LAYOUT
+# ==========================================
+with st.spinner("Running bias-free 1X2 & goal projections..."):
+    pool = league_rows if len(league_rows) >= sample_n else load_global_historical_pool()
+    h2h_matches = [
+        r for r in league_rows
+        if (_teams_equal(home_team, r["home"]) and _teams_equal(away_team, r["away"]))
+        or (_teams_equal(away_team, r["home"]) and _teams_equal(home_team, r["away"]))
+    ]
+    target_odds = {"ms1": ms1, "ms0": ms0, "ms2": ms2, "u25": u25, "o25": o25}
+    similar = find_similar_matches(pool, target_odds, limit=sample_n)
+    has_live = bool(selected_fx and selected_fx["has_live"])
+    res = compute_match_metrics(
+        similar, target_odds, h_row=h_row, a_row=a_row,
+        h2h_list=h2h_matches, has_live_odds=has_live, custom_weights=custom_weights,
+    )
+
+display_rows = list(res["table_rows"])
+display_rows.append({
+    "#": len(display_rows) + 1, "Home": home_team, "Away": away_team,
+    "1": f"{ms1:.2f}", "X": f"{ms0:.2f}", "2": f"{ms2:.2f}",
+    "U 2.5": f"{u25:.2f}", "O 2.5": f"{o25:.2f}", "HT": "-", "FT": "-",
+    "2.5 O/U": "-", "3.5 O/U": "-", "4.5 O/U": "-",
+})
+st.dataframe(display_rows, use_container_width=True, hide_index=True)
+
+with st.container(border=True):
+    st.markdown(f"### ⚽ {home_team.upper()} – {away_team.upper()}")
+    o25_cnt, o25_pct = res["o25"]
+    o35_cnt, o35_pct = res["o35"]
+    o45_cnt, o45_pct = res["o45"]
+    tot = res["total"]
+    if o25_cnt == tot:
+        st.write(f"At least 3 goals were scored in all **{tot}** past similar-odds matchups.")
+    else:
+        st.write(f"At least 3 goals were scored in **{o25_cnt} of the last {tot}** similar-odds matchups.")
+    st.markdown(
+        f"📊 **OVER 2.5 GOALS:** {o25_cnt}/{tot} (**{o25_pct}%**)  \n"
+        f"📊 **OVER 3.5 GOALS:** {o35_cnt}/{tot} (**{o35_pct}%**)  \n"
+        f"📊 **OVER 4.5 GOALS:** {o45_cnt}/{tot} (**{o45_pct}%**)  \n"
+        f"⚖️ **BIAS-FREE 1X2 SPLIT:** **1:** {res['p1']}% | **X:** {res['px']}% | **2:** {res['p2']}%"
+    )
+    st.markdown(f"📌 **Goal Average:** `{res['avg_goals']:.2f}`")
+    outcomes_1x2 = [
+        (f"{home_team} Win (1)", res["p1"]), ("Draw (X)", res["px"]), (f"{away_team} Win (2)", res["p2"]),
+    ]
+    top_1x2_lbl, top_1x2_pct = max(outcomes_1x2, key=lambda x: x[1])
+    if o25_pct >= 60:
+        primary_pick = "OVER 2.5 GOALS"
+        secondary_note = (
+            "Over 3.5 Goals can also be considered as a higher-risk option."
+            if o35_pct >= 50 else f"For match result, **{top_1x2_lbl}** leads at **{top_1x2_pct}%**."
+        )
+    elif o25_pct <= 40:
+        primary_pick = "UNDER 2.5 GOALS"
+        secondary_note = f"For match result, **{top_1x2_lbl}** leads at **{top_1x2_pct}%**."
+    else:
+        primary_pick = top_1x2_lbl.upper()
+        secondary_note = f"Goals lean balanced (**Over 2.5:** {o25_pct}% | **BTTS:** {res['btts'][1]}%)."
+    st.write(f"Our primary expectation for this match is **{primary_pick}**. {secondary_note}")
+    st.write("Let's see if the streak continues! 🎉")
+    st.success(f"✅ **{home_team.upper()} – {away_team.upper()} | {primary_pick}**")
+
+# Detailed Tabs & CSV / PDF Export
+tab_weights, tab_table, tab_h2h, tab_export = st.tabs([
+    "🎯 1X2 Factor Breakdown", "🏆 League Standings", "⚔️ Head-to-Head", "⬇️ Export CSV / PDF",
+])
+with tab_weights:
+    st.dataframe(res["breakdown"], use_container_width=True, hide_index=True)
+with tab_table:
+    if standings:
+        st.dataframe(standings, use_container_width=True, hide_index=True)
+    else:
+        st.info("No standings table available for this competition.")
+with tab_h2h:
+    if h2h_matches:
+        st.dataframe(h2h_matches, use_container_width=True, hide_index=True)
+    else:
+        st.info("No past head-to-head meetings found in the loaded dataset.")
+with tab_export:
+    exp_c1, exp_c2 = st.columns(2)
+    exp_c1.download_button(
+        "⬇️ Download Comparison Table (CSV)", data=convert_to_csv(display_rows),
+        file_name=f"{home_team}_vs_{away_team}_{date_yyyymmdd}.csv", mime="text/csv", use_container_width=True,
+    )
+    pdf_bytes = generate_match_pdf(
+        home_team=home_team, away_team=away_team, league_name=selected_league,
+        match_date_str=selected_date.strftime("%d %b %Y"), display_rows=display_rows,
+        res=res, primary_pick=primary_pick, secondary_note=re.sub(r"\*+", "", secondary_note),
+    )
+    exp_c2.download_button(
+        "📄 Download Match Report (PDF)", data=pdf_bytes,
+        file_name=f"{home_team}_vs_{away_team}_{date_yyyymmdd}.pdf", mime="application/pdf", use_container_width=True,
+    )
