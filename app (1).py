@@ -845,10 +845,23 @@ def compute_match_metrics(
 # 4. EXPORT HELPERS & DATE / LEAGUE / TEAM SEARCH UI
 # ==========================================
 def convert_to_csv(rows):
+    """Export rows with potentially different schemas without dropping columns."""
     buf = io.StringIO()
     if not rows:
         return ""
-    writer = csv.DictWriter(buf, fieldnames=list(rows[0].keys()))
+
+    # Some historical rows and the current-match row may contain different
+    # fields (for example, source/provenance metadata). Build a stable union
+    # of keys across every row so DictWriter never raises extrasaction errors.
+    fieldnames = []
+    seen = set()
+    for row in rows:
+        for key in row.keys():
+            if key not in seen:
+                seen.add(key)
+                fieldnames.append(key)
+
+    writer = csv.DictWriter(buf, fieldnames=fieldnames, extrasaction="ignore", restval="-")
     writer.writeheader()
     writer.writerows(rows)
     return buf.getvalue()
@@ -865,7 +878,7 @@ def generate_match_pdf(home_team, away_team, league_name, match_date_str, displa
         Spacer(1, 12),
     ]
     if display_rows:
-        headers = list(display_rows[0].keys())
+        headers = list(dict.fromkeys(key for row in display_rows for key in row.keys()))
         table_data = [headers] + [[str(row.get(h, "-")) for h in headers] for row in display_rows]
         tbl = Table(table_data, repeatRows=1)
         tbl.setStyle(TableStyle([
