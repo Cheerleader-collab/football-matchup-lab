@@ -1125,6 +1125,12 @@ if selected_fixture:
         odds_source_citation = f"{src_link} — Live market odds via **{selected_fixture['odds_provider']}** ({odds_summary_str})"
     elif user_edited_odds:
         odds_source_citation = f"{src_link} for schedule + **Custom User Odds** ({odds_summary_str})"
-       else:
+    else:
         odds_source_citation = f"{src_link} for schedule + **Model-Estimated Odds** ({odds_summary_str})"
+else:
+    if user_edited_odds:
+        odds_source_citation = f"**Custom User Odds** ({odds_summary_str})"
+    else:
+        odds_source_citation = f"**Model-Estimated Odds** from Venue PPG & Goals ({odds_summary_str})"
+
 
