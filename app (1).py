@@ -15,7 +15,7 @@ st.set_page_config(page_title="Analysis Room | Match Analysis & Source Citations
 # ==========================================
 ESPN_API_ROOT = urlunparse(("https", ".".join(["site", "api", "espn", "com"]), "/apis/site/v2/sports/soccer", "", "", ""))
 FD_UK_ROOT = urlunparse(("https", ".".join(["www", "football-data", "co", "uk"]), "", "", "", ""))
-GITHUB_RAW_ROOT = urlunparse(("https", "githubusercontent.com", "/openfootball", "", "", ""))
+GITHUB_RAW_ROOT = urlunparse(("https", ".".join(["raw", "githubusercontent", "com"]), "/openfootball", "", "", ""))
 
 SEASONS = ["2627", "2526", "2425", "2324", "2223", "2122", "2021"]
 
@@ -185,7 +185,8 @@ def _fetch_espn_by_slug_and_date(slug, date_yyyymmdd, mapped_league):
             raw_date = ev.get("date", "")
             time_str = raw_date.split("T")[1][:5] + " UTC" if "T" in raw_date else ""
 
-            ms1, ms0, ms2, u25, o25 = 2.40, 3.30, 2.85, 1.85, 1.85
+            # True 50/50 neutral placeholder odds (35% Home / 30% Draw / 35% Away)
+            ms1, ms0, ms2, u25, o25 = 2.70, 3.20, 2.70, 1.85, 1.85
             has_live_odds = False
             odds_provider = "ESPN Schedule"
             odds_list = comp.get("odds", [])
@@ -329,7 +330,7 @@ def fetch_openfootball_scores(txt_url):
     matches = []
     try:
         text = fetch_url_text(txt_url, 6)
-        pattern = re.compile(r"^\s*(?:[\d.:]+\s+)?(.+?)\s+(\d+)-(\d+)\s+(.+?)\s*$")
+        pattern = re.compile(r"^\s*(?:[\d.:]+\s+)?(.+?)\s+(\d+)-(\d+)\s+(.+?)\s*\$")
         for line in text.splitlines():
             m = pattern.match(line)
             if m and not line.strip().startswith("#"):
@@ -388,7 +389,7 @@ def extract_league_teams(selected_league, league_val):
     return sorted(teams)
 
 # ==========================================
-# 3. STANDINGS, H2H, ODDS & COMPOSITE FAVORITE LEAN
+# 3. STANDINGS, H2H, ODDS & UNBIASED FAVORITE LEAN
 # ==========================================
 def build_league_standings(season_matches):
     table = {}
@@ -602,54 +603,72 @@ def _form_str_to_ppg(form_str):
     pts = sum(3 if t == "W" else 1 if t == "D" else 0 for t in tokens)
     return pts / len(tokens)
 
-def calculate_composite_favorite_lean(home_team, away_team, stats, home_row, away_row, h2h_matches):
+def calculate_composite_favorite_lean(
+    home_team, away_team, stats, home_row, away_row, h2h_matches, has_real_odds=True
+):
     """
-    Combines all 5 signals into normalized 1X2 probabilities (summing to 100%):
-      1. Opening Market Odds (35%)
-      2. Similar-Odds Historical Sample (30%)
-      3. Current Season Venue PPG (20%)
-      4. Last-5 Recent Form Momentum (10%)
-      5. Head-to-Head History (5%)
+    Balanced 1X2 composite model that shifts 83%+ weight onto actual Venue PPG, Overall PPG,
+    and Form whenever live bookmaker odds are absent (neutral 2.70/3.20/2.70 placeholder).
     """
     factors = []
 
-    # Factor 1: Opening Market Odds (35%)
+    if has_real_odds:
+        w_odds, w_hist, w_venue, w_overall, w_form, w_h2h = 0.30, 0.25, 0.20, 0.10, 0.10, 0.05
+    else:
+        w_odds, w_hist, w_venue, w_overall, w_form, w_h2h = 0.05, 0.05, 0.40, 0.25, 0.18, 0.07
+
+    # Factor 1: Opening Market Odds
     o1, ox, o2 = float(stats["w1"][2]), float(stats["wx"][2]), float(stats["w2"][2])
-    factors.append(("Opening Market Odds", 0.35, (o1, ox, o2)))
+    factors.append(("Opening Market Odds", w_odds, (o1, ox, o2)))
 
-    # Factor 2: Similar-Odds Historical Sample (30%)
+    # Factor 2: Similar-Odds Historical Sample
     h1, hx, h2 = float(stats["w1"][1]), float(stats["wx"][1]), float(stats["w2"][1])
-    factors.append(("Similar-Odds Historical Sample", 0.30, (h1, hx, h2)))
+    factors.append(("Similar-Odds Historical Sample", w_hist, (h1, hx, h2)))
 
-    # Factor 3: Venue Strength (Home PPG vs Away PPG) (20%)
+    # Factor 3: Venue Strength (Home PPG vs Away PPG — unbiased 0.50 neutral center)
     if home_row and away_row:
         try:
             h_ppg = float(home_row["Home PPG"])
             a_ppg = float(away_row["Away PPG"])
             diff = h_ppg - a_ppg
-            draw_p = max(18.0, min(34.0, 28.0 - abs(diff) * 4.5))
+            draw_p = max(18.0, min(36.0, 28.0 - abs(diff) * 4.5))
             rem = 100.0 - draw_p
-            home_share = max(0.15, min(0.85, 0.54 + (diff / 6.0)))
+            home_share = max(0.12, min(0.88, 0.50 + (diff / 4.2)))
             v1 = rem * home_share
             v2 = rem * (1.0 - home_share)
-            factors.append((f"Venue Strength (Home {h_ppg:.2f} vs Away {a_ppg:.2f} PPG)", 0.20, (v1, draw_p, v2)))
+            factors.append((f"Venue PPG (Home {h_ppg:.2f} vs Away {a_ppg:.2f})", w_venue, (v1, draw_p, v2)))
         except (ValueError, KeyError):
             pass
 
-    # Factor 4: Last-5 Form Momentum (10%)
+    # Factor 4: Overall Season Strength (Total PPG)
+    if home_row and away_row:
+        try:
+            tot_h = float(home_row["PPG"])
+            tot_a = float(away_row["PPG"])
+            o_diff = tot_h - tot_a
+            draw_o = max(18.0, min(36.0, 28.0 - abs(o_diff) * 4.5))
+            rem_o = 100.0 - draw_o
+            home_o_share = max(0.12, min(0.88, 0.50 + (o_diff / 4.2)))
+            ov1 = rem_o * home_o_share
+            ov2 = rem_o * (1.0 - home_o_share)
+            factors.append((f"Overall Season PPG ({tot_h:.2f} vs {tot_a:.2f})", w_overall, (ov1, draw_o, ov2)))
+        except (ValueError, KeyError):
+            pass
+
+    # Factor 5: Last-5 Form Momentum (unbiased 0.50 neutral center)
     if home_row and away_row:
         hf = _form_str_to_ppg(home_row.get("Last 5", ""))
         af = _form_str_to_ppg(away_row.get("Last 5", ""))
         if hf is not None and af is not None:
             f_diff = hf - af
-            draw_f = max(18.0, min(33.0, 27.0 - abs(f_diff) * 4.0))
+            draw_f = max(18.0, min(35.0, 27.0 - abs(f_diff) * 4.0))
             rem_f = 100.0 - draw_f
-            home_f_share = max(0.15, min(0.85, 0.52 + (f_diff / 6.0)))
+            home_f_share = max(0.12, min(0.88, 0.50 + (f_diff / 4.5)))
             f1 = rem_f * home_f_share
             f2 = rem_f * (1.0 - home_f_share)
-            factors.append((f"Recent Last-5 Form (`{home_row['Last 5']}` vs `{away_row['Last 5']}`)", 0.10, (f1, draw_f, f2)))
+            factors.append((f"Recent Last-5 Form (`{home_row['Last 5']}` vs `{away_row['Last 5']}`)", w_form, (f1, draw_f, f2)))
 
-    # Factor 5: Head-to-Head History (5%)
+    # Factor 6: Head-to-Head History
     if h2h_matches:
         hw = dr = aw = 0
         for m in h2h_matches:
@@ -665,13 +684,13 @@ def calculate_composite_favorite_lean(home_team, away_team, stats, home_row, awa
                 continue
         tot_h2h = hw + dr + aw
         if tot_h2h > 0:
-            factors.append((f"Head-to-Head History ({tot_h2h} meetings)", 0.05, (
+            factors.append((f"Head-to-Head History ({tot_h2h} meetings)", w_h2h, (
                 (hw / tot_h2h) * 100.0,
                 (dr / tot_h2h) * 100.0,
                 (aw / tot_h2h) * 100.0,
             )))
 
-    # Normalize weights across active signals
+    # Normalize across active signals
     total_w = sum(f[1] for f in factors)
     p1 = sum((f[1] / total_w) * f[2][0] for f in factors)
     px = sum((f[1] / total_w) * f[2][1] for f in factors)
@@ -691,9 +710,9 @@ def calculate_composite_favorite_lean(home_team, away_team, stats, home_row, awa
     runner_up = sorted_outcomes[1]
     margin = top[3] - runner_up[3]
 
-    if margin >= 18:
+    if margin >= 16:
         confidence = "Strong Lean"
-    elif margin >= 8:
+    elif margin >= 7:
         confidence = "Moderate Lean"
     else:
         confidence = "Close / Toss-Up"
@@ -721,9 +740,32 @@ def calculate_composite_favorite_lean(home_team, away_team, stats, home_row, awa
         "breakdown": breakdown,
     }
 
+def _get_standings_for_league(league_name):
+    """Helper to fetch current-season standings for any mapped league in the batch slate."""
+    if not league_name or league_name not in ALL_LEAGUES:
+        return []
+    val = ALL_LEAGUES[league_name]
+    if league_name in OPENFOOTBALL_LEAGUES:
+        matches = fetch_openfootball_scores(val)
+    else:
+        rows = fetch_odds_league(league_name, val)
+        matches = get_current_season_matches(rows, league_name in EURO_LEAGUES)
+    return build_league_standings(matches)
+
 def build_batch_slate_summary(day_matches, pool_rows, sample_size=180):
+    """Scores every fixture on the selected date using Standings + Venue PPG + Form + Odds."""
+    standings_cache = {}
     batch_rows = []
+
     for fx in day_matches:
+        lg_name = fx.get("mapped_league")
+        if lg_name and lg_name not in standings_cache:
+            standings_cache[lg_name] = _get_standings_for_league(lg_name)
+
+        lg_standings = standings_cache.get(lg_name, [])
+        h_row = next((s for s in lg_standings if _teams_match(fx["home"], s["Team"])), None)
+        a_row = next((s for s in lg_standings if _teams_match(fx["away"], s["Team"])), None)
+
         t_odds = {
             "ms1": fx["ms1"],
             "ms0": fx["ms0"],
@@ -733,17 +775,26 @@ def build_batch_slate_summary(day_matches, pool_rows, sample_size=180):
         }
         hist = find_similar_matches(pool_rows, t_odds, limit=sample_size)
         st_res = calculate_stats(hist, t_odds)
-        lean = calculate_composite_favorite_lean(fx["home"], fx["away"], st_res, None, None, [])
+        lean = calculate_composite_favorite_lean(
+            fx["home"], fx["away"], st_res, h_row, a_row, [], has_real_odds=fx["has_live_odds"]
+        )
 
         o25_pct = st_res["o25"][1]
         btts_pct = st_res["btts"][1]
         goal_lean = "Over 2.5" if o25_pct >= 60 else "Under 2.5"
 
+        venue_note = (
+            f"H:{h_row['Home PPG']} vs A:{a_row['Away PPG']} PPG"
+            if (h_row and a_row)
+            else "Odds/Hist Only"
+        )
+
         batch_rows.append({
             "Time": fx["time"],
             "League": fx["league_title"],
             "Fixture": f"{fx['home']} vs {fx['away']}",
-            "Odds (1/X/2)": f"{fx['ms1']:.2f} / {fx['ms0']:.2f} / {fx['ms2']:.2f}" if fx["has_live_odds"] else "Default",
+            "Odds (1/X/2)": f"{fx['ms1']:.2f} / {fx['ms0']:.2f} / {fx['ms2']:.2f}" if fx["has_live_odds"] else "No Live Odds (Stats Mode)",
+            "Venue PPG": venue_note,
             "Home %": f"{lean['home_pct']}%",
             "Draw %": f"{lean['draw_pct']}%",
             "Away %": f"{lean['away_pct']}%",
@@ -751,7 +802,6 @@ def build_batch_slate_summary(day_matches, pool_rows, sample_size=180):
             "O 2.5 %": f"{o25_pct}%",
             "BTTS %": f"{btts_pct}%",
             "Goal Lean": goal_lean,
-            "Sources Used": f"{fx['source']} + Football-Data.co.uk ({st_res['total']} matches)",
             "_sort_score": max(lean["top_pct"], o25_pct),
         })
 
@@ -789,7 +839,7 @@ with st.container(border=True):
     formatted_date_display = selected_date.strftime("%d %b %Y")
 
     league_options = ["🌐 All Leagues on Selected Date"] + list(ALL_LEAGUES.keys())
-    league_choice = d_col2.selectbox("League", league_options, index=2)
+    league_choice = d_col2.selectbox("League", league_options, index=1)
 
     search_scope = d_col3.selectbox(
         "Odds Pool",
@@ -841,8 +891,8 @@ with st.container(border=True):
     else:
         home_idx = 0
         away_idx = 1 if len(league_teams) > 1 else 0
-        def_ms1, def_ms0, def_ms2 = 2.40, 3.30, 2.85
-        def_u25, def_o25 = 1.80, 1.95
+        def_ms1, def_ms0, def_ms2 = 2.70, 3.20, 2.70
+        def_u25, def_o25 = 1.85, 1.85
 
     with st.form("match_analysis_form"):
         team_c1, team_c2 = st.columns(2)
@@ -890,19 +940,31 @@ else:
         f"({len(all_rows):,} historical matches across 7 seasons)"
     )
 
+is_default_placeholder = (round(ms1, 2) == 2.70 and round(ms0, 2) == 3.20 and round(ms2, 2) == 2.70)
+has_real_odds = (selected_fixture["has_live_odds"] if selected_fixture else False) or (not is_default_placeholder)
+
 if selected_fixture:
     if selected_fixture["has_live_odds"]:
         odds_source_citation = (
             f"[{selected_fixture['source']}]({selected_fixture['source_url']}) — "
             f"Live market odds via **{selected_fixture['odds_provider']}** (`1: {ms1:.2f} | X: {ms0:.2f} | 2: {ms2:.2f}`)"
         )
-    else:
+    elif not is_default_placeholder:
         odds_source_citation = (
             f"[{selected_fixture['source']}]({selected_fixture['source_url']}) for fixture schedule + "
-            f"**Manual Odds Input** (`1: {ms1:.2f} | X: {ms0:.2f} | 2: {ms2:.2f}`)"
+            f"**Custom User Odds** (`1: {ms1:.2f} | X: {ms0:.2f} | 2: {ms2:.2f}`)"
+        )
+    else:
+        odds_source_citation = (
+            f"[{selected_fixture['source']}]({selected_fixture['source_url']}) — "
+            f"No pre-match odds available (Stats-Weighted Mode active)"
         )
 else:
-    odds_source_citation = f"**Manual Fixture & Odds Input** (`1: {ms1:.2f} | X: {ms0:.2f} | 2: {ms2:.2f}`)"
+    odds_source_citation = (
+        f"**Custom User Odds** (`1: {ms1:.2f} | X: {ms0:.2f} | 2: {ms2:.2f}`)"
+        if not is_default_placeholder
+        else "**No Live Odds Entered** (Stats-Weighted Mode active)"
+    )
 
 standings_data = build_league_standings(current_season_matches)
 home_row = next((s for s in standings_data if _teams_match(home_team, s["Team"])), None) if standings_data else None
@@ -918,7 +980,9 @@ h2h_source_citation = (
 target_odds = {"ms1": ms1, "ms0": ms0, "ms2": ms2, "u25": u25, "o25": o25}
 history = find_similar_matches(all_rows, target_odds, limit=sample_size)
 stats = calculate_stats(history, target_odds)
-fav_lean = calculate_composite_favorite_lean(home_team, away_team, stats, home_row, away_row, h2h_matches)
+fav_lean = calculate_composite_favorite_lean(
+    home_team, away_team, stats, home_row, away_row, h2h_matches, has_real_odds=has_real_odds
+)
 
 matched_leagues_used = sorted({r.get("league", active_league) for r in history})
 
@@ -934,9 +998,9 @@ tab_analysis, tab_batch, tab_standings = st.tabs([
 with tab_analysis:
     st.subheader(f"⚽ {home_team.upper()} vs {away_team.upper()} ({formatted_date_display})")
 
-    # Composite Favorite Lean Verdict Box (All Factors Combined)
     with st.container(border=True):
-        st.markdown("#### 🎯 Composite Favorite Lean (All Factors Combined)")
+        mode_tag = "Market + Team Strength Mode" if has_real_odds else "Team Strength Mode (No Live Odds)"
+        st.markdown(f"#### 🎯 Composite Favorite Lean ({mode_tag})")
         if fav_lean["top_code"] == "1":
             verdict_headline = f"HOME WIN — {home_team.upper()} ({fav_lean['home_pct']}%)"
         elif fav_lean["top_code"] == "2":
@@ -954,7 +1018,6 @@ with tab_analysis:
         with st.expander("📊 View Factor-by-Factor Weighting Breakdown"):
             st.dataframe(fav_lean["breakdown"], use_container_width=True, hide_index=True)
 
-    # Per-Match Source Citations Card
     with st.container(border=True):
         st.markdown("#### 📚 Sources Cited for This Match Analysis")
         st.markdown(f"""
@@ -1076,33 +1139,4 @@ with tab_batch:
     st.subheader(f"⚡ All Matches on {formatted_date_display} (Ranked by Probability)")
     if day_matches:
         batch_pool = load_global_odds_pool() if league_choice == "🌐 All Leagues on Selected Date" else all_rows
-        st.caption(f"Sources: ESPN League Scoreboard APIs (`{date_str}`) + Football-Data.co.uk Historical Pool ({len(batch_pool):,} matches)")
-        batch_table = build_batch_slate_summary(day_matches, batch_pool, sample_size=sample_size)
-        st.dataframe(batch_table, use_container_width=True, hide_index=True)
-        batch_csv = convert_rows_to_csv(batch_table).encode("utf-8")
-        st.download_button(
-            label=f"📥 Download Full {formatted_date_display} Slate Summary (CSV)",
-            data=batch_csv,
-            file_name=f"batch_slate_{date_str}.csv",
-            mime="text/csv",
-            key="batch_download"
-        )
-    else:
-        st.info(f"No scheduled fixtures found for **{league_choice}** on **{formatted_date_display}**. Try selecting **🌐 All Leagues on Selected Date** or another date.")
-
-with tab_standings:
-    st.subheader(f"🏆 Current Season Standings, Venue PPG & Goal Splits — {active_league}")
-    st.caption(f"Source Cited: {standings_source_citation}")
-    if standings_data:
-        st.dataframe(standings_data, use_container_width=True, hide_index=True)
-    else:
-        st.info("No current-season match results available to generate standings for this league.")
-
-st.divider()
-st.caption(
-    "**All Integrated Data Sources:** "
-    "[ESPN League Scoreboard APIs](https://sportsapis.dev) • "
-    "[The Odds API](https://the-odds-api.com) • "
-    "[Football-Data.co.uk](https://football-data.co.uk) • "
-    "[OpenFootball](https://github.com)"
-)
+        st.caption(f"Sources: ESPN League Scoreboard
