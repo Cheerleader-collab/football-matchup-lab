@@ -161,6 +161,7 @@ DEFAULT_MODEL_CONFIG = {
     "prior_xi": 0.0019,        # Exponential time decay for league scoring/1X2 baselines
     "elo_k": 20.0,             # Base Elo update step
     "elo_season_revert": 0.75, # Carryover fraction toward 1500 between seasons
+    "elo_promoted_rating": 1440.0, # Starting Elo for newly promoted clubs entering in Season 2+
     "elo_default_ha": 55.0,    # Initial prior only; updated per league from history
     "elo_default_nu": 0.35,    # Davidson draw prior; updated per league from history
     "ensemble_dc_weight": 0.25,    # Rebalanced toward Elo champion after real ablation
@@ -1376,28 +1377,48 @@ class CrossSeasonElo:
         season_revert: float = DEFAULT_MODEL_CONFIG["elo_season_revert"],
         default_ha: float = DEFAULT_MODEL_CONFIG["elo_default_ha"],
         default_nu: float = DEFAULT_MODEL_CONFIG["elo_default_nu"],
+        promoted_rating: float = DEFAULT_MODEL_CONFIG.get("elo_promoted_rating", 1440.0),
     ):
         self.k_factor = float(k_factor)
         self.season_revert = max(0.0, min(1.0, float(season_revert)))
         self.default_ha = float(default_ha)
         self.default_nu = float(default_nu)
+        self.promoted_rating = float(promoted_rating)
         self.ratings: Dict[str, float] = {}
+        self.team_last_season_idx: Dict[str, int] = {}
         self.last_season: Optional[str] = None
+        self.season_idx: int = 0
         self.ha: float = self.default_ha
         self.nu: float = self.default_nu
         self.history_for_fit: List[Tuple[float, float, int]] = []
         self._matches_since_fit: int = 0
         self.matches_seen: int = 0
 
+    def _new_team_rating(self) -> float:
+        # In the opening season (season_idx == 0), start all clubs evenly at 1500.0.
+        # In subsequent seasons (season_idx >= 1), brand-new clubs entering the division
+        # are promoted teams and start at promoted_rating (default 1440.0), avoiding
+        # giving a rookie team a free 1500.0 advantage over established/returning clubs.
+        return self.promoted_rating if self.season_idx >= 1 else 1500.0
+
     def _maybe_revert_season(self, season_tag: Optional[str]) -> None:
         if season_tag and self.last_season and season_tag != self.last_season:
+            self.season_idx += 1
             for team in list(self.ratings.keys()):
                 self.ratings[team] = 1500.0 + self.season_revert * (self.ratings[team] - 1500.0)
         if season_tag:
             self.last_season = season_tag
 
     def get_rating(self, team: str) -> float:
-        return self.ratings.get(norm_name(team), 1500.0)
+        tk = norm_name(team)
+        if tk not in self.ratings:
+            return self._new_team_rating()
+        # Smoothly decay stale ratings for clubs returning after missing 1+ seasons
+        last_idx = self.team_last_season_idx.get(tk, self.season_idx)
+        missed = self.season_idx - last_idx
+        if missed >= 2:
+            return self.promoted_rating + (0.50 ** (missed - 1)) * (self.ratings[tk] - self.promoted_rating)
+        return self.ratings[tk]
 
     def predict(self, home_team: str, away_team: str) -> Tuple[float, float, float]:
         rh = self.get_rating(home_team)
@@ -1410,8 +1431,8 @@ class CrossSeasonElo:
         ak = norm_name(away_team)
         if not hk or not ak or hk == ak:
             return
-        rh = self.ratings.get(hk, 1500.0)
-        ra = self.ratings.get(ak, 1500.0)
+        rh = self.get_rating(hk)
+        ra = self.get_rating(ak)
         actual = 0 if hg > ag else (1 if hg == ag else 2)
         # Record pre-match snapshot for online fitting of (HA, nu)
         self.history_for_fit.append((rh, ra, actual))
@@ -1431,6 +1452,8 @@ class CrossSeasonElo:
         delta = self.k_factor * margin_mult * (score_h - expected_h)
         self.ratings[hk] = rh + delta
         self.ratings[ak] = ra - delta
+        self.team_last_season_idx[hk] = self.season_idx
+        self.team_last_season_idx[ak] = self.season_idx
         self.matches_seen += 1
         self._matches_since_fit += 1
 
@@ -5449,12 +5472,18 @@ with st.container(border=True):
             f"Draw scores: {', '.join(f'{s} ({p}%)' for s, p in dc_res['draw_scorelines'])}"
         )
         if dc_mle.fitted:
+            rh_disp = elo_tracker.get_rating(home_team)
+            ra_disp = elo_tracker.get_rating(away_team)
+            st.caption(
+                f"**Model components:** DC-MLE `{dc_res['probs'][0]*100:.1f} / {dc_res['probs'][1]*100:.1f} / {dc_res['probs'][2]*100:.1f}%` · "
+                f"Davidson Elo `{elo_probs[0]*100:.1f} / {elo_probs[1]*100:.1f} / {elo_probs[2]*100:.1f}%` "
+                f"(`R_H={rh_disp:.0f}` vs `R_A={ra_disp:.0f}`) · "
+                f"League prior `{lg_p[0]*100:.1f} / {lg_p[1]*100:.1f} / {lg_p[2]*100:.1f}%`"
+            )
             st.caption(
                 f"League history: **{len(dated_prior_rows)}** prior matches · "
                 f"Home goal ratio `exp(γ)` = **{math.exp(dc_mle.gamma):.3f}** · "
                 f"Elo fitted HA = **{elo_tracker.ha:.1f} pts**, Davidson ν = **{elo_tracker.nu:.3f}** · "
-                f"Historical 1X2 rates: **1: {league_priors['outcome_probs'][0]*100:.1f}% | "
-                f"X: {league_priors['outcome_probs'][1]*100:.1f}% | 2: {league_priors['outcome_probs'][2]*100:.1f}%** · "
                 f"Solver: `{dc_mle.solver_used}`"
             )
         else:
