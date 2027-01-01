@@ -3,8 +3,6 @@ from __future__ import annotations
 __version__ = "2.0.0"
 APP_BUILD_ID = "MODEL-V2-DC-MLE-20270101"
 
-"""Configuration: endpoints, global leagues, seasons, aliases, and model defaults."""
-
 import os
 
 ESPN_BASE = "https://site.api.espn.com/apis/site/v2/sports/soccer"
@@ -172,8 +170,6 @@ DEFAULT_MODEL_CONFIG = {
     "calibration_burn_in": 40, # Drop earliest noisy forecasts once sufficient history exists
 }
 
-
-"""Pure-Python utilities: team normalization, date/score parsing, math helpers."""
 
 
 import logging
@@ -497,12 +493,6 @@ def optional_float(value) -> Optional[float]:
     except (TypeError, ValueError):
         return None
 
-
-"""Data fetchers, CSV parser, multi-division H2H archive, and optional team news.
-
-Framework-agnostic (no Streamlit dependency inside this module) so both the
-Streamlit app and headless CLI ablation scripts share identical data parsing.
-"""
 
 
 import csv
@@ -1157,8 +1147,6 @@ def fetch_automated_team_intelligence(match_date_iso: str, home_team: str, away_
     return result
 
 
-"""Chronological standings, league baselines, and cross-season Davidson Elo."""
-
 
 import math
 from datetime import date
@@ -1590,13 +1578,6 @@ def build_standings_from_matches(
     return out
 
 
-"""Faithful reproduction of original MODEL-CAL-20270101-R8 baseline (M0).
-
-Used SOLELY as an immutable historical benchmark inside the ablation suite so
-every proposed fix is proven against the exact original model on identical
-unseen historical matches. Do not edit these formulas to improve M0.
-"""
-
 
 import math
 from typing import Dict, List, Optional, Tuple
@@ -1888,15 +1869,6 @@ def apply_r8_ovr_platt(probs: Tuple[float, float, float], cal: Optional[dict]) -
     z = sum(trans) or 1.0
     return (trans[0] / z, trans[1] / z, trans[2] / z)
 
-
-"""Mathematically sound 1X2 modeling engine:
-  1. True Bivariate Dixon-Coles MLE (shared OR hierarchically shrunk venue splits)
-     with exponential time decay, exact analytic gradients, pure-Python L-BFGS
-     solver (plus automatic SciPy acceleration when available).
-  2. Closed-form multiplicative Dixon-Coles Poisson fallback (fixes R8 sqrt bug).
-  3. Clean, non-redundant ensemble combining DC-MLE + Davidson Elo + league prior
-     with full floating-point precision (no intermediate integer rounding).
-"""
 
 
 import math
@@ -2719,18 +2691,6 @@ def predict_ensemble_1x2(
     }
 
 
-"""Proper multiclass probability calibration (strictly prequential).
-
-Supported methods (all directly compared in the ablation suite):
-  - "none":             Identity (raw float probabilities).
-  - "temperature":      1-parameter multiclass Temperature Scaling minimizing NLL.
-  - "bias_temperature": 3-free-parameter Vector Intercept + Temperature Softmax
-                        calibration minimizing regularized multiclass NLL.
-                        Directly removes systematic Home/Draw/Away bias while
-                        staying coherently on the probability simplex.
-  - "ovr_platt":        Original R8 one-vs-rest Platt scaling (comparison only).
-"""
-
 
 import math
 from typing import Iterable, List, Optional, Sequence, Tuple
@@ -2955,8 +2915,6 @@ def apply_calibrator(probs: Sequence[float], cal: Optional[dict]) -> Tuple[float
     return p
 
 
-"""Pre-match context adjustments, confidence classification, and odds comparison."""
-
 
 import math
 from typing import Iterable, List, Optional, Sequence, Tuple
@@ -3169,10 +3127,6 @@ def summarize_similar_matches(weighted_matches: Sequence[Tuple[float, dict]]) ->
         "table_rows": table_rows,
     }
 
-
-"""Chronological walk-forward validation, proper scoring rules, bias diagnostics,
-and head-to-head ablation suite (M0_baseline_r8 vs M1..M7).
-"""
 
 
 import math
@@ -4383,8 +4337,6 @@ def tune_dc_hyperparams(
     return {"best": best, "grid": sorted(rows, key=lambda r: r["log_loss"])}
 
 
-"""CSV and landscape A4 PDF export helpers (preserving & upgrading R8 exports)."""
-
 
 import csv
 import io
@@ -4531,18 +4483,6 @@ def generate_match_pdf(
     doc.build(story)
     return buf.getvalue()
 
-
-"""Analysis Room v2 — Calibrated Football 1X2 Prediction Application (Streamlit).
-
-Preserves all original features (64 global leagues, multi-source fixtures/odds,
-similar-odds goal summaries, H2H multi-division archive, team news, CSV/PDF
-exports) while replacing the biased R8 prediction engine with:
-  - True bivariate Dixon-Coles MLE (shared or shrunk venue-split strengths)
-  - Cross-season Davidson (1970) 3-way Elo with league-specific fitted HA & nu
-  - Clean non-redundant log-pool/linear-pool ensemble (zero double-counting)
-  - Proper multiclass calibration (Temperature / Bias+Temperature Softmax)
-  - Full walk-forward validation, confusion matrix, bias diagnostics & ablation
-"""
 
 
 import math
