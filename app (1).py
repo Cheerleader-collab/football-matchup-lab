@@ -7,6 +7,7 @@ import json
 import logging
 import math
 import os
+import random
 import re
 import unicodedata
 import urllib.request
@@ -658,7 +659,7 @@ def fetch_fixtures_for_league(league_name: str, date_yyyymmdd: str, date_iso: st
             ms1, ms0, ms2, u25, o25 = odds["ms1"], odds["ms0"], odds["ms2"], odds.get("u25"), odds.get("o25")
             has_live, src = True, odds.get("provider", "Live odds")
         else:
-            ms1, ms0, ms2, u25, o25 = 2.50, 3.30, 2.75, 1.85, 1.95
+            ms1 = ms0 = ms2 = u25 = o25 = None
             has_live, src = False, "Manual / unavailable"
         ft_label = f" • FT {item['home_score']}-{item['away_score']}" if item.get("completed") and item.get("home_score") is not None and item.get("away_score") is not None else ""
         odds_label = f" • 1:{ms1:.2f} | X:{ms0:.2f} | 2:{ms2:.2f}" if has_live else " • odds unavailable"
@@ -1184,6 +1185,11 @@ def run_filter_backtest(
         round((sum(p[k] for p in res_preds) / nr - sum(1 for y in res_actuals if y == k) / nr) * 100.0, 2)
         for k in range(3)
     ]
+    # Reproducible three-way random (coin-flip) 1X2 benchmark
+    rng = random.Random(20270102)
+    rand_picks = [rng.randrange(3) for _ in res_actuals]
+    rand_correct = sum(1 for pk, y in zip(rand_picks, res_actuals) if pk == y)
+    rand_counts = [rand_picks.count(0), rand_picks.count(1), rand_picks.count(2)]
     return {
         "evaluated": len(all_actuals),
         "league_o25_pct": round(lg_avg * 100.0, 1),
@@ -1197,6 +1203,11 @@ def run_filter_backtest(
         "brier_1x2": round(brier_1x2, 4),
         "ll_1x2": round(ll_1x2, 4),
         "bias_1x2": bias_1x2,
+        "random_acc_1x2": round(rand_correct / nr * 100.0, 1),
+        "random_expected_1x2": 33.3,
+        "random_counts_1x2": rand_counts,
+        "random_brier_1x2": round(2.0 / 3.0, 4),
+        "random_ll_1x2": round(math.log(3.0), 4),
     }
 
 
@@ -1314,29 +1325,53 @@ with st.container(border=True):
     if selected_fx and not (teams_equal(home_team, selected_fx["home"]) and teams_equal(away_team, selected_fx["away"])):
         selected_fx = None
 
-    d1 = float(selected_fx["ms1"]) if (selected_fx and selected_fx.get("has_live")) else 3.14
-    dx = float(selected_fx["ms0"]) if (selected_fx and selected_fx.get("has_live")) else 3.41
-    d2 = float(selected_fx["ms2"]) if (selected_fx and selected_fx.get("has_live")) else 2.23
-    du = float(selected_fx["u25"]) if (selected_fx and selected_fx.get("u25")) else 2.01
-    do = float(selected_fx["o25"]) if (selected_fx and selected_fx.get("o25")) else 1.75
+    lg_1x2 = league_1x2_rates(prior_pool)
+    has_live_1x2 = bool(selected_fx and selected_fx.get("has_live") and selected_fx.get("ms1") and selected_fx.get("ms0") and selected_fx.get("ms2"))
+    has_live_ou = bool(selected_fx and selected_fx.get("u25") and selected_fx.get("o25"))
+    if has_live_1x2:
+        d1 = float(selected_fx["ms1"])
+        dx = float(selected_fx["ms0"])
+        d2 = float(selected_fx["ms2"])
+        st.success(f"Live 1X2 odds loaded from **{selected_fx.get('odds_source', 'provider')}**.")
+    else:
+        # Neutral placeholder derived strictly from selected league's prior 1X2 rates (zero hardcoded match bias)
+        d1 = round(max(1.05, min(20.0, 1.0 / max(lg_1x2[0] * 1.05, 0.05))), 2)
+        dx = round(max(1.50, min(20.0, 1.0 / max(lg_1x2[1] * 1.05, 0.05))), 2)
+        d2 = round(max(1.05, min(20.0, 1.0 / max(lg_1x2[2] * 1.05, 0.05))), 2)
+        st.warning("No live 1X2 odds available for this fixture — initialized from the league's historical average rates. Enter real match odds manually for accurate matching.")
 
+    if has_live_ou:
+        du = float(selected_fx["u25"])
+        do = float(selected_fx["o25"])
+    else:
+        # Leave blank (None) when provider didn't supply O/U 2.5 odds so no fake 1.85/1.95 biases the filter
+        du = None
+        do = None
+        st.caption("No live O/U 2.5 odds supplied — leave blank to match on 1X2 odds only, or enter real U/O 2.5 odds manually.")
+
+    # Dynamic key per fixture prevents Streamlit from carrying sticky odds across different matches
+    fx_key = f"{selected_league}|{date_iso}|{norm_name(home_team)}|{norm_name(away_team)}|{1 if has_live_1x2 else 0}|{1 if has_live_ou else 0}"
     oc1, oc2, oc3, oc4, oc5 = st.columns(5)
-    ms1 = oc1.number_input("1", min_value=1.01, value=d1, step=0.05, key="in_1")
-    ms0 = oc2.number_input("X", min_value=1.01, value=dx, step=0.05, key="in_x")
-    ms2 = oc3.number_input("2", min_value=1.01, value=d2, step=0.05, key="in_2")
-    u25 = oc4.number_input("2.5 UNDER", min_value=1.01, value=du, step=0.05, key="in_u25")
-    o25 = oc5.number_input("2.5 OVER", min_value=1.01, value=do, step=0.05, key="in_o25")
+    ms1 = oc1.number_input("1", min_value=1.01, value=d1, step=0.05, key=f"in_1_{fx_key}")
+    ms0 = oc2.number_input("X", min_value=1.01, value=dx, step=0.05, key=f"in_x_{fx_key}")
+    ms2 = oc3.number_input("2", min_value=1.01, value=d2, step=0.05, key=f"in_2_{fx_key}")
+    u25 = oc4.number_input("2.5 UNDER (optional)", min_value=1.01, value=du, step=0.05, key=f"in_u25_{fx_key}")
+    o25 = oc5.number_input("2.5 OVER (optional)", min_value=1.01, value=do, step=0.05, key=f"in_o25_{fx_key}")
 
     bounds = None
     if filter_mode == "Custom Min-Max Odds Box":
         with st.expander("Exact Min–Max Odds Box (Excel-style)", expanded=True):
             b1, b2, b3, b4, b5 = st.columns(5)
+            u_lo = max(1.01, round(u25 - 0.40, 2)) if u25 is not None else None
+            u_hi = round(u25 + 0.40, 2) if u25 is not None else None
+            o_lo = max(1.01, round(o25 - 0.40, 2)) if o25 is not None else None
+            o_hi = round(o25 + 0.40, 2) if o25 is not None else None
             bounds = {
-                "ms1": (b1.number_input("1 min", 1.01, 50.0, max(1.01, round(ms1 - 0.50, 2)), 0.05), b1.number_input("1 max", 1.01, 50.0, round(ms1 + 0.50, 2), 0.05)),
-                "ms0": (b2.number_input("X min", 1.01, 50.0, max(1.01, round(ms0 - 0.40, 2)), 0.05), b2.number_input("X max", 1.01, 50.0, round(ms0 + 0.40, 2), 0.05)),
-                "ms2": (b3.number_input("2 min", 1.01, 50.0, max(1.01, round(ms2 - 0.50, 2)), 0.05), b3.number_input("2 max", 1.01, 50.0, round(ms2 + 0.50, 2), 0.05)),
-                "u25": (b4.number_input("U2.5 min", 1.01, 20.0, max(1.01, round(u25 - 0.40, 2)), 0.05), b4.number_input("U2.5 max", 1.01, 20.0, round(u25 + 0.40, 2), 0.05)),
-                "o25": (b5.number_input("O2.5 min", 1.01, 20.0, max(1.01, round(o25 - 0.40, 2)), 0.05), b5.number_input("O2.5 max", 1.01, 20.0, round(o25 + 0.40, 2), 0.05)),
+                "ms1": (b1.number_input("1 min", 1.01, 50.0, max(1.01, round(ms1 - 0.50, 2)), 0.05, key=f"b1l_{fx_key}"), b1.number_input("1 max", 1.01, 50.0, round(ms1 + 0.50, 2), 0.05, key=f"b1h_{fx_key}")),
+                "ms0": (b2.number_input("X min", 1.01, 50.0, max(1.01, round(ms0 - 0.40, 2)), 0.05, key=f"bxl_{fx_key}"), b2.number_input("X max", 1.01, 50.0, round(ms0 + 0.40, 2), 0.05, key=f"bxh_{fx_key}")),
+                "ms2": (b3.number_input("2 min", 1.01, 50.0, max(1.01, round(ms2 - 0.50, 2)), 0.05, key=f"b2l_{fx_key}"), b3.number_input("2 max", 1.01, 50.0, round(ms2 + 0.50, 2), 0.05, key=f"b2h_{fx_key}")),
+                "u25": (b4.number_input("U2.5 min", 1.01, 20.0, u_lo, 0.05, key=f"bul_{fx_key}"), b4.number_input("U2.5 max", 1.01, 20.0, u_hi, 0.05, key=f"buh_{fx_key}")),
+                "o25": (b5.number_input("O2.5 min", 1.01, 20.0, o_lo, 0.05, key=f"bol_{fx_key}"), b5.number_input("O2.5 max", 1.01, 20.0, o_hi, 0.05, key=f"boh_{fx_key}")),
             }
 
 target = {
@@ -1357,7 +1392,6 @@ matched = filter_historical_matches(
     same_venue_h2h=same_venue_h2h,
     bounds=bounds,
 )
-lg_1x2 = league_1x2_rates(prior_pool)
 summary = summarize_sample(
     matched,
     signal_threshold=signal_thresh,
@@ -1487,6 +1521,17 @@ with tab_bt:
             x2.metric("1X2 Brier", f"{bt['brier_1x2']:.4f}")
             x3.metric("1X2 Log Loss", f"{bt['ll_1x2']:.4f}")
             x4.metric("Bias (1 / X / 2)", f"{bt['bias_1x2'][0]:+.1f} / {bt['bias_1x2'][1]:+.1f} / {bt['bias_1x2'][2]:+.1f} pp")
+            st.markdown("#### Three-Way Random (Coin-Flip) 1X2 Benchmark")
+            r1, r2, r3, r4 = st.columns(4)
+            r1.metric("Model 1X2 Accuracy", f"{bt['acc_1x2']:.1f}%")
+            r2.metric("Coin-Flip Accuracy", f"{bt['random_acc_1x2']:.1f}%")
+            r3.metric("Expected Chance", f"{bt['random_expected_1x2']:.1f}%")
+            r4.metric("Accuracy Advantage", f"{bt['acc_1x2'] - bt['random_acc_1x2']:+.1f} pp")
+            st.caption(
+                f"Random picks — Home: `{bt['random_counts_1x2'][0]}`, Draw: `{bt['random_counts_1x2'][1]}`, Away: `{bt['random_counts_1x2'][2]}` · "
+                f"Uniform 1/3 reference scores: Brier `{bt['random_brier_1x2']:.4f}` (model `{bt['brier_1x2'] - bt['random_brier_1x2']:+.4f}`), "
+                f"Log Loss `{bt['random_ll_1x2']:.4f}` (model `{bt['ll_1x2'] - bt['random_ll_1x2']:+.4f}`)."
+            )
 
 with tab_prov:
     if matched:
