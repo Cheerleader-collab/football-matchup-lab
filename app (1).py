@@ -17,7 +17,7 @@ from reportlab.lib.pagesizes import A4, landscape
 from reportlab.lib.styles import getSampleStyleSheet
 from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 
-APP_BUILD_ID = "AUDIT-FIX-20270101-R5"
+APP_BUILD_ID = "MODEL-CAL-20270101-R6"
 
 st.set_page_config(page_title="Analysis Room | Global Match Analytics", page_icon="⚽", layout="centered")
 
@@ -1139,6 +1139,127 @@ def _symmetric_1x2_curve(diff: float, scale: float = 1.65, base_draw: float = 0.
 
 
 
+def _logit_probability(value, eps=1e-6):
+    """Stable logit for probabilities expressed on the 0..1 scale."""
+    try:
+        p = float(value)
+        if not math.isfinite(p):
+            p = 1.0 / 3.0
+    except (TypeError, ValueError):
+        p = 1.0 / 3.0
+    p = max(eps, min(1.0 - eps, p))
+    return math.log(p / (1.0 - p))
+
+
+def _sigmoid_stable(value):
+    """Numerically stable logistic transform."""
+    z = max(-35.0, min(35.0, float(value)))
+    if z >= 0:
+        ez = math.exp(-z)
+        return 1.0 / (1.0 + ez)
+    ez = math.exp(z)
+    return ez / (1.0 + ez)
+
+
+def _fit_multiclass_platt_calibrator(examples, min_samples=120, ridge=0.05, max_iter=25):
+    """Fit one-vs-rest Platt scalers using only already-observed prequential forecasts.
+
+    Each example is (three probabilities in 0..1, actual class 0/1/2). The
+    calibration model is intended for the *next* fixture, never the fixtures
+    used to fit it. Slopes are regularized toward 1 and intercepts toward 0 so
+    small samples do not produce extreme corrections.
+    """
+    clean = []
+    for item in examples or []:
+        try:
+            probs, actual = item
+            actual = int(actual)
+            vals = [float(probs[i]) for i in range(3)]
+            if actual not in (0, 1, 2) or any(not math.isfinite(v) or v < 0 for v in vals):
+                continue
+            total = sum(vals)
+            if total <= 0:
+                continue
+            vals = [max(1e-6, min(1.0 - 1e-6, v / total)) for v in vals]
+            clean.append((vals, actual))
+        except (TypeError, ValueError, IndexError, OverflowError):
+            continue
+    n = len(clean)
+    identity = {"calibrated": False, "intercepts": [0.0, 0.0, 0.0],
+                "slopes": [1.0, 1.0, 1.0], "n": n,
+                "method": "identity: insufficient prequential history"}
+    if n < int(min_samples):
+        return identity
+
+    intercepts, slopes = [], []
+    ridge = max(0.001, min(2.0, float(ridge)))
+    iterations = max(5, min(60, int(max_iter)))
+    for class_idx in range(3):
+        xs = [_logit_probability(probs[class_idx]) for probs, _ in clean]
+        ys = [1.0 if actual == class_idx else 0.0 for _, actual in clean]
+        a, b = 0.0, 1.0
+        for _ in range(iterations):
+            g_a = g_b = h_aa = h_ab = h_bb = 0.0
+            for x, y in zip(xs, ys):
+                q = _sigmoid_stable(a + b * x)
+                w = max(1e-7, q * (1.0 - q))
+                err = q - y
+                g_a += err
+                g_b += err * x
+                h_aa += w
+                h_ab += w * x
+                h_bb += w * x * x
+            g_a = g_a / n + 2.0 * ridge * a
+            g_b = g_b / n + 2.0 * ridge * (b - 1.0)
+            h_aa = h_aa / n + 2.0 * ridge
+            h_ab = h_ab / n
+            h_bb = h_bb / n + 2.0 * ridge
+            det = h_aa * h_bb - h_ab * h_ab
+            if det <= 1e-12:
+                break
+            step_a = (g_a * h_bb - g_b * h_ab) / det
+            step_b = (g_b * h_aa - g_a * h_ab) / det
+            a = max(-2.0, min(2.0, a - max(-0.25, min(0.25, step_a))))
+            b = max(0.35, min(2.5, b - max(-0.25, min(0.25, step_b))))
+            if abs(step_a) + abs(step_b) < 1e-6:
+                break
+        intercepts.append(a)
+        slopes.append(b)
+    return {"calibrated": True, "intercepts": intercepts, "slopes": slopes,
+            "n": n, "method": "prequential one-vs-rest Platt scaling"}
+
+
+def _apply_multiclass_platt_calibrator(probabilities, calibrator):
+    """Apply a fitted three-class Platt calibrator and renormalize to 100%."""
+    vals = []
+    for i in range(3):
+        try:
+            value = float(probabilities[i])
+            vals.append(value if math.isfinite(value) and value >= 0 else 0.0)
+        except (TypeError, ValueError, IndexError):
+            vals.append(0.0)
+    total = sum(vals)
+    if total <= 0:
+        vals = [1.0 / 3.0] * 3
+    else:
+        vals = [max(1e-6, min(1.0 - 1e-6, value / total)) for value in vals]
+    if not isinstance(calibrator, dict) or not calibrator.get("calibrated"):
+        return tuple(vals)
+    intercepts = calibrator.get("intercepts", [0.0, 0.0, 0.0])
+    slopes = calibrator.get("slopes", [1.0, 1.0, 1.0])
+    transformed = []
+    try:
+        for i in range(3):
+            a = float(intercepts[i]); b = float(slopes[i])
+            if not math.isfinite(a) or not math.isfinite(b):
+                return tuple(vals)
+            transformed.append(_sigmoid_stable(a + b * _logit_probability(vals[i])))
+    except (TypeError, ValueError, IndexError):
+        return tuple(vals)
+    norm = sum(transformed)
+    return tuple(value / norm for value in transformed) if norm > 0 else tuple(vals)
+
+
 def _match_specific_draw_base(draw_model, fallback=0.30):
     """Use the pre-match Dixon-Coles draw probability as the draw prior for all factors.
 
@@ -1497,6 +1618,7 @@ def _recent_h2h_matches(rows, home_team, away_team, before_date=None, limit=None
     return result[-int(limit):] if limit is not None and int(limit) > 0 else result
 
 
+@st.cache_data(ttl=3600, show_spinner=False)
 def walk_forward_full_model_backtest(matches, min_train=40):
     """Backtest the full odds-free 1X2 blend with strict chronological updates.
 
@@ -1521,6 +1643,12 @@ def walk_forward_full_model_backtest(matches, min_train=40):
                 "pts": 0, "p": 0, "hpts": 0, "apts": 0, "elo": 1500.0, "form": []}
 
     history, h2h, scored = {}, {}, []
+    # Calibration samples contain only predictions that were made before their
+    # results became known. Same-day samples are added after that date's batch.
+    calibration_history = {}
+    calibration_models_running = {}
+    calibration_fit_sizes = {}
+    raw_scored = []
     league_outcome_counts = {}
     league_goal_totals = {}
     league_match_counts = {}
@@ -1531,6 +1659,8 @@ def walk_forward_full_model_backtest(matches, min_train=40):
         while idx < len(valid) and valid[idx][0] == day:
             batch.append(valid[idx]); idx += 1
         day_predictions = []
+        day_raw_predictions = []
+        day_calibration_examples = []
         for _, row, hg, ag in batch:
             league, home, away = str(row.get("league", "Unknown league")), row["home"], row["away"]
             hs = history.get((league, _norm_name(home)), new_stats())
@@ -1624,9 +1754,27 @@ def walk_forward_full_model_backtest(matches, min_train=40):
             probs = tuple((1.0-calibration_strength)*probs[i] + calibration_strength*league_prior[i] for i in range(3))
             probs_total = sum(probs) or 1.0
             probs = tuple(v/probs_total for v in probs)
+            raw_probs = probs
             actual = 0 if hg>ag else (1 if hg==ag else 2)
             if league_match_counts.get(league, 0) >= min_train:
-                day_predictions.append((probs, actual, league))
+                prior_calibration_rows = calibration_history.get(league, [])
+                prior_n = len(prior_calibration_rows)
+                last_fit_n = calibration_fit_sizes.get(league, 0)
+                # Refit every 25 new prior forecasts to keep multi-season
+                # backtests responsive. A fit is still based exclusively on
+                # forecasts/results from dates before the current date.
+                if prior_n >= 120 and (
+                    league not in calibration_models_running or prior_n - last_fit_n >= 25
+                ):
+                    calibration_models_running[league] = _fit_multiclass_platt_calibrator(
+                        prior_calibration_rows, min_samples=120
+                    )
+                    calibration_fit_sizes[league] = prior_n
+                calibrator = calibration_models_running.get(league)
+                calibrated_probs = _apply_multiclass_platt_calibrator(raw_probs, calibrator)
+                day_predictions.append((calibrated_probs, actual, league))
+                day_raw_predictions.append((raw_probs, actual, league))
+                day_calibration_examples.append((league, raw_probs, actual))
 
         # Update only after all fixtures on this date have been predicted.
         for _, row, hg, ag in batch:
@@ -1657,6 +1805,10 @@ def walk_forward_full_model_backtest(matches, min_train=40):
             gt["n"] += 1
             league_match_counts[league] = league_match_counts.get(league, 0) + 1
         scored.extend(day_predictions)
+        raw_scored.extend(day_raw_predictions)
+        # Fit/update only after every fixture on this date has been predicted.
+        for league, raw_probs, actual in day_calibration_examples:
+            calibration_history.setdefault(league, []).append((raw_probs, actual))
 
     evaluated = scored
     if not evaluated:
@@ -1725,7 +1877,23 @@ def walk_forward_full_model_backtest(matches, min_train=40):
             leagues.append({"League":league,"Matches":len(sub),
                             "Accuracy":round(sum(max(range(3),key=lambda i:p[i])==a for p,a in sub)/len(sub)*100,1),
                             "Brier":round(sum(sum((p[i]-(1.0 if i==a else 0.0))**2 for i in range(3)) for p,a in sub)/len(sub),4)})
+    raw_accuracy = (sum(max(range(3), key=lambda i: p[i]) == actual
+                        for p, actual, _ in raw_scored) / len(raw_scored) * 100.0
+                    if raw_scored else 0.0)
+    raw_brier = (sum(sum((p[i]-(1.0 if i == actual else 0.0))**2 for i in range(3))
+                     for p, actual, _ in raw_scored) / len(raw_scored)
+                 if raw_scored else 0.0)
+    raw_log_loss = (-sum(math.log(max(eps, p[actual])) for p, actual, _ in raw_scored)
+                     / len(raw_scored) if raw_scored else 0.0)
+    calibration_models = {
+        league: _fit_multiclass_platt_calibrator(examples, min_samples=120)
+        for league, examples in calibration_history.items()
+    }
     return {"matches":n,"accuracy":correct/n*100,"brier":brier,"log_loss":log_loss,
+            "raw_accuracy": raw_accuracy, "raw_brier": raw_brier,
+            "raw_log_loss": raw_log_loss,
+            "calibration_models": calibration_models,
+            "calibration_method": "prequential one-vs-rest Platt scaling",
             "random_accuracy":random_correct/n*100,
             "random_counts":random_counts,
             "random_expected_accuracy":100.0/3.0,
@@ -1906,7 +2074,7 @@ def find_similar_matches(pool, target_odds, limit=50):
 def compute_match_metrics(
     weighted_matches, current_odds, h_row=None, a_row=None, h2h_list=None,
     has_live_odds=True, custom_weights=None, league_baselines=None,
-    league_outcome_counts=None,
+    league_outcome_counts=None, multiclass_calibration=None,
 ):
     """Compute odds-independent 1X2 probabilities and separate goal summaries.
 
@@ -2108,6 +2276,22 @@ def compute_match_metrics(
             outcome_prior = None
             outcome_prior_strength = 0.0
 
+    pre_calibration = (p1 / 100.0, px / 100.0, p2 / 100.0)
+    calibrated_probs = _apply_multiclass_platt_calibrator(
+        pre_calibration, multiclass_calibration
+    )
+    p1, px, p2 = _fair_round_100(*(value * 100.0 for value in calibrated_probs))
+    calibration_applied = bool(
+        isinstance(multiclass_calibration, dict)
+        and multiclass_calibration.get("calibrated")
+    )
+    if calibration_applied:
+        breakdown.append({
+            "Factor": "Prequential probability calibration",
+            "Weight": "Post-process",
+            "1": f"{p1}%", "X": f"{px}%", "2": f"{p2}%",
+        })
+
     valid_n = len(table_rows)
     goal_rate = lambda hits: (hits, round(hits / valid_n * 100)) if valid_n else (0, None)
     return {
@@ -2123,6 +2307,9 @@ def compute_match_metrics(
         "similarity_basis": "verified market 1X2 prices" if has_live_odds else "estimated/manual 1X2 price profile",
         "outcome_prior": outcome_prior,
         "outcome_prior_strength": outcome_prior_strength,
+        "multiclass_calibration": multiclass_calibration,
+        "calibration_applied": calibration_applied,
+        "calibration_training_examples": (multiclass_calibration or {}).get("n", 0),
         "draw_level": ("Strong draw candidate" if px >= 30 else ("Draw possibility" if px >= 25 else "Lower draw expectation")),
     }
 
@@ -2574,17 +2761,36 @@ with st.spinner("Calculating odds-independent 1X2 probabilities and separate goa
     else:
         league_baselines = {"home_goals": 1.25, "away_goals": 1.25,
                            "home_ppg": 1.35, "away_ppg": 1.35}
+    # Build a calibration model solely from out-of-sample forecasts whose
+    # fixtures are strictly earlier than the selected date. Cached by data.
+    calibration_history_bt = walk_forward_full_model_backtest(dated_prior_rows, min_train=40)
+    multiclass_calibration = (
+        calibration_history_bt.get("calibration_models", {}).get(selected_league)
+        if calibration_history_bt else None
+    )
     res = compute_match_metrics(
         similar, target_odds, h_row=h_row, a_row=a_row,
         h2h_list=h2h_matches, has_live_odds=has_live,
         custom_weights=custom_weights, league_baselines=league_baselines,
         league_outcome_counts=league_outcome_counts,
+        multiclass_calibration=multiclass_calibration,
     )
     base_1x2 = (res["p1"], res["px"], res["p2"])
     context_result = apply_match_intelligence(base_1x2, match_context)
     res["base_probabilities"] = base_1x2
     res["context_adjustment"] = context_result
     res["p1"], res["px"], res["p2"] = context_result["probabilities"]
+    if res.get("calibration_applied"):
+        st.caption(
+            "1X2 probabilities include a league-specific calibration fitted on "
+            f"{res.get('calibration_training_examples', 0)} earlier out-of-sample forecasts. "
+            "No results from the selected date or later are used."
+        )
+    else:
+        st.caption(
+            "Historical probability calibration is not yet available for this league "
+            "(insufficient earlier out-of-sample forecasts); raw model probabilities are shown."
+        )
     if context_result["home_away_logit_shift"] != 0 or context_result["manager_uncertainty_applied"] or context_result["xg_context_used"]:
         res["breakdown"].append({
             "Factor": "Verified match-context adjustment",
@@ -2745,7 +2951,7 @@ tab_weights, tab_table, tab_h2h, tab_export = st.tabs([
 with tab_weights:
     st.dataframe(res["breakdown"], use_container_width=True, hide_index=True)
     st.markdown("#### Walk-forward historical model backtest")
-    st.caption("Leakage-controlled historical reconstruction: every fixture is predicted before same-day results are added. The Dixon–Coles low-score draw estimate now informs the match-specific draw prior used by the performance factors; the league-outcome shrinkage is capped at 10%. This remains a historical proxy, not an exact replay of live manual inputs, confirmed lineups, xG entries, or user-customized weights.")
+    st.caption("Leakage-controlled historical reconstruction: every fixture is predicted before same-day results are added. A league-specific one-vs-rest calibration layer is fitted only on earlier out-of-sample forecasts. Raw and calibrated metrics are both reported. This remains a historical proxy, not an exact replay of live manual inputs, confirmed lineups, xG entries, or user-customized weights.")
     full_bt_scope = st.checkbox("Include all available leagues in full-model backtest", value=False, key="full_model_bt_all_leagues")
     full_bt_pool = load_global_historical_pool() if full_bt_scope else league_rows
     full_bt = walk_forward_full_model_backtest(full_bt_pool)
@@ -2755,6 +2961,11 @@ with tab_weights:
         fc2.metric("Full-model 1X2 accuracy", f"{full_bt['accuracy']:.1f}%")
         fc3.metric("Multiclass Brier", f"{full_bt['brier']:.4f}")
         fc4.metric("Log loss", f"{full_bt['log_loss']:.4f}")
+        st.caption(
+            f"Raw (uncalibrated) base-model scores: accuracy {full_bt['raw_accuracy']:.1f}%, "
+            f"Brier {full_bt['raw_brier']:.4f}, log loss {full_bt['raw_log_loss']:.4f}. "
+            "Calibrated scores use only earlier out-of-sample predictions."
+        )
         st.markdown("#### Draw-pick diagnostics")
         dp1, dp2, dp3, dp4 = st.columns(4)
         dp1.metric("Predicted as draw", full_bt["draw_predicted_count"])
@@ -2763,7 +2974,7 @@ with tab_weights:
         dp4.metric("Draw recall", f"{full_bt['draw_prediction_recall']:.1f}%")
         st.caption("These counts measure how often Draw was the model's single most-likely 1X2 outcome. They are distinct from the draw-probability calibration test below.")
         if full_bt["draw_predicted_count"] == 0:
-            st.error("Draw-model diagnostic failed: the walk-forward model did not select Draw as the most-likely outcome in any evaluated fixture. Treat the model as unvalidated for 1X2 selection; do not rely on the draw-watch label alone.")
+            st.error("No Draw selections occurred in this walk-forward sample. This is a serious class-selection warning, but not by itself proof that every draw probability is wrong. Review Draw recall and the calibrated multiclass Brier/log loss before relying on 1X2 picks.")
         st.markdown("#### Baseline comparison")
         bl1, bl2, bl3 = st.columns(3)
         bl1.metric("Hindsight majority-class reference", f"{full_bt['majority_baseline_accuracy']:.1f}%", full_bt['majority_baseline_label'])
@@ -2804,8 +3015,8 @@ with tab_weights:
     else:
         st.info("Not enough dated historical matches for a meaningful walk-forward Elo backtest.")
 
-    st.markdown("#### Draw probability backtest and calibration")
-    st.caption("Predictions are generated using only matches dated earlier than each fixture. Same-day results are withheld until all same-day predictions are made. Bookmaker odds are not used.")
+    st.markdown("#### Raw Dixon–Coles draw-probability diagnostic")
+    st.caption("This is the standalone, uncalibrated Dixon–Coles draw component, not the final calibrated 1X2 draw probability. Predictions use only matches dated earlier than each fixture; same-day results are withheld. For final 1X2 evaluation, use the full-model raw-versus-calibrated Brier score and log loss above. Bookmaker odds are not used.")
     all_leagues_scope = st.checkbox("Include all available leagues (may take longer)", value=False, key="draw_bt_all_leagues")
     draw_bt_pool = load_global_historical_pool() if all_leagues_scope else league_rows
     draw_bt = walk_forward_draw_backtest(draw_bt_pool)
