@@ -42,6 +42,7 @@ ESPN_BASE = "https://site.api.espn.com/apis/site/v2/sports/soccer"
 FDUK_BASE = "https://www.football-data.co.uk"
 MACKOLIK_LIVE_DATA = "https://goapi.mackolik.com/livedata"
 MACKOLIK_MATCH_URL = "https://arsiv.mackolik.com/Match/Default.aspx?id={}"
+ODDSTAKE_TIPS_URL = "https://oddstake.com/tips/"
 SOFASCORE_BASE = "https://www.sofascore.com/api/v1"
 
 ALL_SEASONS = ["2627", "2526", "2425", "2324", "2223", "2122", "2021", "1920", "1819", "1718"]
@@ -582,10 +583,118 @@ def fetch_mackolik_odds(date_iso: str, pairs: tuple) -> dict:
     return odds_map
 
 
+def _strip_tags(fragment: str) -> str:
+    txt = re.sub(r"<script[\s\S]*?</script>|<style[\s\S]*?</style>", " ", fragment, flags=re.I)
+    txt = re.sub(r"<[^>]+>", " ", txt)
+    txt = txt.replace("&nbsp;", " ").replace("&amp;", "&").replace("&#39;", "'").replace("&quot;", '"')
+    return re.sub(r"\s+", " ", txt).strip()
+
+
+def _split_match_pair(text: str) -> tuple[str, str] | None:
+    for sep in (" vs ", " vs. ", " - ", " – ", " — "):
+        if sep in text:
+            left, right = text.split(sep, 1)
+            left, right = left.strip(" .:-"), right.strip(" .:-")
+            if left and right and len(left) <= 60 and len(right) <= 60:
+                return left, right
+    return None
+
+
+@st.cache_data(ttl=900, show_spinner=False)
+def fetch_oddstake_tips(date_iso: str) -> dict:
+    """Fetch https://oddstake.com/tips/ as primary odds/tip source.
+
+    Extracts complete 1/X/2 (and optional U/O 2.5) odds ONLY when all three
+    outcomes are explicitly present. Never fabricates missing 1/X/2 outcomes
+    from a single recommended tip price; single tips are stored separately
+    under 'tip_label' / 'tip_odds' for display.
+    """
+    out: dict[tuple[str, str], dict] = {}
+    urls = (f"{ODDSTAKE_TIPS_URL}?date={date_iso}", ODDSTAKE_TIPS_URL)
+    for url in urls:
+        try:
+            html = fetch_url_content(url, timeout=6)
+        except Exception:
+            continue
+        if not html or len(html) <= 200:
+            continue
+
+        # Header-aware HTML table parsing
+        for table in re.findall(r"<table[^>]*>([\s\S]*?)</table>", html, flags=re.I):
+            trs = re.findall(r"<tr[^>]*>([\s\S]*?)</tr>", table, flags=re.I)
+            if len(trs) < 2:
+                continue
+            header_cells = [_strip_tags(c).lower() for c in re.findall(r"<t[hd][^>]*>([\s\S]*?)</t[hd]>", trs[0], flags=re.I)]
+            col_1 = next((i for i, h in enumerate(header_cells) if h in ("1", "1 (home)", "ms1")), None)
+            col_x = next((i for i, h in enumerate(header_cells) if h in ("x", "x (draw)", "ms0", "0")), None)
+            col_2 = next((i for i, h in enumerate(header_cells) if h in ("2", "2 (away)", "ms2")), None)
+            if col_1 is None:
+                col_1 = next((i for i, h in enumerate(header_cells) if h == "home"), None)
+            if col_x is None:
+                col_x = next((i for i, h in enumerate(header_cells) if h == "draw"), None)
+            if col_2 is None:
+                col_2 = next((i for i, h in enumerate(header_cells) if h == "away"), None)
+            col_u = next((i for i, h in enumerate(header_cells) if "under 2.5" in h or "u2.5" in h or "u 2.5" in h), None)
+            col_o = next((i for i, h in enumerate(header_cells) if "over 2.5" in h or "o2.5" in h or "o 2.5" in h), None)
+            col_tip = next((i for i, h in enumerate(header_cells) if "tip" in h or "pick" in h or "prediction" in h), None)
+            col_odd = next((i for i, h in enumerate(header_cells) if h in ("odd", "odds", "price")), None)
+            col_match = next((i for i, h in enumerate(header_cells) if "match" in h or "fixture" in h or "game" in h), None)
+            col_home = next((i for i, h in enumerate(header_cells) if h in ("home", "home team") and i != col_1), None)
+            col_away = next((i for i, h in enumerate(header_cells) if h in ("away", "away team") and i != col_2), None)
+
+            for tr in trs[1:]:
+                cells = [_strip_tags(c) for c in re.findall(r"<td[^>]*>([\s\S]*?)</td>", tr, flags=re.I)]
+                if len(cells) < 2:
+                    continue
+                pair = None
+                if col_home is not None and col_away is not None and max(col_home, col_away) < len(cells):
+                    pair = (cells[col_home], cells[col_away])
+                elif col_match is not None and col_match < len(cells):
+                    pair = _split_match_pair(cells[col_match])
+                else:
+                    for cell in cells:
+                        pair = _split_match_pair(cell)
+                        if pair:
+                            break
+                if not pair:
+                    continue
+                home, away = pair
+                key = (norm_name(home), norm_name(away))
+                if not key[0] or not key[1]:
+                    continue
+
+                entry = {
+                    "home": home, "away": away,
+                    "ms1": None, "ms0": None, "ms2": None,
+                    "u25": None, "o25": None,
+                    "tip_label": None, "tip_odds": None,
+                    "provider": "Oddstake",
+                }
+                if col_1 is not None and col_x is not None and col_2 is not None and max(col_1, col_x, col_2) < len(cells):
+                    p1, px, p2 = parse_price(cells[col_1]), parse_price(cells[col_x]), parse_price(cells[col_2])
+                    if p1 and px and p2:
+                        entry["ms1"], entry["ms0"], entry["ms2"] = p1, px, p2
+                if col_u is not None and col_u < len(cells):
+                    entry["u25"] = parse_price(cells[col_u])
+                if col_o is not None and col_o < len(cells):
+                    entry["o25"] = parse_price(cells[col_o])
+                if col_tip is not None and col_tip < len(cells) and cells[col_tip]:
+                    entry["tip_label"] = cells[col_tip]
+                if col_odd is not None and col_odd < len(cells):
+                    entry["tip_odds"] = parse_price(cells[col_odd])
+
+                if (entry["ms1"] and entry["ms0"] and entry["ms2"]) or entry["u25"] or entry["o25"] or entry["tip_label"]:
+                    out[key] = entry
+        if out:
+            break
+    return out
+
+
 @st.cache_data(ttl=900, show_spinner=False)
 def fetch_fixtures_for_league(league_name: str, date_yyyymmdd: str, date_iso: str) -> list[dict]:
     slug, _, _ = LEAGUES[league_name]
     sofa_events = fetch_sofascore_events(date_iso)
+    oddstake_map = fetch_oddstake_tips(date_iso)
     by_pair: dict[tuple, dict] = {}
     try:
         data = json.loads(fetch_url_content(f"{ESPN_BASE}/{slug}/scoreboard?dates={date_yyyymmdd}", timeout=5))
@@ -648,25 +757,48 @@ def fetch_fixtures_for_league(league_name: str, date_yyyymmdd: str, date_iso: st
             item["completed"] = True
             item["home_score"] = sofa["home_score"]
             item["away_score"] = sofa["away_score"]
-        odds = item.get("odds")
+        # Priority: 1. Oddstake (primary), 2. ESPN, 3. SofaScore, 4. Mackolik
+        os_key = next((k for k in oddstake_map if teams_equal(k[0], home) and teams_equal(k[1], away)), None)
+        os_entry = oddstake_map[os_key] if os_key else None
+        odds = None
+        if os_entry and os_entry.get("ms1") and os_entry.get("ms0") and os_entry.get("ms2"):
+            odds = {
+                "ms1": os_entry["ms1"], "ms0": os_entry["ms0"], "ms2": os_entry["ms2"],
+                "u25": os_entry.get("u25"), "o25": os_entry.get("o25"),
+                "provider": "Oddstake",
+            }
+        if not odds:
+            odds = item.get("odds")
         if not odds and sofa and sofa.get("id"):
             odds = _sofascore_odds_for_event(sofa["id"])
         if not odds:
             mk = next((k for k in fallback if teams_equal(k[0], home) and teams_equal(k[1], away)), None)
             if mk:
                 odds = fallback[mk]
+        # Fill missing O/U 2.5 from Oddstake if Oddstake supplied it separately
+        if odds and os_entry:
+            if not odds.get("u25") and os_entry.get("u25"):
+                odds["u25"] = os_entry["u25"]
+            if not odds.get("o25") and os_entry.get("o25"):
+                odds["o25"] = os_entry["o25"]
         if odds:
             ms1, ms0, ms2, u25, o25 = odds["ms1"], odds["ms0"], odds["ms2"], odds.get("u25"), odds.get("o25")
             has_live, src = True, odds.get("provider", "Live odds")
         else:
-            ms1 = ms0 = ms2 = u25 = o25 = None
+            ms1 = ms0 = ms2 = None
+            u25 = os_entry.get("u25") if os_entry else None
+            o25 = os_entry.get("o25") if os_entry else None
             has_live, src = False, "Manual / unavailable"
         ft_label = f" • FT {item['home_score']}-{item['away_score']}" if item.get("completed") and item.get("home_score") is not None and item.get("away_score") is not None else ""
         odds_label = f" • 1:{ms1:.2f} | X:{ms0:.2f} | 2:{ms2:.2f}" if has_live else " • odds unavailable"
+        tip_str = ""
+        if os_entry and os_entry.get("tip_label"):
+            tip_str = f"{os_entry['tip_label']}" + (f" @ {os_entry['tip_odds']:.2f}" if os_entry.get("tip_odds") else "")
         fixtures.append({
             "home": home, "away": away, "kickoff": item["kickoff"],
             "ms1": ms1, "ms0": ms0, "ms2": ms2, "u25": u25, "o25": o25,
             "has_live": has_live, "has_live_ou": bool(u25 and o25), "odds_source": src,
+            "oddstake_tip": tip_str or None,
             "completed": bool(item.get("completed")) and item.get("home_score") is not None and item.get("away_score") is not None,
             "home_score": item.get("home_score"), "away_score": item.get("away_score"),
             "label": f"{home} vs {away} ({item['kickoff']}{ft_label}{odds_label})",
@@ -707,8 +839,13 @@ def filter_historical_matches(
 ) -> list[dict]:
     if not pool:
         return []
-    t_role = fav_role(target["ms1"], target["ms2"])
-    t_1x2 = fair_probs_1x2(target["ms1"], target["ms0"], target["ms2"])
+    has_target_1x2 = (
+        target.get("ms1") is not None
+        and target.get("ms0") is not None
+        and target.get("ms2") is not None
+    )
+    t_role = fav_role(target["ms1"], target["ms2"]) if has_target_1x2 else None
+    t_1x2 = fair_probs_1x2(target["ms1"], target["ms0"], target["ms2"]) if has_target_1x2 else None
     t_ov = fair_prob_over(target.get("u25"), target.get("o25")) if use_ou_dist else None
 
     candidates = []
@@ -745,20 +882,27 @@ def filter_historical_matches(
             if not ok:
                 continue
 
-        if match_role and mode not in ("Head-to-Head Only", "Custom Min-Max Odds Box"):
+        if has_target_1x2 and match_role and mode not in ("Head-to-Head Only", "Custom Min-Max Odds Box"):
             if fav_role(r["ms1"], r["ms2"]) != t_role:
                 continue
 
-        r_1x2 = fair_probs_1x2(r["ms1"], r["ms0"], r["ms2"])
-        d_1x2 = sum((a - b) ** 2 for a, b in zip(r_1x2, t_1x2)) / 3.0
-        if t_ov is not None:
-            r_ov = fair_prob_over(r.get("u25"), r.get("o25"))
-            if r_ov is not None:
-                dist = math.sqrt(0.70 * d_1x2 + 0.30 * ((r_ov - t_ov) ** 2))
+        if has_target_1x2 and t_1x2 is not None:
+            r_1x2 = fair_probs_1x2(r["ms1"], r["ms0"], r["ms2"])
+            d_1x2 = sum((a - b) ** 2 for a, b in zip(r_1x2, t_1x2)) / 3.0
+            if t_ov is not None:
+                r_ov = fair_prob_over(r.get("u25"), r.get("o25"))
+                if r_ov is not None:
+                    dist = math.sqrt(0.70 * d_1x2 + 0.30 * ((r_ov - t_ov) ** 2))
+                else:
+                    dist = math.sqrt(d_1x2) + 0.08
             else:
-                dist = math.sqrt(d_1x2) + 0.08
+                dist = math.sqrt(d_1x2)
+        elif t_ov is not None:
+            r_ov = fair_prob_over(r.get("u25"), r.get("o25"))
+            dist = abs(r_ov - t_ov) if r_ov is not None else 1.0
         else:
-            dist = math.sqrt(d_1x2)
+            # No odds entered: sort strictly most-recent first with zero fake-odds bias
+            dist = 0.0
         candidates.append((dist, r))
 
     candidates.sort(key=lambda item: (item[0], -item[1]["date"].toordinal()))
@@ -919,9 +1063,9 @@ def build_display_df(matched: list[dict], target: dict) -> pd.DataFrame:
         "Home": target["home"],
         "Away": target["away"],
         "League": target["league"],
-        "1": round(target["ms1"], 2),
-        "X": round(target["ms0"], 2),
-        "2": round(target["ms2"], 2),
+        "1": round(target["ms1"], 2) if target.get("ms1") is not None else "—",
+        "X": round(target["ms0"], 2) if target.get("ms0") is not None else "—",
+        "2": round(target["ms2"], 2) if target.get("ms2") is not None else "—",
         "U 2.5": round(target["u25"], 2) if target.get("u25") is not None else "—",
         "O 2.5": round(target["o25"], 2) if target.get("o25") is not None else "—",
         "HT": "—",
@@ -1334,27 +1478,24 @@ with st.container(border=True):
         d2 = float(selected_fx["ms2"])
         st.success(f"Live 1X2 odds loaded from **{selected_fx.get('odds_source', 'provider')}**.")
     else:
-        # Neutral placeholder derived strictly from selected league's prior 1X2 rates (zero hardcoded match bias)
-        d1 = round(max(1.05, min(20.0, 1.0 / max(lg_1x2[0] * 1.05, 0.05))), 2)
-        dx = round(max(1.50, min(20.0, 1.0 / max(lg_1x2[1] * 1.05, 0.05))), 2)
-        d2 = round(max(1.05, min(20.0, 1.0 / max(lg_1x2[2] * 1.05, 0.05))), 2)
-        st.warning("No live 1X2 odds available for this fixture — initialized from the league's historical average rates. Enter real match odds manually for accurate matching.")
+        # Leave completely blank (None) when no live odds exist — zero synthetic/fixed odds bias!
+        d1 = dx = d2 = None
+        st.info("No live 1X2 odds available — boxes are intentionally blank. Enter real match odds manually, or leave blank to compare the most recent matching games without odds bias.")
 
     if has_live_ou:
         du = float(selected_fx["u25"])
         do = float(selected_fx["o25"])
     else:
-        # Leave blank (None) when provider didn't supply O/U 2.5 odds so no fake 1.85/1.95 biases the filter
-        du = None
-        do = None
-        st.caption("No live O/U 2.5 odds supplied — leave blank to match on 1X2 odds only, or enter real U/O 2.5 odds manually.")
+        du = do = None
+        st.caption("No live O/U 2.5 odds supplied — leave blank to omit O/U filtering, or enter real U/O 2.5 odds manually.")
+    if selected_fx and selected_fx.get("oddstake_tip"):
+        st.info(f"Oddstake tip signal (reference only, does not invent missing 1X2 odds): **{selected_fx['oddstake_tip']}**")
 
-    # Dynamic key per fixture prevents Streamlit from carrying sticky odds across different matches
     fx_key = f"{selected_league}|{date_iso}|{norm_name(home_team)}|{norm_name(away_team)}|{1 if has_live_1x2 else 0}|{1 if has_live_ou else 0}"
     oc1, oc2, oc3, oc4, oc5 = st.columns(5)
-    ms1 = oc1.number_input("1", min_value=1.01, value=d1, step=0.05, key=f"in_1_{fx_key}")
-    ms0 = oc2.number_input("X", min_value=1.01, value=dx, step=0.05, key=f"in_x_{fx_key}")
-    ms2 = oc3.number_input("2", min_value=1.01, value=d2, step=0.05, key=f"in_2_{fx_key}")
+    ms1 = oc1.number_input("1 (optional)", min_value=1.01, value=d1, step=0.05, key=f"in_1_{fx_key}")
+    ms0 = oc2.number_input("X (optional)", min_value=1.01, value=dx, step=0.05, key=f"in_x_{fx_key}")
+    ms2 = oc3.number_input("2 (optional)", min_value=1.01, value=d2, step=0.05, key=f"in_2_{fx_key}")
     u25 = oc4.number_input("2.5 UNDER (optional)", min_value=1.01, value=du, step=0.05, key=f"in_u25_{fx_key}")
     o25 = oc5.number_input("2.5 OVER (optional)", min_value=1.01, value=do, step=0.05, key=f"in_o25_{fx_key}")
 
@@ -1362,16 +1503,19 @@ with st.container(border=True):
     if filter_mode == "Custom Min-Max Odds Box":
         with st.expander("Exact Min–Max Odds Box (Excel-style)", expanded=True):
             b1, b2, b3, b4, b5 = st.columns(5)
-            u_lo = max(1.01, round(u25 - 0.40, 2)) if u25 is not None else None
-            u_hi = round(u25 + 0.40, 2) if u25 is not None else None
-            o_lo = max(1.01, round(o25 - 0.40, 2)) if o25 is not None else None
-            o_hi = round(o25 + 0.40, 2) if o25 is not None else None
+            def _pair(col, lbl, val, spread, max_v, kprefix):
+                lo_d = max(1.01, round(val - spread, 2)) if val is not None else None
+                hi_d = round(val + spread, 2) if val is not None else None
+                return (
+                    col.number_input(f"{lbl} min", 1.01, max_v, lo_d, 0.05, key=f"{kprefix}l_{fx_key}"),
+                    col.number_input(f"{lbl} max", 1.01, max_v, hi_d, 0.05, key=f"{kprefix}h_{fx_key}"),
+                )
             bounds = {
-                "ms1": (b1.number_input("1 min", 1.01, 50.0, max(1.01, round(ms1 - 0.50, 2)), 0.05, key=f"b1l_{fx_key}"), b1.number_input("1 max", 1.01, 50.0, round(ms1 + 0.50, 2), 0.05, key=f"b1h_{fx_key}")),
-                "ms0": (b2.number_input("X min", 1.01, 50.0, max(1.01, round(ms0 - 0.40, 2)), 0.05, key=f"bxl_{fx_key}"), b2.number_input("X max", 1.01, 50.0, round(ms0 + 0.40, 2), 0.05, key=f"bxh_{fx_key}")),
-                "ms2": (b3.number_input("2 min", 1.01, 50.0, max(1.01, round(ms2 - 0.50, 2)), 0.05, key=f"b2l_{fx_key}"), b3.number_input("2 max", 1.01, 50.0, round(ms2 + 0.50, 2), 0.05, key=f"b2h_{fx_key}")),
-                "u25": (b4.number_input("U2.5 min", 1.01, 20.0, u_lo, 0.05, key=f"bul_{fx_key}"), b4.number_input("U2.5 max", 1.01, 20.0, u_hi, 0.05, key=f"buh_{fx_key}")),
-                "o25": (b5.number_input("O2.5 min", 1.01, 20.0, o_lo, 0.05, key=f"bol_{fx_key}"), b5.number_input("O2.5 max", 1.01, 20.0, o_hi, 0.05, key=f"boh_{fx_key}")),
+                "ms1": _pair(b1, "1", ms1, 0.50, 50.0, "b1"),
+                "ms0": _pair(b2, "X", ms0, 0.40, 50.0, "bx"),
+                "ms2": _pair(b3, "2", ms2, 0.50, 50.0, "b2"),
+                "u25": _pair(b4, "U2.5", u25, 0.40, 20.0, "bu"),
+                "o25": _pair(b5, "O2.5", o25, 0.40, 20.0, "bo"),
             }
 
 target = {
@@ -1392,19 +1536,21 @@ matched = filter_historical_matches(
     same_venue_h2h=same_venue_h2h,
     bounds=bounds,
 )
+target_odds_triple = (ms1, ms0, ms2) if (ms1 is not None and ms0 is not None and ms2 is not None) else None
 summary = summarize_sample(
     matched,
     signal_threshold=signal_thresh,
     league_1x2=lg_1x2,
-    target_odds=(ms1, ms0, ms2),
+    target_odds=target_odds_triple,
 )
 display_df = build_display_df(matched, target)
 
 lg_o25_avg = round(sum(1 for r in prior_pool if r["o25_hit"]) / len(prior_pool) * 100.0, 1) if prior_pool else None
+role_disp = fav_role(ms1, ms2).replace("_", " ").title() if (ms1 is not None and ms2 is not None) else "Not specified (no odds entered)"
 
 st.caption(
     f"Pool: **{len(prior_pool)}** completed matches in **{selected_league}** dated before `{date_iso}` · "
-    f"Active filter: **{filter_mode}** · Role: **`{fav_role(ms1, ms2).replace('_', ' ').title()}`**"
+    f"Active filter: **{filter_mode}** · Role: **`{role_disp}`**"
 )
 if 0 < len(matched) < sample_n and filter_mode != "Custom Min-Max Odds Box":
     st.warning(f"Only **{len(matched)}** matching games found (requested {sample_n}). Not padded with unrelated teams or leagues.")
