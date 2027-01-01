@@ -489,6 +489,88 @@ def recent_h2h_matches(
     return result[-int(limit):] if limit is not None and int(limit) > 0 else result
 
 
+
+def parse_h2h_csv(text: str, default_league: str = "H2H upload") -> List[dict]:
+    """Parse a compact H2H CSV with date, home, away and full-time score columns."""
+    if not text:
+        return []
+    out: List[dict] = []
+    for row in csv.DictReader(io.StringIO(text)):
+        low = {str(k).strip().casefold(): v for k, v in row.items() if k is not None}
+        dt = low.get("date") or low.get("match date")
+        home = low.get("home") or low.get("hometeam") or low.get("home team")
+        away = low.get("away") or low.get("awayteam") or low.get("away team")
+        score = low.get("ft") or low.get("score") or low.get("full time") or low.get("ftr score")
+        parsed = parse_match_date(dt)
+        score_text = str(score or "").strip()
+        if not parsed or not home or not away or not re.fullmatch(r"\s*\d+\s*[-:]\s*\d+\s*", score_text):
+            continue
+        hg, ag = [int(x) for x in re.split(r"\s*[-:]\s*", score_text)]
+        if teams_equal(home, away):
+            continue
+        out.append({
+            "date": parsed.isoformat(),
+            "league": str(low.get("league") or default_league),
+            "home": str(home).strip(),
+            "away": str(away).strip(),
+            "ft": f"{hg}-{ag}",
+            "source": "uploaded H2H",
+        })
+    return merge_h2h_history(out)
+
+
+def apply_h2h_adjustment(
+    base_probs: Sequence[float],
+    h2h_rows: Iterable[dict],
+    home_team: str,
+    away_team: str,
+    as_of_date: date,
+    half_life_days: float = 730.0,
+    prior_strength: float = 30.0,
+    max_blend: float = 0.10,
+) -> Tuple[Tuple[float, float, float], dict]:
+    """Small, recency-weighted H2H update, shrunk strongly toward the base model.
+
+    Only matches before as_of_date are eligible. H2H is not treated as an
+    independent full-strength model; the effective sample size controls its
+    maximum contribution to avoid overreacting to a handful of meetings.
+    """
+    base = normalize_probs(base_probs)
+    cutoff = parse_match_date(as_of_date)
+    weighted = [0.0, 0.0, 0.0]
+    weights: List[float] = []
+    used = 0
+    for row in h2h_rows or []:
+        d = parse_match_date(row.get("date"))
+        if d is None or cutoff is None or d >= cutoff:
+            continue
+        direct = teams_equal(home_team, row.get("home", "")) and teams_equal(away_team, row.get("away", ""))
+        reverse = teams_equal(away_team, row.get("home", "")) and teams_equal(home_team, row.get("away", ""))
+        if not (direct or reverse):
+            continue
+        score = re.fullmatch(r"\s*(\d+)\s*-\s*(\d+)\s*", str(row.get("ft", "")))
+        if not score:
+            continue
+        hg, ag = int(score.group(1)), int(score.group(2))
+        if reverse:
+            hg, ag = ag, hg
+        outcome = 0 if hg > ag else (1 if hg == ag else 2)
+        age = max(0, (cutoff - d).days)
+        w = math.exp(-math.log(2.0) * age / max(1.0, half_life_days))
+        weighted[outcome] += w
+        weights.append(w)
+        used += 1
+    eff_n = sum(weights)
+    if eff_n <= 0:
+        return base, {"matches": 0, "effective_n": 0.0, "blend": 0.0, "h2h_probs": None}
+    h2h_p = normalize_probs(weighted)
+    blend = min(max_blend, eff_n / (eff_n + max(1.0, prior_strength)) * max_blend)
+    adjusted = normalize_probs(tuple((1.0 - blend) * base[i] + blend * h2h_p[i] for i in range(3)))
+    return adjusted, {
+        "matches": used, "effective_n": round(eff_n, 2), "blend": round(blend, 4),
+        "h2h_probs": h2h_p,
+    }
+
 def optional_float(value) -> Optional[float]:
     try:
         if value is None or not str(value).strip():
@@ -5133,8 +5215,8 @@ with st.sidebar:
     prior_w = st.slider("League outcome prior weight", 0.0, 0.30, float(DEFAULT_MODEL_CONFIG["ensemble_prior_weight"]), 0.01)
     apply_live_cal = st.checkbox(
         "Apply prequential calibration to live match",
-        value=False,
-        help="Runs cached chronological calibration on prior league matches (~2–5s per league). Leave off for instant UI browsing.",
+        value=True,
+        help="Applies cached chronological calibration when enough strictly prior matches are available; disable only for raw-model comparisons.",
     )
 
     st.divider()
@@ -5148,8 +5230,9 @@ with st.sidebar:
     st.divider()
     st.header("📂 Local CSV Import")
     st.caption("Optionally upload a Football-Data.co.uk style CSV (columns: Date, HomeTeam, AwayTeam, FTHG, FTAG, optional odds/shots) to augment or replace live downloads.")
-    uploaded_csv = st.file_uploader("Upload Historical CSV", type=["csv"], key="custom_csv_upload")
-    use_uploaded_only = st.checkbox("Use uploaded CSV instead of web download", value=False)
+    uploaded_csv = st.file_uploader("Upload League Historical CSV", type=["csv"], key="custom_csv_upload")
+    h2h_uploaded_csv = st.file_uploader("Upload separate H2H CSV (date, league, home, ft, away)", type=["csv"], key="custom_h2h_upload")
+    use_uploaded_only = st.checkbox("Use uploaded league CSV instead of web download", value=False)
 
 # ---------------------------------------------------------------------------
 # Date, League & Fixture Selection
@@ -5188,7 +5271,15 @@ with st.container(border=True):
     uploaded_rows = []
     if uploaded_csv is not None:
         uploaded_rows = _cached_parse_uploaded_csv(uploaded_csv.getvalue(), selected_league)
-        st.info(f"Parsed **{len(uploaded_rows)}** valid match rows from `{uploaded_csv.name}`.")
+        st.info(f"Parsed **{len(uploaded_rows)}** valid league match rows from `{uploaded_csv.name}`.")
+
+    h2h_uploaded_rows = []
+    if h2h_uploaded_csv is not None:
+        try:
+            h2h_uploaded_rows = parse_h2h_csv(h2h_uploaded_csv.getvalue().decode("utf-8-sig", errors="replace"), selected_league)
+            st.info(f"Parsed **{len(h2h_uploaded_rows)}** valid H2H rows from `{h2h_uploaded_csv.name}`. These are excluded from league-strength training.")
+        except Exception as exc:
+            st.warning(f"Could not parse H2H upload: {exc}")
 
     failed_seasons = []
     if use_uploaded_only and uploaded_rows:
@@ -5312,7 +5403,7 @@ raw_probs = ensemble["raw_probs"]
 
 cal_obj = None
 cal_applied = False
-if apply_live_cal and calibration_choice != "none" and len(dated_prior_rows) >= 200:
+if apply_live_cal and calibration_choice != "none" and len(dated_prior_rows) >= DEFAULT_MODEL_CONFIG["calibration_min_samples"]:
     model_id_for_cal = {
         "bias_temperature": "M6_ensemble_bias_cal",
         "temperature": "M5_ensemble_temp_cal",
@@ -5337,9 +5428,15 @@ if apply_live_cal and calibration_choice != "none" and len(dated_prior_rows) >= 
 
 calibrated_probs = apply_calibrator(raw_probs, cal_obj) if cal_applied else raw_probs
 
+# H2H is a separate, strictly pre-match feature with strong shrinkage.
+h2h_all_rows = merge_h2h_history(league_rows, h2h_uploaded_rows)
+h2h_adjusted_probs, h2h_info = apply_h2h_adjustment(
+    calibrated_probs, h2h_all_rows, home_team, away_team, selected_date
+)
+
 # Odds inputs (strictly for market comparison & similar-odds goal table; NEVER 1X2 model inputs)
 exp_total_goals = dc_res["lambda_home"] + dc_res["lambda_away"]
-est_prices = estimate_odds_from_probs(calibrated_probs, exp_goals=exp_total_goals)
+est_prices = estimate_odds_from_probs(h2h_adjusted_probs, exp_goals=exp_total_goals)
 if selected_fx and selected_fx.get("has_live"):
     def_1, def_x, def_2 = selected_fx["ms1"], selected_fx["ms0"], selected_fx["ms2"]
     def_u25 = selected_fx.get("u25") or est_prices[3]
@@ -5348,7 +5445,7 @@ else:
     def_1, def_x, def_2, def_u25, def_o25 = est_prices
 
 with st.container(border=True):
-    st.caption("Odds below are for **market disagreement comparison & similar-odds goal summaries only** — they NEVER feed into 1X2 probabilities.")
+    st.caption("Odds below are used for market comparison and similar-odds summaries only; they do not enter the 1X2 model probabilities.")
     oc1, oc2, oc3, oc4, oc5 = st.columns(5)
     ms1 = oc1.number_input("1", min_value=1.01, value=float(def_1), step=0.05)
     ms0 = oc2.number_input("X", min_value=1.01, value=float(def_x), step=0.05)
@@ -5407,7 +5504,7 @@ match_context = {
 }
 
 ctx_result = apply_match_intelligence(
-    calibrated_probs,
+    h2h_adjusted_probs,
     match_context,
     league_prior_probs=league_priors["outcome_probs"],
 )
@@ -5466,7 +5563,7 @@ with st.container(border=True):
         cal_badge = (
             f"🟢 CALIBRATED (`{calibration_choice}`, n={cal_obj.get('n', 0)})"
             if cal_applied
-            else "🟡 RAW PROBABILITIES (calibration off — enable in sidebar to match M5/M6 backtest)"
+            else "🟡 RAW PROBABILITIES (insufficient calibration history or calibration disabled)"
         )
         st.caption(cal_badge)
         pc1, pc2, pc3 = st.columns(3)
@@ -5792,16 +5889,16 @@ with tab_sim:
     st.dataframe(display_rows, use_container_width=True, hide_index=True)
 
 with tab_h2h:
-    h2h_rows = recent_h2h_matches(league_rows, home_team, away_team, before_date=selected_date)
-    h2h_scope = "Selected-league history"
+    h2h_rows = recent_h2h_matches(h2h_all_rows, home_team, away_team, before_date=selected_date)
+    h2h_scope = "League history + uploaded H2H archive"
     if len(h2h_rows) < 5 and " - " in selected_league and not (use_uploaded_only and uploaded_rows):
         country = selected_league.split(" - ", 1)[0]
         ext = _cached_h2h_country(country)
         if ext:
-            h2h_rows = recent_h2h_matches(merge_h2h_history(league_rows, ext), home_team, away_team, before_date=selected_date)
+            h2h_rows = recent_h2h_matches(merge_h2h_history(h2h_all_rows, ext), home_team, away_team, before_date=selected_date)
             h2h_scope = f"{country} multi-division archive (up to 10 seasons)"
     h2h_rows = h2h_rows[-20:]
-    st.caption(f"Scope: {h2h_scope} (strictly before {selected_date:%d %b %Y}). Informational context only; excluded from double-counting inside 1X2.")
+    st.caption(f"Scope: {h2h_scope} (strictly before {selected_date:%d %b %Y}). H2H enters 1X2 only through a capped, recency-weighted adjustment shrunk toward the calibrated model.")
     if h2h_rows:
         cols = [c for c in ("date", "league", "home", "ft", "away") if any(c in r for r in h2h_rows)]
         st.dataframe([{c: r.get(c, "-") for c in cols} for r in reversed(h2h_rows)], use_container_width=True, hide_index=True)
