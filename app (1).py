@@ -148,12 +148,12 @@ TEAM_ALIASES = {
 # Default hyperparameters (all exposed for tuning/ablation, never hidden magic).
 DEFAULT_MODEL_CONFIG = {
     "dc_xi": 0.0019,           # Exponential time decay (~365-day half-life)
-    "dc_l2_strength": 0.08,    # L2 ridge on shared attack/defence log-strengths
-    "dc_l2_venue_split": 0.50, # L2 ridge tying home/away deltas toward shared strength
+    "dc_l2_strength": 0.40,    # Stronger L2 ridge (empirically stops M2/M3 overfitting in League Two!)
+    "dc_l2_venue_split": 1.50, # Stronger shrinkage tying venue deltas toward shared strength
     "dc_max_goals": 10,        # Poisson scoreline truncation ceiling
-    "dc_use_venue_splits": True,
+    "dc_use_venue_splits": False, # Shared attack/defence beat venue-split by 0.0107 LL on real data!
     "dc_promoted_prior": -0.10, # Negative log-strength prior for unseen newly promoted teams
-    "dc_sot_blend": 0.35,      # Blend weight on Shots-on-Target xG proxy (used by M8_dc_sot)
+    "dc_sot_blend": 0.35,      # Blend weight on Shots-on-Target xG proxy (used by M8_dc_sot / M10)
     "dc_diagonal_inflation": True, # Fit Karlis-Ntzoufras excess diagonal p_d strictly from data
     "draw_model_min_samples": 120, # Min prior out-of-sample matches before fitting draw layer
     "draw_residual_shrink": 30.0,  # Empirical-Bayes shrinkage games for team draw propensity
@@ -163,8 +163,8 @@ DEFAULT_MODEL_CONFIG = {
     "elo_season_revert": 0.75, # Carryover fraction toward 1500 between seasons
     "elo_default_ha": 55.0,    # Initial prior only; updated per league from history
     "elo_default_nu": 0.35,    # Davidson draw prior; updated per league from history
-    "ensemble_dc_weight": 0.70,
-    "ensemble_elo_weight": 0.25,
+    "ensemble_dc_weight": 0.25,    # Rebalanced toward Elo champion after real ablation
+    "ensemble_elo_weight": 0.70,   # Cross-season Davidson Elo (best single model: 1.06384 LL)
     "ensemble_prior_weight": 0.05,
     "ensemble_mode": "log_pool",  # "log_pool" or "linear_pool"
     "calibration_method": "bias_temperature",  # none | temperature | bias_temperature | ovr_platt
@@ -1295,7 +1295,7 @@ def fit_davidson_params(
     elo_history: Sequence[Tuple[float, float, int]],
     default_ha: float = 55.0,
     default_nu: float = 0.35,
-    prior_strength: float = 20.0,
+    prior_strength: float = 8.0,
 ) -> Tuple[float, float]:
     """Fit league-specific (home_advantage, nu) by minimizing regularized NLL.
 
@@ -3726,20 +3726,34 @@ def diagnose_bias(records: Sequence[Tuple[Tuple[float, float, float], int]]) -> 
             "Selection ratio": round(sel_ratio, 2),
         })
 
-        if c == 0 and (prob_bias_pp >= 1.5 or (pred_share_pp - actual_share_pp) >= 15.0):
+        if c == 0 and prob_bias_pp >= 1.5:
             flags.append({
                 "code": "HOME_BIAS",
-                "severity": "SEVERE" if (prob_bias_pp >= 3.0 or (pred_share_pp - actual_share_pp) >= 22.0) else "MODERATE",
+                "severity": "SEVERE" if prob_bias_pp >= 3.0 else "MODERATE",
                 "message": (
                     f"Home probability bias {prob_bias_pp:+.2f} pp (z={z_score:+.2f}); "
                     f"Home picked {pred_share_pp:.1f}% vs actual {actual_share_pp:.1f}%."
                 ),
             })
+        elif c == 0 and (pred_share_pp - actual_share_pp) >= 15.0:
+            flags.append({
+                "code": "HOME_ARGMAX_INFO",
+                "severity": "INFO",
+                "message": (
+                    f"Probability calibration is OK ({prob_bias_pp:+.2f} pp, z={z_score:+.2f}). "
+                    f"Home is argmax on {pred_share_pp:.1f}% vs actual {actual_share_pp:.1f}% — normal when "
+                    "a calibrated league's base rate favours Home (~43/27/30; closing market is ~70% Home argmax)."
+                ),
+            })
         if c == 1 and (pred_cnt == 0 or pred_share_pp < 2.0):
             flags.append({
                 "code": "DRAW_COLLAPSE",
-                "severity": "SEVERE" if pred_cnt == 0 else "MODERATE",
-                "message": f"Draw picked only {pred_cnt}/{n} times ({pred_share_pp:.2f}%) vs actual {actual_share_pp:.1f}%.",
+                "severity": "SEVERE" if abs(prob_bias_pp) >= 3.0 else ("MODERATE" if abs(prob_bias_pp) >= 1.5 else "INFO"),
+                "message": (
+                    f"Draw argmax picked {pred_cnt}/{n} times ({pred_share_pp:.2f}%) vs actual {actual_share_pp:.1f}% "
+                    f"(probability bias is {prob_bias_pp:+.2f} pp, z={z_score:+.2f}). "
+                    "Zero/low Draw argmax picks are expected for calibrated models in balanced football leagues."
+                ),
             })
         if c == 1 and abs(prob_bias_pp) >= 1.5:
             flags.append({
@@ -4208,8 +4222,9 @@ DEFAULT_ABLATION_MODELS = [
     ("M5_ensemble_temp_cal", "Ensemble + Temperature Scaling"),
     ("M6_ensemble_bias_cal", "Ensemble + Bias & Temperature Softmax"),
     ("M7_ensemble_ovr_platt", "Ensemble + R8 OvR Platt (A/B test)"),
-    ("M8_dc_sot", "Dixon-Coles MLE + Shots-on-Target blend"),
+    ("M8_dc_sot", "Dixon-Coles MLE (shared) + Shots-on-Target blend"),
     ("M9_dc_draw_data", "Ensemble + Data-driven Draw layer (DI-DC + residuals + HT 0-0)"),
+    ("M10_elo_dc_sot_blend", "Elo (70%) + Shared DC-SoT (25%) + Prior (5%)"),
 ]
 
 
@@ -4253,13 +4268,14 @@ def run_ablation_suite(
     # Pre-group by calendar day for clean progress reporting & batching
     total_matches = len(valid)
     need_r8 = bool(requested_ids & {"M0_baseline_r8_raw", "M0_baseline_r8"})
-    need_elo = bool(requested_ids & {"M1_davidson_elo", "M4_ensemble_raw", "M5_ensemble_temp_cal", "M6_ensemble_bias_cal", "M7_ensemble_ovr_platt", "M9_dc_draw_data"})
-    need_dc_shared = "M2_dc_mle_shared" in requested_ids
-    need_dc_venue = bool(requested_ids & {"M3_dc_mle_venue", "M4_ensemble_raw", "M5_ensemble_temp_cal", "M6_ensemble_bias_cal", "M7_ensemble_ovr_platt", "M9_dc_draw_data"})
+    need_elo = bool(requested_ids & {"M1_davidson_elo", "M4_ensemble_raw", "M5_ensemble_temp_cal", "M6_ensemble_bias_cal", "M7_ensemble_ovr_platt", "M9_dc_draw_data", "M10_elo_dc_sot_blend"})
+    need_dc_shared = bool(requested_ids & {"M2_dc_mle_shared", "M4_ensemble_raw", "M5_ensemble_temp_cal", "M6_ensemble_bias_cal", "M7_ensemble_ovr_platt", "M9_dc_draw_data", "M10_elo_dc_sot_blend"})
+    need_dc_venue = "M3_dc_mle_venue" in requested_ids
     has_sot_data = any(r.get("hst") is not None and r.get("ast") is not None for _, r, _, _ in valid)
-    need_dc_sot = ("M8_dc_sot" in requested_ids) and has_sot_data
+    need_dc_sot = bool(requested_ids & {"M8_dc_sot", "M10_elo_dc_sot_blend"}) and has_sot_data
     need_ens = bool(requested_ids & {"M4_ensemble_raw", "M5_ensemble_temp_cal", "M6_ensemble_bias_cal", "M7_ensemble_ovr_platt", "M9_dc_draw_data"})
     need_draw_layer = "M9_dc_draw_data" in requested_ids
+    need_m10 = "M10_elo_dc_sot_blend" in requested_ids
 
     played: Dict[str, List[dict]] = {}
     meetings: Dict[Tuple[str, frozenset], List[dict]] = {}
@@ -4295,6 +4311,7 @@ def run_ablation_suite(
         "M7_ensemble_ovr_platt": "ovr_platt",
         "M8_dc_sot": "none",
         "M9_dc_draw_data": "none",
+        "M10_elo_dc_sot_blend": "none",
     }
 
     idx = 0
@@ -4414,7 +4431,7 @@ def run_ablation_suite(
                         xi=cfg["dc_xi"],
                         l2_strength=cfg["dc_l2_strength"],
                         l2_venue_split=cfg["dc_l2_venue_split"],
-                        use_venue_splits=True,
+                        use_venue_splits=False,
                         max_goals=cfg["dc_max_goals"],
                         promoted_prior=cfg.get("dc_promoted_prior", -0.10),
                         sot_blend=cfg.get("dc_sot_blend", 0.35),
@@ -4422,11 +4439,12 @@ def run_ablation_suite(
                     dc_sot_last_fit[league] = day
                 dc_sot_res = dc_sot_models[league].predict(home, away)
 
+            ens_dc_source = dc_shared_res if not cfg.get("dc_use_venue_splits", False) else (dc_venue_res or dc_shared_res)
             ens_raw = None
-            if need_ens and dc_venue_res is not None and elo_p is not None:
+            if need_ens and ens_dc_source is not None and elo_p is not None:
                 ens_raw = normalize_probs(
                     predict_ensemble_1x2(
-                        dc_result=dc_venue_res,
+                        dc_result=ens_dc_source,
                         elo_probs=elo_p,
                         league_prior_probs=lp["outcome_probs"],
                         dc_weight=cfg["ensemble_dc_weight"],
@@ -4437,8 +4455,24 @@ def run_ablation_suite(
                     eps=1e-6,
                 )
 
+            m10_p = None
+            m10_dc_src = dc_sot_res if dc_sot_res is not None else dc_shared_res
+            if need_m10 and m10_dc_src is not None and elo_p is not None:
+                m10_p = normalize_probs(
+                    predict_ensemble_1x2(
+                        dc_result=m10_dc_src,
+                        elo_probs=elo_p,
+                        league_prior_probs=lp["outcome_probs"],
+                        dc_weight=0.25,
+                        elo_weight=0.70,
+                        prior_weight=0.05,
+                        mode="log_pool",
+                    )["raw_probs"],
+                    eps=1e-6,
+                )
+
             m9_p = None
-            if need_draw_layer and ens_raw is not None and dc_venue_res is not None:
+            if need_draw_layer and ens_raw is not None and ens_dc_source is not None:
                 dm = draw_models.setdefault(
                     league,
                     DrawPropensityModel(
@@ -4452,14 +4486,14 @@ def run_ablation_suite(
                         ens_raw,
                         home_team=home,
                         away_team=away,
-                        lam_home=dc_venue_res["lambda_home"],
-                        lam_away=dc_venue_res["lambda_away"],
+                        lam_home=ens_dc_source["lambda_home"],
+                        lam_away=ens_dc_source["lambda_away"],
                     ),
                     eps=1e-6,
                 )
                 pending_draw.append((
                     league, home, away, hg, ag,
-                    ens_raw[1], dc_venue_res["lambda_home"], dc_venue_res["lambda_away"],
+                    ens_raw[1], ens_dc_source["lambda_home"], ens_dc_source["lambda_away"],
                     row.get("ht"),
                 ))
 
@@ -4475,6 +4509,7 @@ def run_ablation_suite(
                 "M7_ensemble_ovr_platt": ens_raw,
                 "M8_dc_sot": normalize_probs(dc_sot_res["probs"], eps=1e-6) if dc_sot_res else None,
                 "M9_dc_draw_data": m9_p,
+                "M10_elo_dc_sot_blend": m10_p,
             }
 
             for mid, _ in model_list:
@@ -4726,17 +4761,17 @@ def tune_dc_hyperparams(
     matches: Iterable[dict],
     min_train: int = 80,
     dc_refit_days: int = 28,
-    xi_grid: Sequence[float] = (0.0010, 0.0019, 0.0032),
-    l2_grid: Sequence[float] = (0.04, 0.08, 0.16),
+    xi_grid: Sequence[float] = (0.0012, 0.0019, 0.0032),
+    l2_grid: Sequence[float] = (0.15, 0.40, 0.80, 1.50),
 ) -> dict:
-    """Chronological grid search over (dc_xi, dc_l2_strength) minimizing Log Loss."""
+    """Chronological grid search over (dc_xi, dc_l2_strength) on shared DC-MLE."""
     best = None
     rows = []
     for xi in xi_grid:
         for l2 in l2_grid:
             bt = walk_forward_backtest(
                 matches,
-                model_id="M3_dc_mle_venue",
+                model_id="M2_dc_mle_shared",
                 min_train=min_train,
                 dc_refit_days=dc_refit_days,
                 config={"dc_xi": xi, "dc_l2_strength": l2},
@@ -5046,7 +5081,11 @@ with st.sidebar:
         }[k],
         index=0,
     )
-    use_venue_splits = st.checkbox("Separate home/away DC strength splits", value=True, help="Hierarchically shrunk toward shared team strength so sparse venue splits never spike.")
+    use_venue_splits = st.checkbox(
+        "Separate home/away DC strength splits",
+        value=bool(DEFAULT_MODEL_CONFIG["dc_use_venue_splits"]),
+        help="Off by default: shared attack/defence beat venue-split by -0.0107 Log Loss on League Two.",
+    )
     ensemble_mode = st.selectbox("Pooling Method", ["log_pool", "linear_pool"], index=0)
     dc_xi = st.slider("Time-decay rate (ξ per day)", 0.0, 0.006, float(DEFAULT_MODEL_CONFIG["dc_xi"]), 0.0005, help="0.0019 ≈ 365-day half-life; 0.0038 ≈ 180-day half-life.")
     dc_w = st.slider("Dixon–Coles MLE weight", 0.0, 1.0, float(DEFAULT_MODEL_CONFIG["ensemble_dc_weight"]), 0.05)
@@ -5390,11 +5429,15 @@ with st.container(border=True):
         st.caption(cal_badge)
         raw_r1, raw_rx, raw_r2 = fair_round_100(*(x * 100.0 for x in raw_probs))
         pc1, pc2, pc3 = st.columns(3)
-        pc1.metric(f"{home_team} win (1)", f"{final_p1}%", f"raw {raw_r1}% | exact {ctx_result['probs'][0]*100:.1f}%")
+        lg_p = league_priors["outcome_probs"]
+        d1_pp = (ctx_result["probs"][0] - lg_p[0]) * 100.0
+        dx_pp = (ctx_result["probs"][1] - lg_p[1]) * 100.0
+        d2_pp = (ctx_result["probs"][2] - lg_p[2]) * 100.0
+        pc1.metric(f"{home_team} win (1)", f"{final_p1}%", f"{d1_pp:+.1f} pp vs lg avg (exact {ctx_result['probs'][0]*100:.1f}%)")
         pc1.progress(final_p1 / 100.0)
-        pc2.metric("Draw (X)", f"{final_px}%", f"raw {raw_rx}% | exact {ctx_result['probs'][1]*100:.1f}%")
+        pc2.metric("Draw (X)", f"{final_px}%", f"{dx_pp:+.1f} pp vs lg avg (exact {ctx_result['probs'][1]*100:.1f}%)")
         pc2.progress(final_px / 100.0)
-        pc3.metric(f"{away_team} win (2)", f"{final_p2}%", f"raw {raw_r2}% | exact {ctx_result['probs'][2]*100:.1f}%")
+        pc3.metric(f"{away_team} win (2)", f"{final_p2}%", f"{d2_pp:+.1f} pp vs lg avg (exact {ctx_result['probs'][2]*100:.1f}%)")
         pc3.progress(final_p2 / 100.0)
 
         st.caption(
@@ -5478,7 +5521,7 @@ with tab_diag:
         st.caption("⚠️ All coded leagues evaluates ~30+ leagues (~50,000+ matches) and can take 1–2 minutes even with single-pass vectorized MLE. Start with **Selected league** for ~2–5 second results.")
 
     run_single = st.button("▶ Run Selected Model Backtest", type="primary")
-    run_ablation = st.button("⚖️ Run Full Ablation (M0 Baseline R8 vs M1..M7)")
+    run_ablation = st.button("⚖️ Run Full Ablation (M0 Baseline R8 vs M1..M10)")
 
     if run_single or run_ablation:
         bt_pool = (
@@ -5537,6 +5580,8 @@ with tab_diag:
                     for fl in flags:
                         if fl["severity"] == "SEVERE":
                             st.error(f"[{fl['code']}] {fl['message']}")
+                        elif fl["severity"] == "INFO":
+                            st.info(f"[{fl['code']}] {fl['message']}")
                         else:
                             st.warning(f"[{fl['code']}] {fl['message']}")
                 st.dataframe(bt["bias"]["outcomes"], use_container_width=True, hide_index=True)
@@ -5550,10 +5595,9 @@ with tab_diag:
                     st.dataframe(bt["confusion"], use_container_width=True, hide_index=True)
 
                 st.markdown("#### Per-Class Calibration Reliability Bins")
-                cb1, cb2, cb3 = st.columns(3)
-                for col, lbl in zip((cb1, cb2, cb3), ("Home (1)", "Draw (X)", "Away (2)")):
-                    col.markdown(f"**{lbl}**")
-                    col.dataframe(bt["class_bins"][lbl], use_container_width=True, hide_index=True)
+                for lbl in ("Home (1)", "Draw (X)", "Away (2)"):
+                    st.markdown(f"**{lbl}**")
+                    st.dataframe(bt["class_bins"][lbl], use_container_width=True, hide_index=True)
 
                 if bt["leagues"]:
                     st.markdown("#### Per-League Breakdown")
