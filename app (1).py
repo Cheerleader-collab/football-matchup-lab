@@ -766,14 +766,51 @@ def filter_historical_matches(
     return [r for _, r in candidates[:sample_n]]
 
 
-def summarize_sample(matches: list[dict], signal_threshold: float = 0.70) -> dict:
+def fair_round_100(p1: float, px: float, p2: float) -> tuple[int, int, int]:
+    raw = [max(0.0, float(v)) if math.isfinite(float(v)) else 0.0 for v in (p1, px, p2)]
+    tot = sum(raw)
+    if tot <= 0.0:
+        raw, tot = [1.0, 1.0, 1.0], 3.0
+    scaled = [(x / tot) * 100.0 for x in raw]
+    floors = [int(math.floor(x)) for x in scaled]
+    order = sorted(range(3), key=lambda i: scaled[i] - floors[i], reverse=True)
+    for i in range(100 - sum(floors)):
+        floors[order[i]] += 1
+    return floors[0], floors[1], floors[2]
+
+
+def league_1x2_rates(pool: list[dict]) -> tuple[float, float, float]:
+    n = len(pool)
+    if n == 0:
+        return (0.44, 0.26, 0.30)
+    c1 = sum(1 for r in pool if r["result"] == 0) + 1.0
+    cx = sum(1 for r in pool if r["result"] == 1) + 1.0
+    c2 = sum(1 for r in pool if r["result"] == 2) + 1.0
+    tot = c1 + cx + c2
+    return (c1 / tot, cx / tot, c2 / tot)
+
+
+def summarize_sample(
+    matches: list[dict],
+    signal_threshold: float = 0.70,
+    league_1x2: tuple[float, float, float] | None = None,
+    target_odds: tuple[float, float, float] | None = None,
+    smooth_prior: float = 8.0,
+) -> dict:
+    lg_r = league_1x2 if league_1x2 is not None else (0.44, 0.26, 0.30)
+    mkt_p = fair_probs_1x2(*target_odds) if target_odds is not None else None
     n = len(matches)
     if n == 0:
+        fb = fair_round_100(*lg_r)
         return {
             "n": 0, "o25_cnt": 0, "o25_pct": None, "o35_cnt": 0, "o35_pct": None,
             "o45_cnt": 0, "o45_pct": None, "btts_cnt": 0, "btts_pct": None,
             "avg_goals": None, "h_cnt": 0, "d_cnt": 0, "a_cnt": 0,
             "h_pct": None, "d_pct": None, "a_pct": None,
+            "pred_1x2_probs": lg_r, "pred_1x2_pct": fb,
+            "mkt_1x2_probs": mkt_p,
+            "pick_1x2_label": "No historical sample (league prior shown)",
+            "pick_1x2_confidence": "Unavailable",
             "primary_expectation": "NO MATCHING HISTORICAL GAMES",
             "expectation_kind": "none",
         }
@@ -786,6 +823,28 @@ def summarize_sample(matches: list[dict], signal_threshold: float = 0.70) -> dic
     d_cnt = sum(1 for m in matches if m["result"] == 1)
     a_cnt = sum(1 for m in matches if m["result"] == 2)
     o25_rate = o25_cnt / n
+
+    # Dirichlet-smoothed 1X2 prediction (prevents 0% / 100% swings on small N, sums to 100%)
+    alpha = max(0.0, float(smooth_prior))
+    denom = n + alpha
+    p1 = (h_cnt + alpha * lg_r[0]) / denom
+    px = (d_cnt + alpha * lg_r[1]) / denom
+    p2 = (a_cnt + alpha * lg_r[2]) / denom
+    pt = p1 + px + p2
+    pred_probs = (p1 / pt, px / pt, p2 / pt)
+    pred_pct = fair_round_100(*pred_probs)
+
+    ordered = sorted(zip(("Home Win (1)", "Draw (X)", "Away Win (2)"), pred_pct), key=lambda x: x[1], reverse=True)
+    top_lbl, top_val = ordered[0]
+    gap = top_val - ordered[1][1]
+    if top_val >= 58 and gap >= 12:
+        conf_1x2 = "Strong lean"
+    elif top_val >= 48 and gap >= 7:
+        conf_1x2 = "Moderate lean"
+    elif gap >= 5:
+        conf_1x2 = "Slight lean"
+    else:
+        conf_1x2 = "Toss-up — no clear edge"
 
     if n < 5:
         expectation = f"SMALL SAMPLE (n={n}) — NO RELIABLE SIGNAL"
@@ -811,6 +870,13 @@ def summarize_sample(matches: list[dict], signal_threshold: float = 0.70) -> dic
         "h_pct": round(h_cnt / n * 100.0, 1),
         "d_pct": round(d_cnt / n * 100.0, 1),
         "a_pct": round(a_cnt / n * 100.0, 1),
+        "pred_1x2_probs": pred_probs,
+        "pred_1x2_pct": pred_pct,
+        "mkt_1x2_probs": mkt_p,
+        "pick_1x2_label": top_lbl,
+        "pick_1x2_pct": top_val,
+        "pick_1x2_gap": gap,
+        "pick_1x2_confidence": conf_1x2,
         "primary_expectation": expectation,
         "expectation_kind": kind,
     }
@@ -938,14 +1004,16 @@ def export_styled_xlsx(df: pd.DataFrame, summary: dict, target: dict) -> bytes:
     sr = n_rows + 3
     ws.cell(row=sr, column=1, value=f"MATCH SUMMARY: {target['home']} - {target['away']}").font = Font(bold=True, size=11)
     if summary["n"] > 0:
+        p1_i, px_i, p2_i = summary["pred_1x2_pct"]
         lines = [
+            f"1X2 PREDICTION (smoothed, sums to 100%): 1: {p1_i}% | X: {px_i}% | 2: {p2_i}% ({summary['pick_1x2_label']} - {summary['pick_1x2_confidence']})",
+            f"Raw Filtered 1X2: 1={summary['h_cnt']}/{summary['n']} ({summary['h_pct']:.0f}%) | X={summary['d_cnt']}/{summary['n']} ({summary['d_pct']:.0f}%) | 2={summary['a_cnt']}/{summary['n']} ({summary['a_pct']:.0f}%)",
             f"OVER 2.5 GOALS: {summary['o25_cnt']}/{summary['n']} ({summary['o25_pct']:.0f}%)",
             f"OVER 3.5 GOALS: {summary['o35_cnt']}/{summary['n']} ({summary['o35_pct']:.0f}%)",
             f"OVER 4.5 GOALS: {summary['o45_cnt']}/{summary['n']} ({summary['o45_pct']:.0f}%)",
             f"BTTS (Both Score): {summary['btts_cnt']}/{summary['n']} ({summary['btts_pct']:.0f}%)",
             f"Goal Average: {summary['avg_goals']:.2f}",
-            f"Historical 1X2: 1={summary['h_cnt']}/{summary['n']} ({summary['h_pct']:.0f}%) | X={summary['d_cnt']}/{summary['n']} ({summary['d_pct']:.0f}%) | 2={summary['a_cnt']}/{summary['n']} ({summary['a_pct']:.0f}%)",
-            f"Primary Expectation: {summary['primary_expectation']}",
+            f"Primary Goal Expectation: {summary['primary_expectation']}",
         ]
     else:
         lines = ["No matching historical games found for the active filter."]
@@ -1030,14 +1098,16 @@ def export_pdf(df: pd.DataFrame, summary: dict, target: dict, filter_label: str)
     story.extend([tbl, Spacer(1, 12)])
 
     if summary["n"] > 0:
+        p1_i, px_i, p2_i = summary["pred_1x2_pct"]
         for line in (
+            f"<b>1X2 PREDICTION (smoothed):</b> 1: {p1_i}% | X: {px_i}% | 2: {p2_i}% &nbsp;({xml_escape(summary['pick_1x2_label'])} — {xml_escape(summary['pick_1x2_confidence'])})",
+            f"<b>RAW FILTERED 1X2:</b> 1: {summary['h_cnt']}/{summary['n']} ({summary['h_pct']:.0f}%) | X: {summary['d_cnt']}/{summary['n']} ({summary['d_pct']:.0f}%) | 2: {summary['a_cnt']}/{summary['n']} ({summary['a_pct']:.0f}%)",
             f"<b>OVER 2.5 GOALS:</b> {summary['o25_cnt']}/{summary['n']} ({summary['o25_pct']:.0f}%)",
             f"<b>OVER 3.5 GOALS:</b> {summary['o35_cnt']}/{summary['n']} ({summary['o35_pct']:.0f}%)",
             f"<b>OVER 4.5 GOALS:</b> {summary['o45_cnt']}/{summary['n']} ({summary['o45_pct']:.0f}%)",
             f"<b>BTTS:</b> {summary['btts_cnt']}/{summary['n']} ({summary['btts_pct']:.0f}%)",
             f"<b>GOAL AVERAGE:</b> {summary['avg_goals']:.2f}",
-            f"<b>HISTORICAL 1X2:</b> 1: {summary['h_pct']:.0f}% | X: {summary['d_pct']:.0f}% | 2: {summary['a_pct']:.0f}%",
-            f"<b>PRIMARY EXPECTATION:</b> {xml_escape(summary['primary_expectation'])}",
+            f"<b>PRIMARY GOAL EXPECTATION:</b> {xml_escape(summary['primary_expectation'])}",
         ):
             story.extend([Paragraph(line, styles["Normal"]), Spacer(1, 4)])
     doc.build(story)
@@ -1062,6 +1132,8 @@ def run_filter_backtest(
     brier_model = []
     brier_base = []
     all_actuals = []
+    res_preds = []
+    res_actuals = []
 
     # Chronological walk-forward with strict date < target_date cutoff
     i = start_idx
@@ -1075,6 +1147,7 @@ def run_filter_backtest(
         if len(prior) < min_prior:
             continue
         lg_o25_rate = sum(1 for r in prior if r["o25_hit"]) / len(prior)
+        lg_1x2 = league_1x2_rates(prior)
         for m in batch:
             matched = filter_historical_matches(
                 prior,
@@ -1095,10 +1168,22 @@ def run_filter_backtest(
                 over_signals.append(actual)
             elif rate <= (1.0 - signal_threshold):
                 under_signals.append(1 - actual)
+            # 1X2 smoothed prediction evaluation
+            sm = summarize_sample(matched, signal_threshold=signal_threshold, league_1x2=lg_1x2)
+            res_preds.append(sm["pred_1x2_probs"])
+            res_actuals.append(m["result"])
 
     if not all_actuals:
         return None
     lg_avg = sum(all_actuals) / len(all_actuals)
+    nr = len(res_actuals)
+    acc_1x2 = sum(1 for p, y in zip(res_preds, res_actuals) if max(range(3), key=lambda k: p[k]) == y) / nr * 100.0
+    brier_1x2 = sum(sum((p[k] - (1.0 if k == y else 0.0)) ** 2 for k in range(3)) for p, y in zip(res_preds, res_actuals)) / nr
+    ll_1x2 = -sum(math.log(max(1e-9, p[y])) for p, y in zip(res_preds, res_actuals)) / nr
+    bias_1x2 = [
+        round((sum(p[k] for p in res_preds) / nr - sum(1 for y in res_actuals if y == k) / nr) * 100.0, 2)
+        for k in range(3)
+    ]
     return {
         "evaluated": len(all_actuals),
         "league_o25_pct": round(lg_avg * 100.0, 1),
@@ -1108,6 +1193,10 @@ def run_filter_backtest(
         "under_hit_pct": round(sum(under_signals) / len(under_signals) * 100.0, 1) if under_signals else None,
         "brier_filter": round(sum(brier_model) / len(brier_model), 4),
         "brier_baseline": round(sum(brier_base) / len(brier_base), 4),
+        "acc_1x2": round(acc_1x2, 1),
+        "brier_1x2": round(brier_1x2, 4),
+        "ll_1x2": round(ll_1x2, 4),
+        "bias_1x2": bias_1x2,
     }
 
 
@@ -1268,7 +1357,13 @@ matched = filter_historical_matches(
     same_venue_h2h=same_venue_h2h,
     bounds=bounds,
 )
-summary = summarize_sample(matched, signal_threshold=signal_thresh)
+lg_1x2 = league_1x2_rates(prior_pool)
+summary = summarize_sample(
+    matched,
+    signal_threshold=signal_thresh,
+    league_1x2=lg_1x2,
+    target_odds=(ms1, ms0, ms2),
+)
 display_df = build_display_df(matched, target)
 
 lg_o25_avg = round(sum(1 for r in prior_pool if r["o25_hit"]) / len(prior_pool) * 100.0, 1) if prior_pool else None
@@ -1293,18 +1388,37 @@ with st.container(border=True):
         m4.metric("BTTS (Both Score)", f"{summary['btts_cnt']}/{summary['n']} ({summary['btts_pct']:.0f}%)")
         m5.metric("Goal Average", f"{summary['avg_goals']:.2f}")
 
+        st.markdown("#### 1X2 Prediction (Smoothed, Sums to 100%)")
+        p1_i, px_i, p2_i = summary["pred_1x2_pct"]
+        mkt_p = summary.get("mkt_1x2_probs")
+        pcols = st.columns(3)
+        for col, lbl, pct_i, exact_p, raw_c, raw_pct, mk_idx in zip(
+            pcols,
+            (f"{home_team} Win (1)", "Draw (X)", f"{away_team} Win (2)"),
+            (p1_i, px_i, p2_i),
+            summary["pred_1x2_probs"],
+            (summary["h_cnt"], summary["d_cnt"], summary["a_cnt"]),
+            (summary["h_pct"], summary["d_pct"], summary["a_pct"]),
+            (0, 1, 2),
+        ):
+            delta_txt = (
+                f"{exact_p * 100.0 - mkt_p[mk_idx] * 100.0:+.1f} pp vs odds ({mkt_p[mk_idx] * 100.0:.1f}%)"
+                if mkt_p is not None else None
+            )
+            col.metric(lbl, f"{pct_i}%", delta_txt)
+            col.progress(pct_i / 100.0)
+            col.caption(f"Raw sample: {raw_c}/{summary['n']} ({raw_pct:.0f}%)")
         st.caption(
-            f"Raw historical 1X2 in filtered sample (no weighting): "
-            f"**1:** {summary['h_cnt']}/{summary['n']} ({summary['h_pct']:.0f}%) &nbsp;|&nbsp; "
-            f"**X:** {summary['d_cnt']}/{summary['n']} ({summary['d_pct']:.0f}%) &nbsp;|&nbsp; "
-            f"**2:** {summary['a_cnt']}/{summary['n']} ({summary['a_pct']:.0f}%)"
+            f"1X2 Leader: **{summary['pick_1x2_label']} ({summary['pick_1x2_pct']}%)** · "
+            f"**{summary['pick_1x2_confidence']}** · Smoothed with league prior "
+            f"(`{lg_1x2[0]*100:.1f}% / {lg_1x2[1]*100:.1f}% / {lg_1x2[2]*100:.1f}%`, α=8) to avoid 0%/100% swings on small samples."
         )
         if summary["expectation_kind"] == "over":
-            st.success(f"**Primary Expectation: {summary['primary_expectation']}**")
+            st.success(f"**Primary Goal Expectation: {summary['primary_expectation']}**")
         elif summary["expectation_kind"] == "under":
-            st.info(f"**Primary Expectation: {summary['primary_expectation']}**")
+            st.info(f"**Primary Goal Expectation: {summary['primary_expectation']}**")
         else:
-            st.warning(f"**Primary Expectation: {summary['primary_expectation']}**")
+            st.warning(f"**Primary Goal Expectation: {summary['primary_expectation']}**")
     else:
         st.warning("No matching historical matches found. Try switching to **Same League + Similar Odds**, widening the odds box, or turning off favourite-role matching.")
 
@@ -1367,6 +1481,12 @@ with tab_bt:
                 f"O2.5 Brier score — Filter: **`{bt['brier_filter']:.4f}`** vs League baseline: **`{bt['brier_baseline']:.4f}`** "
                 "(lower is better; small `N` like 5 is naturally noisier than `N=20–50`)."
             )
+            st.markdown("#### 1X2 Backtest (Smoothed Filtered Sample)")
+            x1, x2, x3, x4 = st.columns(4)
+            x1.metric("1X2 Accuracy", f"{bt['acc_1x2']:.1f}%")
+            x2.metric("1X2 Brier", f"{bt['brier_1x2']:.4f}")
+            x3.metric("1X2 Log Loss", f"{bt['ll_1x2']:.4f}")
+            x4.metric("Bias (1 / X / 2)", f"{bt['bias_1x2'][0]:+.1f} / {bt['bias_1x2'][1]:+.1f} / {bt['bias_1x2'][2]:+.1f} pp")
 
 with tab_prov:
     if matched:
