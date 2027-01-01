@@ -1,120 +1,13 @@
-### Part 1: Mathematical & Statistical Audit of Your Existing Codebase
+# ============================================================================
+# MODULE: src\config.py
+# ============================================================================
+"""Configuration: endpoints, global leagues, seasons, aliases, and model defaults."""
 
-Auditing your `MODEL-CAL-20270101-R8` codebase reveals that the persistent Home Win bias—and the failure of previous adjustments—stems from **four interacting structural flaws** across your feature equations, Dixon-Coles specification, and One-vs-Rest Platt calibration, rather than a single constant.
-
-Here are the exact findings across your 8 audit items:
-
-#### 1. Elo Calculations & Home Advantage (`build_standings_from_matches`, `walk_forward_elo_backtest`, `compute_match_metrics`)
-- **Annual Elo wipeout:** `build_standings_from_matches` receives `_current_season_matches(dated_prior_rows, kind)`. For `"euro"` leagues, `_current_season_matches` keeps **only the latest `season`**. The moment a single match of a new season is played, every team's Elo resets to `1500.0`, discarding all multi-season strength information and inflating early-season variance. Meanwhile, `walk_forward_elo_backtest` never resets or regresses Elo across seasons at all.
-- **Hardcoded global HFA (`ELO_HOME_ADVANTAGE_POINTS = 65.0`):** Home advantage varies substantially across leagues (e.g., ~45 Elo pts in England/Germany vs. ~75–85 in Turkey/Brazil). Using a fixed `65.0` mis-specifies expected score during Elo updates in both directions.
-- **Metadata discrepancy:** `walk_forward_elo_backtest` uses `ELO_HOME_ADVANTAGE_POINTS = 65.0` inside both its prediction curve and its Elo update, yet returns `"home_advantage_points": 0.0`.
-- **HFA stripped in the live blend:** `compute_match_metrics` computes `elo_diff = (Elo_h - Elo_a) / 400.0` *without* HFA and passes it to `_symmetric_1x2_curve`.
-
-#### 2. Double-Counting of Home Advantage & Underlying Signals
-- **Neutral-site feature collapse:** You intentionally removed HFA from `elo_diff` and normalized `attack_diff`, `defence_diff`, and `venue_diff` by `base_hg`, `base_ag`, `base_hppg`, `base_appg`. Passing all 6 into `_symmetric_1x2_curve` (which gives `home_share = 0.50` at `diff = 0`) means **~82% of the model treats equal teams as playing on a neutral pitch**! Only Dixon-Coles (~18%) and the league outcome prior (≤10%) carry home advantage into the raw blend.
-- **Why this still produces Home Win prediction bias:**
-  1. Because ~82% of the raw blend ignores home advantage, raw `P(1)` systematically underpredicts (~38–40% vs. ~45% actual) and raw `P(2)` overpredicts (~35% vs. ~29% actual). Then `_fit_multiclass_platt_calibrator` shifts `a_0 > 0` and `a_2 < 0` on One-vs-Rest logits, pushing `argmax` aggressively toward Home Win (`1`).
-  2. Even without calibration, in 3-way football outcomes (~45% / ~26% / ~29%), any model whose `P(1)` sits consistently above `P(2)` and `P(X)` across balanced games will select `Home Win` as the argmax on the overwhelming majority of matches.
-- **Triple-counting of identical data:** `attack` (`0.18`) + `defence` (`0.18`) + `dixon_coles` (`0.20`) all consume the same four raw numbers (`Home GF/G`, `Home GA/G`, `Away GF/G`, `Away GA/G`), while `elo` (`0.20`) + `venue` (`0.12`) + `overall` (`0.10`) + `form` (`0.12`) all consume the same season W/D/L results.
-
-#### 3. Attack, Defence, Venue, Form & Overall Performance Features
-- **Asymmetric shrinkage:** `build_standings_from_matches` shrinks `Home PPG` and `Away PPG` toward league venue averages (`prior_venue_games = 4.0`), but leaves `Home GF/G`, `Home GA/G`, `Away GF/G`, `Away GA/G`, `PPG`, and `Last 5` **completely un-shrunk**. Early in a season (`HP = 1–3`), a 3–0 home win produces `Home GF/G = 3.00`, creating extreme `attack_diff` spikes.
-- **No opponent adjustment:** Raw `Home GF/G` treats goals scored against a relegation defence identically to goals against the league leader.
-- **Schedule-order bias in `overall` & `form`:** `PPG` and `Last 5` mix home and away games without venue adjustment, rewarding teams that played more recent home matches.
-- **SoccerSTATS fallback distortion:** `fetch_soccerstats_standings` sets `Home GF/G = Away GF/G = Overall GF/G` and omits `Elo`, `HP`, and `AP`, erasing venue splits when used.
-
-#### 4. Dixon-Coles Draw Probability Calculations (`dixon_coles_1x2`)
-- **Double draw penalty (critical bug):**
-  `compute_match_metrics` computes `match_draw_base = draw_model["px"] / 100.0` (which *already* shrinks draw probability when teams are mismatched) and passes it into `_symmetric_1x2_curve(diff, scale, base_draw=match_draw_base)`:
-  $$\text{draw\_p} = \max(0.16,\; \text{base\_draw} \cdot e^{-0.30 \cdot \text{diff}^2})$$
-  Whenever `diff != 0`, draw probability is **penalized twice**—once inside Dixon-Coles and a second time by $e^{-0.30 \cdot \text{diff}^2}$—starving `X` and pushing probability mass into `1` and `2`.
-- **Geometric mean intensity (`sqrt(h_att * a_def)`):** Under-scales strong-vs-weak matchups compared to multiplicative Poisson ($\mu_H \cdot \alpha_H \cdot \beta_A$), and `lam_home` ignores away-team sample size `AP`.
-- **Hardcoded `rho = -0.08`:** Ignores league-specific low-score correlation (e.g., high-draw leagues vs. high-scoring leagues).
-
-#### 5. Multiclass Calibration (`_fit_multiclass_platt_calibrator`, `_apply_multiclass_platt_calibrator`)
-- **Non-simplex OvR Platt scaling:** Fitting three *independent* binary logistic regressions `sigmoid(a_k + b_k * logit(p_k))` and dividing by `sum(q_k)` does not optimize multiclass cross-entropy on the probability simplex. Because $\sum q_k \neq 1$ before normalization, regions where `q_0 + q_1 + q_2 < 1` get inflated, and independent intercepts `(a_0 > 0, a_2 < 0)` warp probabilities toward Home Win while keeping Draw compressed inside a narrow band where it rarely wins `argmax`.
-- **Pre-calibration quantization:** `compute_match_metrics` calls `_fair_round_100` twice before applying calibration, introducing integer rounding error before taking logits.
-
-#### 6. Historical Backtest vs. Live Prediction Parity
-- **Season-boundary cliff:** Both live mode and `walk_forward_full_model_backtest` wipe standings/Elo on Matchday 2 of every new season via `_current_season_matches`.
-- **Diluted calibration evaluation:** `walk_forward_full_model_backtest` mixes early uncalibrated matches (`40..159`) with calibrated matches (`160+`) in its headline metrics, masking whether calibration itself improved Brier score and log loss on the exact same sample.
-- **Early-season instability (`min_train = 40`):** 40 matches in a 20-team league is only ~4 rounds (2 home games per club).
-
-#### 7. Data Leakage, Duplicated Features & Scaling
-- **Temporal leakage:** Your date cutoff (`_parse_match_date < selected_cutoff` and batched date updates) is properly implemented and leakage-safe.
-- **Feature scaling & duplication:** Arbitrary ad-hoc scaling factors (`1.25`, `1.45`, `1.35`, `/2.0`, `/400.0`) map redundant W/D/L and GF/GA features into `_symmetric_1x2_curve`.
-
-#### 8. Raw vs. Calibrated Probability Diagnostics
-- Your backtest reported aggregate `raw_accuracy`, `raw_brier`, and `raw_log_loss`, but lacked **per-outcome mean predicted probabilities vs. actual rates** (`P(1)`, `P(X)`, `P(2)`), **pick-skew diagnostics**, **raw vs. calibrated confusion matrices**, and an **apples-to-apples calibrated-window comparison**.
-
----
-
-### Part 2: Rebuilt Model Architecture & Verification Status
-
-The rebuilt project replaces the broken components with a mathematically coherent pipeline:
-1. **Multi-Season Elo with Off-Season Regression & Adaptive League HFA:** Ratings carry across seasons (regressed 25% toward `1500` at season changes), and each league adapts its own `hfa_elo` chronologically from observed home score residuals.
-2. **Online Opponent-Adjusted Home/Away Poisson Model + Chronological League $\rho$:** Separate `att_home`, `def_home`, `att_away`, `def_away` log-strengths updated via exact Poisson gradient residuals $(g - \lambda)$ against strictly prior league home/away scoring baselines $(\mu_H, \mu_A)$, plus online league-specific Dixon-Coles $\rho_{\text{league}}$ estimation. This unifies attack, defence, and home scoring advantage without double-counting.
-3. **Davidson 3-Way Link (No Neutral-Site Collapse, No Double Draw Penalty):** Elo and shrunk venue-performance components map strength differences through Davidson's 3-way ordinal/tie model parameterized by the league's strictly prior draw rate $\nu_{\text{league}}$ and league HFA.
-4. **Continuous Log-Linear Pooling + Multinomial Temperature & Bias Calibration:** Components blend in log-probability space (no intermediate integer rounding), followed by strictly convex **Multinomial Softmax Calibration** $(u = 1/T,\; b_1, b_X, b_2)$ minimizing regularized multiclass log-loss on out-of-sample forecasts.
-5. **Independent Ablation & Verification Harness (`benchmark_ablation.py`):** Preserves your exact original R8 model in `baseline_legacy.py` so you can test each change independently on unseen historical matches.
-
-> **Important honesty note on verification:** Because I cannot execute Python or fetch external Football-Data CSVs in this chat environment, **I have not run the backtests on your dataset and do not claim the bias is fixed until you execute the included ablation benchmark**. Run `python benchmark_ablation.py` after saving the project below to verify out-of-sample Brier score, log loss, raw vs. calibrated metrics, and home/draw bias against the preserved R8 baseline.
-
----
-
-### Part 3: Complete, Runnable Python Project
-
-Save the files below into a single directory (e.g., `analysis_room/`):
-
-#### `requirements.txt`
-```text
-streamlit>=1.36.0
-reportlab>=4.1.0
-pytest>=8.0.0
-```
-
-#### `data_providers.py`
-```python
-import csv
-import io
-import json
-import logging
-import math
 import os
-import re
-import unicodedata
-import urllib.request
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import date, datetime, timezone
-from functools import lru_cache
-from urllib.parse import urlencode
-
-try:
-    import streamlit as st
-    from streamlit.runtime import exists as _st_runtime_exists
-except Exception:  # pragma: no cover
-    st = None
-
-    def _st_runtime_exists():
-        return False
-
-
-def _cache_data(ttl=900, show_spinner=True, max_entries=None):
-    """Use st.cache_data inside Streamlit runtime; fall back cleanly in CLI/tests."""
-    def decorator(fn):
-        if st is not None and _st_runtime_exists():
-            kwargs = {"ttl": ttl, "show_spinner": show_spinner}
-            if max_entries is not None:
-                kwargs["max_entries"] = max_entries
-            return st.cache_data(**kwargs)(fn)
-        return fn
-    return decorator
-
-
-logger = logging.getLogger("analysis_room")
 
 ESPN_BASE = "https://site.api.espn.com/apis/site/v2/sports/soccer"
 FDUK_BASE = "https://www.football-data.co.uk"
+MACKOLIK_BASE = "https://arsiv.mackolik.com/Program/Program.aspx?st=1"
 MACKOLIK_LIVE_DATA = "https://goapi.mackolik.com/livedata"
 MACKOLIK_MATCH_URL = "https://arsiv.mackolik.com/Match/Default.aspx?id={}"
 SOCCERSTATS_BASE = "https://www.soccerstats.com"
@@ -128,6 +21,8 @@ FOOTYFERRET_BETTING_LICENSE = (
 )
 
 SEASONS = ["2627", "2526", "2425", "2324", "2223"]
+# Older seasons are used strictly for extended H2H lookup, never silently mixed
+# into training unless the user explicitly loads them.
 H2H_ARCHIVE_SEASONS = ["2122", "2021", "1920", "1819", "1718"]
 
 # Format: "Display Name": ("espn_slug", "fduk_code_or_None", "source_type", "soccerstats_code_or_None")
@@ -182,7 +77,7 @@ LEAGUES = {
     "China - Super League": ("chn.1", "CHN", "extra", "china"),
     "China - League One": ("chn.2", None, "espn", None),
     "Saudi Arabia - Pro League": ("ksa.1", None, "espn", "saudiarabia"),
-    "Saudi Arabia - First Division": ("ksa.2", None, "espn", None),
+    "Saudi Arabia - First Division": ("ksa.2", None, "espn", "saudiarabia2"),
     "Australia - A-League Men": ("aus.1", None, "espn", "australia"),
     "USA - MLS": ("usa.1", "USA", "extra", "usa"),
     "USA - USL Championship": ("usa.2", None, "espn", "usa2"),
@@ -196,6 +91,24 @@ LEAGUES = {
     "Colombia - Primera B": ("col.2", None, "espn", None),
     "Chile - Primera Division": ("chi.1", None, "espn", "chile"),
     "Chile - Primera B": ("chi.2", None, "espn", None),
+}
+
+# Approximate season size fallback for non-euro feeds lacking clean season labels.
+DEFAULT_EXTRA_SEASON_GAMES = {
+    "Austria - Bundesliga": 192,
+    "Switzerland - Super League": 228,
+    "Denmark - Superliga": 192,
+    "Norway - Eliteserien": 240,
+    "Sweden - Allsvenskan": 240,
+    "Poland - Ekstraklasa": 306,
+    "Romania - Liga 1": 306,
+    "Russia - Premier League": 240,
+    "Japan - J1 League": 380,
+    "China - Super League": 240,
+    "USA - MLS": 493,
+    "Mexico - Liga MX": 306,
+    "Brazil - Serie A": 380,
+    "Argentina - Liga Profesional": 378,
 }
 
 TEAM_ALIASES = {
@@ -232,9 +145,47 @@ TEAM_ALIASES = {
     "athletico pr": "athletico paranaense", "vasco": "vasco da gama", "rb bragantino": "red bull bragantino",
 }
 
+# Default hyperparameters (all exposed for tuning/ablation, never hidden magic).
+DEFAULT_MODEL_CONFIG = {
+    "dc_xi": 0.0019,           # Exponential time decay (~365-day half-life)
+    "dc_l2_strength": 0.08,    # L2 ridge on shared attack/defence log-strengths
+    "dc_l2_venue_split": 0.50, # L2 ridge tying home/away deltas toward shared strength
+    "dc_max_goals": 10,        # Poisson scoreline truncation ceiling
+    "dc_use_venue_splits": True,
+    "elo_k": 20.0,             # Base Elo update step
+    "elo_season_revert": 0.75, # Carryover fraction toward 1500 between seasons
+    "elo_default_ha": 55.0,    # Initial prior only; updated per league from history
+    "elo_default_nu": 0.35,    # Davidson draw prior; updated per league from history
+    "ensemble_dc_weight": 0.70,
+    "ensemble_elo_weight": 0.25,
+    "ensemble_prior_weight": 0.05,
+    "ensemble_mode": "log_pool",  # "log_pool" or "linear_pool"
+    "calibration_method": "bias_temperature",  # none | temperature | bias_temperature | ovr_platt
+    "calibration_min_samples": 120,
+    "calibration_refit_every": 25,
+}
+
+
+# ============================================================================
+# MODULE: src\utils.py
+# ============================================================================
+"""Pure-Python utilities: team normalization, date/score parsing, math helpers."""
+
+
+import logging
+import math
+import re
+import unicodedata
+from datetime import date, datetime, timezone
+from functools import lru_cache
+from typing import Iterable, List, Optional, Sequence, Tuple
+
+
+logger = logging.getLogger("analysis_room")
+
 
 def _clean_name(name: str) -> str:
-    low = name.lower()
+    low = str(name or "").lower()
     for k, v in {"ø": "o", "ı": "i", "ß": "ss"}.items():
         low = low.replace(k, v)
     low = unicodedata.normalize("NFKD", low).encode("ascii", "ignore").decode()
@@ -251,7 +202,7 @@ def _clean_name(name: str) -> str:
 _CLEAN_ALIASES = {_clean_name(k): _clean_name(v) for k, v in TEAM_ALIASES.items()}
 
 
-@lru_cache(maxsize=20000)
+@lru_cache(maxsize=25000)
 def norm_name(name: str) -> str:
     if not name:
         return ""
@@ -260,17 +211,59 @@ def norm_name(name: str) -> str:
 
 
 def teams_equal(a: str, b: str) -> bool:
+    """Exact normalized identity comparison; avoids merging reserves/women's teams."""
     na, nb = norm_name(a), norm_name(b)
     return bool(na and nb and na == nb)
 
 
-def parse_match_date(raw):
+def ml_to_decimal(ml) -> Optional[float]:
+    try:
+        val = float(str(ml).replace("+", "").strip())
+        if val == 0 or not math.isfinite(val):
+            return None
+        decimal = 1.0 + (val / 100.0) if val > 0 else 1.0 + (100.0 / abs(val))
+        return round(decimal, 2) if math.isfinite(decimal) and 1.01 <= decimal <= 100.0 else None
+    except Exception:
+        return None
+
+
+def parse_score(value) -> Optional[int]:
+    try:
+        if isinstance(value, dict):
+            value = value.get("displayValue", value.get("value"))
+        if value is None or str(value).strip() == "":
+            return None
+        num = float(value)
+        if not math.isfinite(num) or num < 0:
+            return None
+        return int(num)
+    except (TypeError, ValueError):
+        return None
+
+
+def parse_ft(ft_value) -> Optional[Tuple[int, int]]:
+    """Parse 'HG-AG' string safely into non-negative integers."""
+    if ft_value is None:
+        return None
+    text = str(ft_value).strip()
+    if "-" not in text:
+        return None
+    parts = text.split("-", 1)
+    try:
+        hg = int(float(parts[0].strip()))
+        ag = int(float(parts[1].strip()))
+        if hg < 0 or ag < 0:
+            return None
+        return hg, ag
+    except (TypeError, ValueError):
+        return None
+
+
+def parse_match_date(raw) -> Optional[date]:
     if raw is None:
         return None
     if isinstance(raw, datetime):
-        if raw.tzinfo is not None:
-            return raw.astimezone(timezone.utc).date()
-        return raw.date()
+        return raw.astimezone(timezone.utc).date() if raw.tzinfo is not None else raw.date()
     if isinstance(raw, date):
         return raw
     text = str(raw).strip()
@@ -284,7 +277,7 @@ def parse_match_date(raw):
         return parsed.date()
     except ValueError:
         pass
-    for fmt in ("%d/%m/%y", "%d/%m/%Y", "%Y%m%d", "%m/%d/%Y"):
+    for fmt in ("%d/%m/%y", "%d/%m/%Y", "%Y%m%d", "%m/%d/%Y", "%Y-%m-%d"):
         try:
             return datetime.strptime(text, fmt).date()
         except ValueError:
@@ -292,40 +285,20 @@ def parse_match_date(raw):
     return None
 
 
-def _ml_to_decimal(ml):
-    try:
-        val = float(str(ml).replace("+", "").strip())
-        if val == 0 or not math.isfinite(val):
-            return None
-        decimal = 1.0 + (val / 100.0) if val > 0 else 1.0 + (100.0 / abs(val))
-        return round(decimal, 2) if math.isfinite(decimal) and 1.01 <= decimal <= 100.0 else None
-    except Exception:
-        return None
-
-
-def _parse_score(value):
-    try:
-        if isinstance(value, dict):
-            value = value.get("displayValue", value.get("value"))
-        if value is None or str(value).strip() == "":
-            return None
-        return int(float(value))
-    except (TypeError, ValueError):
-        return None
-
-
-def _match_is_completed(status_value):
+def match_is_completed(status_value) -> bool:
     if isinstance(status_value, dict):
         if status_value.get("completed") is True:
             return True
-        status_value = " ".join(str(status_value.get(k, "")) for k in ("state", "type", "name", "description", "detail"))
+        status_value = " ".join(
+            str(status_value.get(k, "")) for k in ("state", "type", "name", "description", "detail")
+        )
     status_text = re.sub(r"[^a-z0-9]+", " ", str(status_value or "").strip().lower())
-    if any(phrase in status_text for phrase in ("not finished", "not complete", "incomplete", "not final", "postponed", "cancelled", "abandoned")):
+    if any(p in status_text for p in ("not finished", "not complete", "incomplete", "not final", "postponed", "cancelled", "abandoned")):
         return False
     return bool(re.search(r"(?:^| )(?:finished|complete|final|ft|full time|aet|after extra time|after penalties)(?:$| )", status_text))
 
 
-def _match_is_in_progress(status_value):
+def match_is_in_progress(status_value) -> bool:
     if isinstance(status_value, dict):
         if status_value.get("completed") is True:
             return False
@@ -334,7 +307,7 @@ def _match_is_in_progress(status_value):
             for k in ("state", "type", "name", "description", "detail", "shortDetail")
         )
     status_text = re.sub(r"[^a-z0-9]+", " ", str(status_value or "").strip().lower())
-    if any(term in status_text for term in ("postponed", "cancelled", "abandoned", "suspended")):
+    if any(t in status_text for t in ("postponed", "cancelled", "abandoned", "suspended")):
         return False
     live_terms = (
         "in progress", "inprogress", "live", "half time", "halftime",
@@ -344,7 +317,7 @@ def _match_is_in_progress(status_value):
     return any(term in status_text for term in live_terms)
 
 
-def actual_match_summary(home_goals, away_goals):
+def actual_match_summary(home_goals: int, away_goals: int) -> Tuple[str, str, int]:
     if home_goals > away_goals:
         result = "HOME WIN"
     elif home_goals < away_goals:
@@ -356,17 +329,212 @@ def actual_match_summary(home_goals, away_goals):
     return result, goal_result, total
 
 
-@_cache_data(ttl=900)
-def fetch_url_content(url: str, timeout: int = 5) -> str:
+def outcome_index(home_goals: int, away_goals: int) -> int:
+    """0 = Home Win (1), 1 = Draw (X), 2 = Away Win (2)."""
+    if home_goals > away_goals:
+        return 0
+    if home_goals == away_goals:
+        return 1
+    return 2
+
+
+def normalize_probs(probs: Sequence[float], eps: float = 1e-12) -> Tuple[float, float, float]:
+    """Normalize a 3-vector to a valid probability simplex summing to 1.0."""
+    raw = []
+    for i in range(3):
+        try:
+            v = float(probs[i])
+            raw.append(max(eps, v) if math.isfinite(v) and v >= 0.0 else eps)
+        except (TypeError, ValueError, IndexError):
+            raw.append(eps)
+    tot = sum(raw)
+    if tot <= 0.0 or not math.isfinite(tot):
+        return (1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0)
+    return (raw[0] / tot, raw[1] / tot, raw[2] / tot)
+
+
+def fair_round_100(p1: float, px: float, p2: float) -> Tuple[int, int, int]:
+    """Largest-remainder integer rounding summing strictly to 100. DISPLAY ONLY."""
+    raw = []
+    for value in (p1, px, p2):
+        try:
+            number = float(value)
+            raw.append(max(0.0, number) if math.isfinite(number) else 0.0)
+        except (TypeError, ValueError):
+            raw.append(0.0)
+    tot = sum(raw)
+    if tot <= 0.0:
+        raw = [1.0, 1.0, 1.0]
+        tot = 3.0
+    scaled = [(x / tot) * 100.0 for x in raw]
+    floors = [int(math.floor(x)) for x in scaled]
+    order = sorted(range(3), key=lambda i: scaled[i] - floors[i], reverse=True)
+    for idx_i in range(100 - sum(floors)):
+        floors[order[idx_i]] += 1
+    return floors[0], floors[1], floors[2]
+
+
+def logit(value: float, eps: float = 1e-6) -> float:
+    try:
+        p = float(value)
+        if not math.isfinite(p):
+            p = 1.0 / 3.0
+    except (TypeError, ValueError):
+        p = 1.0 / 3.0
+    p = max(eps, min(1.0 - eps, p))
+    return math.log(p / (1.0 - p))
+
+
+def sigmoid(value: float) -> float:
+    z = max(-35.0, min(35.0, float(value)))
+    if z >= 0.0:
+        ez = math.exp(-z)
+        return 1.0 / (1.0 + ez)
+    ez = math.exp(z)
+    return ez / (1.0 + ez)
+
+
+def softmax(logits: Sequence[float]) -> Tuple[float, ...]:
+    vals = [float(x) for x in logits]
+    m = max(vals)
+    exps = [math.exp(max(-50.0, min(50.0, x - m))) for x in vals]
+    s = sum(exps) or 1.0
+    return tuple(x / s for x in exps)
+
+
+def poisson_pmf(k: int, rate: float) -> float:
+    if k < 0:
+        return 0.0
+    rate = max(1e-6, min(float(rate), 12.0))
+    return math.exp(k * math.log(rate) - rate - math.lgamma(k + 1))
+
+
+def pool_probabilities(
+    prob_list: Sequence[Tuple[float, float, float]],
+    weights: Sequence[float],
+    mode: str = "log_pool",
+    eps: float = 1e-9,
+) -> Tuple[float, float, float]:
+    """Combine valid 1X2 probability distributions without double-rounding."""
+    active = [
+        (normalize_probs(p, eps=eps), max(0.0, float(w)))
+        for p, w in zip(prob_list, weights)
+        if w is not None and math.isfinite(float(w)) and float(w) > 0.0
+    ]
+    if not active:
+        return (1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0)
+    tw = sum(w for _, w in active)
+    if tw <= 0.0:
+        return (1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0)
+    if mode == "linear_pool":
+        out = [sum((w / tw) * p[i] for p, w in active) for i in range(3)]
+        return normalize_probs(out, eps=eps)
+    # Logarithmic opinion pool (preserves Bayes/product structure cleanly)
+    log_out = [sum((w / tw) * math.log(max(eps, p[i])) for p, w in active) for i in range(3)]
+    return normalize_probs(softmax(log_out), eps=eps)
+
+
+def sanitize_match_rows(matches: Iterable[dict]) -> List[Tuple[date, dict, int, int]]:
+    """Return strictly valid, deterministically sorted (date, row, hg, ag) tuples."""
+    valid = []
+    for row in matches or []:
+        if not isinstance(row, dict):
+            continue
+        parsed_date = parse_match_date(row.get("date"))
+        score = parse_ft(row.get("ft"))
+        home = str(row.get("home") or "").strip()
+        away = str(row.get("away") or "").strip()
+        if not (parsed_date and score and home and away):
+            continue
+        if teams_equal(home, away):
+            continue
+        hg, ag = score
+        valid.append((parsed_date, row, hg, ag))
+    # Deterministic tie-break order across dates, leagues, and teams.
+    valid.sort(
+        key=lambda item: (
+            item[0],
+            str(item[1].get("league") or ""),
+            norm_name(item[1].get("home") or ""),
+            norm_name(item[1].get("away") or ""),
+        )
+    )
+    return valid
+
+
+def recent_h2h_matches(
+    rows: Iterable[dict],
+    home_team: str,
+    away_team: str,
+    before_date: Optional[date] = None,
+    limit: Optional[int] = None,
+) -> List[dict]:
+    selected = []
+    cutoff = parse_match_date(before_date) if before_date is not None else None
+    for row in rows or []:
+        match_date = parse_match_date(row.get("date"))
+        if match_date is None or (cutoff is not None and match_date >= cutoff):
+            continue
+        direct = teams_equal(home_team, row.get("home", "")) and teams_equal(away_team, row.get("away", ""))
+        reverse = teams_equal(away_team, row.get("home", "")) and teams_equal(home_team, row.get("away", ""))
+        if direct or reverse:
+            selected.append((match_date, row))
+    selected.sort(key=lambda item: item[0])
+    result = [row for _, row in selected]
+    return result[-int(limit):] if limit is not None and int(limit) > 0 else result
+
+
+def optional_float(value) -> Optional[float]:
+    try:
+        if value is None or not str(value).strip():
+            return None
+        number = float(value)
+        return number if math.isfinite(number) else None
+    except (TypeError, ValueError):
+        return None
+
+
+# ============================================================================
+# MODULE: src\data_sources.py
+# ============================================================================
+"""Data fetchers, CSV parser, multi-division H2H archive, and optional team news.
+
+Framework-agnostic (no Streamlit dependency inside this module) so both the
+Streamlit app and headless CLI ablation scripts share identical data parsing.
+"""
+
+
+import csv
+import gzip
+import io
+import json
+import logging
+import math
+import re
+import unicodedata
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timezone
+from typing import Dict, List, Optional, Tuple
+from urllib.parse import urlencode
+
+
+logger = logging.getLogger("analysis_room")
+
+
+def fetch_url_content(url: str, timeout: int = 6) -> str:
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/125.0 Safari/537.36",
         "Accept": "application/json,text/plain,text/html,*/*",
         "Accept-Language": "en-US,en;q=0.9",
+        "Accept-Encoding": "gzip, identity",
     }
     req = urllib.request.Request(url, headers=headers)
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         raw = resp.read()
-    for enc in ("utf-8", "windows-1254", "latin-1"):
+        if str(resp.headers.get("Content-Encoding", "")).lower() == "gzip":
+            raw = gzip.decompress(raw)
+    for enc in ("utf-8-sig", "utf-8", "windows-1254", "latin-1"):
         try:
             return raw.decode(enc)
         except UnicodeDecodeError:
@@ -374,25 +542,187 @@ def fetch_url_content(url: str, timeout: int = 5) -> str:
     return raw.decode("utf-8", errors="ignore")
 
 
-@_cache_data(ttl=900)
-def check_primary_sources():
+def parse_fduk_csv(text: str, league_name: str, season_tag: str = "uploaded") -> List[dict]:
+    """Parse Football-Data.co.uk CSV (or matching custom upload).
+
+    Odds are optional metadata; missing prices never exclude completed matches
+    from model training or backtesting. Now includes Pinnacle (PSH/PH) fallbacks
+    ahead of B365 for cleaner market-benchmarking comparisons.
+    """
+    rows: List[dict] = []
+    if not text:
+        return rows
+
+    def parse_price(raw) -> Optional[float]:
+        try:
+            if raw in (None, ""):
+                return None
+            val = float(str(raw).replace(",", ".").strip())
+            return val if math.isfinite(val) and 1.01 <= val <= 100.0 else None
+        except (TypeError, ValueError):
+            return None
+
+    for r in csv.DictReader(io.StringIO(text)):
+        try:
+            h = r.get("HomeTeam") or r.get("Home")
+            a = r.get("AwayTeam") or r.get("Away")
+            hg_raw = r.get("FTHG") if r.get("FTHG") not in (None, "") else r.get("HG")
+            ag_raw = r.get("FTAG") if r.get("FTAG") not in (None, "") else r.get("AG")
+            if not (h and a and hg_raw not in (None, "") and ag_raw not in (None, "")):
+                continue
+            hg_num, ag_num = float(hg_raw), float(ag_raw)
+            if (
+                not math.isfinite(hg_num)
+                or not math.isfinite(ag_num)
+                or hg_num < 0
+                or ag_num < 0
+                or not hg_num.is_integer()
+                or not ag_num.is_integer()
+            ):
+                continue
+
+            raw_h = r.get("PSH") or r.get("PH") or r.get("B365H") or r.get("AvgH") or r.get("MaxH") or r.get("B365CH") or r.get("AvgCH") or r.get("PSCH")
+            raw_d = r.get("PSD") or r.get("PD") or r.get("B365D") or r.get("AvgD") or r.get("MaxD") or r.get("B365CD") or r.get("AvgCD") or r.get("PSCD")
+            raw_a = r.get("PSA") or r.get("PA") or r.get("B365A") or r.get("AvgA") or r.get("MaxA") or r.get("B365CA") or r.get("AvgCA") or r.get("PSCA")
+            ms1, ms0, ms2 = parse_price(raw_h), parse_price(raw_d), parse_price(raw_a)
+            if not (ms1 and ms0 and ms2):
+                ms1 = ms0 = ms2 = None
+
+            ht_h, ht_a = r.get("HTHG"), r.get("HTAG")
+            try:
+                ht_str = f"{int(float(ht_h))}-{int(float(ht_a))}" if ht_h not in (None, "") and ht_a not in (None, "") else "-"
+            except (TypeError, ValueError, OverflowError):
+                ht_str = "-"
+
+            rows.append({
+                "date": r.get("Date", "-"),
+                "season": str(r.get("Season") or season_tag).strip(),
+                "league": str(r.get("League") or league_name).strip(),
+                "home": str(h).strip(),
+                "away": str(a).strip(),
+                "ms1": ms1,
+                "ms0": ms0,
+                "ms2": ms2,
+                "u25": parse_price(r.get("B365<2.5") or r.get("Avg<2.5") or r.get("P<2.5")),
+                "o25": parse_price(r.get("B365>2.5") or r.get("Avg>2.5") or r.get("P>2.5")),
+                "ht": ht_str,
+                "ft": f"{int(hg_num)}-{int(ag_num)}",
+            })
+        except (TypeError, ValueError, AttributeError, OverflowError):
+            continue
+    return rows
+
+
+def fetch_historical_odds_for_league(league_name: str, seasons: Optional[List[str]] = None) -> List[dict]:
+    if league_name not in LEAGUES:
+        return []
+    _, code, kind, _ = LEAGUES[league_name]
+    if not code:
+        return []
+    target_seasons = seasons or SEASONS
+    rows: List[dict] = []
+    if kind == "euro":
+        urls = [(s, f"{FDUK_BASE}/mmz4281/{s}/{code}.csv") for s in target_seasons]
+        with ThreadPoolExecutor(max_workers=5) as ex:
+            futs = {ex.submit(fetch_url_content, u, 6): s for s, u in urls}
+            by_season: Dict[str, List[dict]] = {}
+            for fut in as_completed(futs):
+                s = futs[fut]
+                try:
+                    by_season[s] = parse_fduk_csv(fut.result(), league_name, s)
+                except Exception:
+                    logger.warning("Failed to fetch %s season %s", league_name, s, exc_info=True)
+                    by_season[s] = []
+            for s in target_seasons:
+                rows.extend(by_season.get(s, []))
+    elif kind == "extra":
+        try:
+            rows.extend(parse_fduk_csv(fetch_url_content(f"{FDUK_BASE}/new/{code}.csv", 8), league_name, "latest"))
+        except Exception:
+            logger.warning("Failed to fetch extra league %s", league_name, exc_info=True)
+    return rows
+
+
+def fetch_global_historical_pool(league_names: Optional[List[str]] = None) -> List[dict]:
+    coded = league_names or [lg for lg, (_, code, _, _) in LEAGUES.items() if code]
+    pool: List[dict] = []
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        futs = [ex.submit(fetch_historical_odds_for_league, lg) for lg in coded]
+        for fut in as_completed(futs):
+            try:
+                pool.extend(fut.result())
+            except Exception:
+                continue
+    return pool
+
+
+def merge_h2h_history(*row_sets) -> List[dict]:
+    merged: Dict[Tuple, dict] = {}
+    for rows in row_sets:
+        for row in rows or []:
+            if not isinstance(row, dict):
+                continue
+            match_date = parse_match_date(row.get("date"))
+            home = str(row.get("home") or "").strip()
+            away = str(row.get("away") or "").strip()
+            score = str(row.get("ft") or "").strip()
+            if not match_date or not home or not away or not re.fullmatch(r"\d+\s*-\s*\d+", score):
+                continue
+            key = (match_date.isoformat(), norm_name(home), norm_name(away), re.sub(r"\s+", "", score))
+            if key not in merged:
+                cleaned = dict(row)
+                cleaned["date"] = match_date.isoformat()
+                merged[key] = cleaned
+    return sorted(merged.values(), key=lambda r: parse_match_date(r.get("date")))
+
+
+def fetch_h2h_archive_for_country(country: str) -> List[dict]:
+    country_key = str(country or "").strip().casefold()
+    competitions = [
+        (name, details[1], details[2])
+        for name, details in LEAGUES.items()
+        if name.split(" - ", 1)[0].strip().casefold() == country_key
+        and details[1] and details[2] == "euro"
+    ]
+    if not competitions:
+        return []
+    rows: List[dict] = []
+    for league_name, _, _ in competitions:
+        try:
+            rows.extend(fetch_historical_odds_for_league(league_name))
+        except Exception:
+            continue
+    jobs = [
+        (league_name, season, f"{FDUK_BASE}/mmz4281/{season}/{code}.csv")
+        for league_name, code, _ in competitions
+        for season in H2H_ARCHIVE_SEASONS
+    ]
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        futs = {ex.submit(fetch_url_content, url, 6): (lg, s) for lg, s, url in jobs}
+        for fut in as_completed(futs):
+            lg, s = futs[fut]
+            try:
+                rows.extend(parse_fduk_csv(fut.result(), lg, s))
+            except Exception:
+                continue
+    return merge_h2h_history(rows)
+
+
+def check_primary_sources() -> Dict[str, bool]:
     status = {"Sofascore": False}
     try:
         today_iso = datetime.now(timezone.utc).date().strftime("%Y-%m-%d")
-        txt = fetch_url_content(f"{SOFASCORE_BASE}/sport/football/scheduled-events/{today_iso}", timeout=3)
-        payload = json.loads(txt)
+        payload = json.loads(fetch_url_content(f"{SOFASCORE_BASE}/sport/football/scheduled-events/{today_iso}", timeout=3))
         status["Sofascore"] = isinstance(payload, dict) and isinstance(payload.get("events"), list)
     except Exception:
         status["Sofascore"] = False
     return status
 
 
-@_cache_data(ttl=900)
-def fetch_sofascore_events(date_iso: str):
+def fetch_sofascore_events(date_iso: str) -> dict:
     events_map = {}
     try:
-        url = f"{SOFASCORE_BASE}/sport/football/scheduled-events/{date_iso}"
-        data = json.loads(fetch_url_content(url, timeout=5))
+        data = json.loads(fetch_url_content(f"{SOFASCORE_BASE}/sport/football/scheduled-events/{date_iso}", timeout=5))
         for ev in data.get("events", []):
             h = ev.get("homeTeam", {}).get("name", "")
             a = ev.get("awayTeam", {}).get("name", "")
@@ -404,37 +734,37 @@ def fetch_sofascore_events(date_iso: str):
             raw_ts = ev.get("startTimestamp")
             kickoff = datetime.fromtimestamp(raw_ts, tz=timezone.utc).strftime("%H:%M UTC") if raw_ts else "Scheduled"
             status_obj = ev.get("status", {}) or {}
-            home_score = _parse_score((ev.get("homeScore") or {}).get("current"))
-            away_score = _parse_score((ev.get("awayScore") or {}).get("current"))
-            completed = _match_is_completed(status_obj)
             events_map[(norm_name(h), norm_name(a))] = {
-                "id": ev.get("id"), "home": h, "away": a,
-                "tournament": unique or tournament, "category": category,
-                "kickoff": kickoff, "status": status_obj.get("description", status_obj.get("type", "")),
-                "completed": completed, "in_progress": _match_is_in_progress(status_obj),
-                "home_score": home_score, "away_score": away_score,
+                "id": ev.get("id"),
+                "home": h,
+                "away": a,
+                "tournament": unique or tournament,
+                "category": category,
+                "kickoff": kickoff,
+                "status": status_obj.get("description", status_obj.get("type", "")),
+                "completed": match_is_completed(status_obj),
+                "in_progress": match_is_in_progress(status_obj),
+                "home_score": parse_score((ev.get("homeScore") or {}).get("current")),
+                "away_score": parse_score((ev.get("awayScore") or {}).get("current")),
             }
     except Exception:
-        pass
+        logger.warning("SofaScore fetch failed for %s", date_iso, exc_info=True)
     return events_map
 
 
-def _sofascore_odds_for_event(event_id):
+def _sofascore_odds_for_event(event_id) -> Optional[dict]:
     if not event_id:
         return None
-    urls = (
+    for url in (
         f"{SOFASCORE_BASE}/event/{event_id}/odds/1",
         f"{SOFASCORE_BASE}/event/{event_id}/odds/1/all",
-    )
-    for url in urls:
+    ):
         try:
             data = json.loads(fetch_url_content(url, timeout=4))
             markets = data.get("markets", [])
             for market in markets:
                 market_name = str(market.get("marketName", market.get("name", ""))).lower()
                 choices = market.get("choices", [])
-                if not choices:
-                    continue
                 vals = {}
                 for choice in choices:
                     name = str(choice.get("name", "")).strip().lower()
@@ -454,7 +784,7 @@ def _sofascore_odds_for_event(event_id):
                     draw = vals.get("x") or vals.get("draw")
                     two = vals.get("2") or vals.get("away")
                     if one and draw and two:
-                        result = {"ms1": one, "ms0": draw, "ms2": two, "u25": None, "o25": None, "provider": "SofaScore"}
+                        res = {"ms1": one, "ms0": draw, "ms2": two, "u25": None, "o25": None, "provider": "SofaScore"}
                         for m2 in markets:
                             nm = str(m2.get("marketName", m2.get("name", ""))).lower()
                             if "over/under" in nm or "total goals" in nm:
@@ -464,95 +794,81 @@ def _sofascore_odds_for_event(event_id):
                                         v = float(c.get("decimalValue") or c.get("odds"))
                                     except (TypeError, ValueError):
                                         continue
-                                    if v > 1 and "2.5" in cn:
+                                    if v > 1.0 and "2.5" in cn:
                                         if "over" in cn:
-                                            result["o25"] = v
+                                            res["o25"] = v
                                         if "under" in cn:
-                                            result["u25"] = v
-                        return result
+                                            res["u25"] = v
+                        return res
         except Exception:
             continue
     return None
 
 
-def _sofa_event_matches_league(event, league_name):
+def _sofa_event_matches_league(event: dict, league_name: str) -> bool:
     country, _, competition = league_name.partition(" - ")
     category = re.sub(r"[^a-z0-9]+", " ", str(event.get("category", "")).lower()).strip()
     tournament = re.sub(r"[^a-z0-9]+", " ", str(event.get("tournament", "")).lower()).strip()
     country_norm = re.sub(r"[^a-z0-9]+", " ", country.lower()).strip()
-    country_aliases = {
+    aliases = {
         "usa": ("usa", "united states", "united states of america"),
         "south korea": ("south korea", "korea republic", "korea"),
         "netherlands": ("netherlands", "holland"),
     }
-    country_terms = country_aliases.get(country.lower(), (country_norm,))
-    country_ok = any(term and (term in category or term in tournament) for term in country_terms)
+    country_ok = any(term and (term in category or term in tournament) for term in aliases.get(country.lower(), (country_norm,)))
 
-    def tokens(text):
+    def tokens(text: str):
         text = unicodedata.normalize("NFKD", str(text).lower()).encode("ascii", "ignore").decode()
-        text = text.replace("laliga", "la liga")
-        return set(re.findall(r"[a-z0-9]+", text))
+        return set(re.findall(r"[a-z0-9]+", text.replace("laliga", "la liga")))
 
-    stop_words = {"league", "division", "football", "the", "of", "cup", "men"}
-    wanted = tokens(competition) - stop_words
+    stop = {"league", "division", "football", "the", "of", "cup", "men"}
+    wanted = tokens(competition) - stop
     found = tokens(event.get("tournament", ""))
     extra = (found - wanted) & {"2", "b", "ii", "women", "u19", "u21", "u23", "youth", "reserve", "reserves"}
     return country_ok and bool(wanted) and wanted <= found and not extra
 
 
-def _valid_decimal_odds(values):
+def _valid_decimal_odds(values) -> Optional[List[float]]:
     out = []
-    for value in values:
+    for v in values:
         try:
-            number = float(str(value).replace(",", ".").strip())
-            if 1.01 <= number <= 100:
-                out.append(number)
+            num = float(str(v).replace(",", ".").strip())
+            if 1.01 <= num <= 100.0:
+                out.append(num)
         except (TypeError, ValueError):
             continue
     return out[:3] if len(out) >= 3 else None
 
 
-def _mackolik_match_odds(match_id):
+def _mackolik_match_odds(match_id: str) -> Optional[dict]:
     try:
         html = fetch_url_content(MACKOLIK_MATCH_URL.format(match_id), timeout=5)
-        tables = re.findall(
-            r'<table[^>]*class=["\'][^"\']*iddaa-ms-h[^"\']*["\'][^>]*>(.*?)</table>',
-            html, re.S | re.I,
-        )
+        tables = re.findall(r'<table[^>]*class=["\'][^"\']*iddaa-ms-h[^"\']*["\'][^>]*>(.*?)</table>', html, re.S | re.I)
         for table in tables:
-            rows = re.findall(r'<tr(.*?)>(.*?)</tr>', table, re.S | re.I)
-            for attrs, row_html in rows:
-                if 'iddaa-tab-alt' in attrs.lower():
+            for attrs, row_html in re.findall(r'<tr(.*?)>(.*?)</tr>', table, re.S | re.I):
+                if "iddaa-tab-alt" in attrs.lower():
                     continue
-                cells = [re.sub(r'<[^>]+>', ' ', cell) for cell in re.findall(r'<td[^>]*>(.*?)</td>', row_html, re.S | re.I)]
-                cells = [re.sub(r'\s+', ' ', x).strip() for x in cells]
+                cells = [re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", c)).strip() for c in re.findall(r"<td[^>]*>(.*?)</td>", row_html, re.S | re.I)]
                 prices = _valid_decimal_odds(cells)
                 if prices:
-                    return {"ms1": prices[0], "ms0": prices[1], "ms2": prices[2],
-                            "u25": None, "o25": None, "provider": "Mackolik archive"}
+                    return {"ms1": prices[0], "ms0": prices[1], "ms2": prices[2], "u25": None, "o25": None, "provider": "Mackolik archive"}
     except Exception:
         pass
     return None
 
 
-@_cache_data(ttl=900)
-def fetch_fallback_odds_sources(date_iso: str, fixture_pairs: tuple = ()):
+def fetch_fallback_odds_sources(date_iso: str, fixture_pairs: tuple = ()) -> dict:
     odds_map = {}
     target_pairs = list(fixture_pairs or ())
     try:
-        parsed_date = datetime.strptime(date_iso, "%Y-%m-%d")
-        date_arg = parsed_date.strftime("%d/%m/%Y")
-        feed_url = f"{MACKOLIK_LIVE_DATA}?{urlencode({'date': date_arg})}"
-        payload = json.loads(fetch_url_content(feed_url, timeout=5))
+        date_arg = datetime.strptime(date_iso, "%Y-%m-%d").strftime("%d/%m/%Y")
+        payload = json.loads(fetch_url_content(f"{MACKOLIK_LIVE_DATA}?{urlencode({'date': date_arg})}", timeout=5))
         for row in payload.get("m", []) if isinstance(payload, dict) else []:
             try:
                 if len(row) <= 23 or row[23] != 1 or not row[0] or not row[2] or not row[4]:
                     continue
                 home, away, match_id = str(row[2]), str(row[4]), str(row[0])
-                if target_pairs and not any(
-                    teams_equal(home, pair[0]) and teams_equal(away, pair[1])
-                    for pair in target_pairs
-                ):
+                if target_pairs and not any(teams_equal(home, p[0]) and teams_equal(away, p[1]) for p in target_pairs):
                     continue
                 prices = _mackolik_match_odds(match_id)
                 if prices:
@@ -564,14 +880,12 @@ def fetch_fallback_odds_sources(date_iso: str, fixture_pairs: tuple = ()):
     return odds_map
 
 
-@_cache_data(ttl=3600)
-def fetch_soccerstats_standings(ss_code: str):
+def fetch_soccerstats_standings(ss_code: Optional[str]) -> List[dict]:
     if not ss_code:
         return []
     standings = []
     try:
-        url = f"{SOCCERSTATS_BASE}/latest.asp?league={ss_code}"
-        html = fetch_url_content(url, timeout=4)
+        html = fetch_url_content(f"{SOCCERSTATS_BASE}/latest.asp?league={ss_code}", timeout=4)
         rows = re.findall(r"<tr[^>]*class=['\"][^'\"]*\b(?:odd|even)\b[^'\"]*['\"][^>]*>(.*?)</tr>", html, re.S | re.I)
         for pos, row in enumerate(rows, 1):
             cells = [re.sub(r"<[^>]+>", "", c).strip() for c in re.findall(r"<td[^>]*>(.*?)</td>", row, re.S | re.I)]
@@ -597,15 +911,13 @@ def fetch_soccerstats_standings(ss_code: str):
     return standings
 
 
-@_cache_data(ttl=900)
-def fetch_fixtures_for_league(league_name: str, date_yyyymmdd: str, date_iso: str):
+def fetch_fixtures_for_league(league_name: str, date_yyyymmdd: str, date_iso: str) -> List[dict]:
     slug, _, _, _ = LEAGUES[league_name]
     sofa_events = fetch_sofascore_events(date_iso)
-    fixtures_by_pair = {}
+    fixtures_by_pair: Dict[tuple, dict] = {}
 
     try:
-        url = f"{ESPN_BASE}/{slug}/scoreboard?dates={date_yyyymmdd}"
-        data = json.loads(fetch_url_content(url, timeout=5))
+        data = json.loads(fetch_url_content(f"{ESPN_BASE}/{slug}/scoreboard?dates={date_yyyymmdd}", timeout=5))
         for ev in data.get("events", []):
             comp = ev.get("competitions", [{}])[0]
             comps = comp.get("competitors", [])
@@ -615,53 +927,46 @@ def fetch_fixtures_for_league(league_name: str, date_yyyymmdd: str, date_iso: st
             a_obj = next((c for c in comps if c.get("homeAway") == "away"), comps[1])
             home = h_obj.get("team", {}).get("displayName", "Home")
             away = a_obj.get("team", {}).get("displayName", "Away")
-            raw_dt = ev.get("date", "")
             try:
-                parsed_kickoff = datetime.fromisoformat(str(raw_dt).replace("Z", "+00:00"))
-                if parsed_kickoff.tzinfo is None:
-                    parsed_kickoff = parsed_kickoff.replace(tzinfo=timezone.utc)
-                kickoff = parsed_kickoff.astimezone(timezone.utc).strftime("%H:%M UTC")
+                dt = datetime.fromisoformat(str(ev.get("date", "")).replace("Z", "+00:00"))
+                dt = dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+                kickoff = dt.strftime("%H:%M UTC")
             except (TypeError, ValueError):
                 kickoff = "Scheduled"
-            pair = (norm_name(home), norm_name(away))
-            event_status = ev.get("status", {}) or {}
-            status_type = event_status.get("type", {}) or {}
-            completed = _match_is_completed(status_type)
-            home_score = _parse_score(h_obj.get("score"))
-            away_score = _parse_score(a_obj.get("score"))
+            status_type = (ev.get("status", {}) or {}).get("type", {}) or {}
             odds = None
             odds_arr = comp.get("odds", [])
             if odds_arr:
                 o = odds_arr[0]
-                h_ml = _ml_to_decimal(o.get("homeTeamOdds", {}).get("moneyLine"))
-                a_ml = _ml_to_decimal(o.get("awayTeamOdds", {}).get("moneyLine"))
-                d_ml = _ml_to_decimal(o.get("drawOdds", {}).get("moneyLine"))
+                h_ml = ml_to_decimal(o.get("homeTeamOdds", {}).get("moneyLine"))
+                a_ml = ml_to_decimal(o.get("awayTeamOdds", {}).get("moneyLine"))
+                d_ml = ml_to_decimal(o.get("drawOdds", {}).get("moneyLine"))
                 if h_ml and a_ml and d_ml:
                     odds = {
                         "ms1": h_ml, "ms0": d_ml, "ms2": a_ml,
-                        "u25": _ml_to_decimal(o.get("underOdds")),
-                        "o25": _ml_to_decimal(o.get("overOdds")),
+                        "u25": ml_to_decimal(o.get("underOdds")),
+                        "o25": ml_to_decimal(o.get("overOdds")),
                         "provider": o.get("provider", {}).get("name", "ESPN Odds"),
                     }
-            fixtures_by_pair[pair] = {
+            fixtures_by_pair[(norm_name(home), norm_name(away))] = {
                 "home": home, "away": away, "kickoff": kickoff, "odds": odds,
                 "status": status_type.get("detail") or status_type.get("description") or status_type.get("name", ""),
-                "completed": completed, "in_progress": _match_is_in_progress(status_type),
-                "home_score": home_score, "away_score": away_score,
+                "completed": match_is_completed(status_type),
+                "in_progress": match_is_in_progress(status_type),
+                "home_score": parse_score(h_obj.get("score")),
+                "away_score": parse_score(a_obj.get("score")),
             }
     except Exception:
-        pass
+        logger.warning("ESPN scoreboard fetch failed for %s", league_name, exc_info=True)
 
     for pair, sofa in sofa_events.items():
         if not _sofa_event_matches_league(sofa, league_name):
             continue
-        existing_pair = next(
-            (existing for existing, item in fixtures_by_pair.items()
-             if teams_equal(item.get("home", ""), sofa.get("home", ""))
-             and teams_equal(item.get("away", ""), sofa.get("away", ""))),
+        existing = next(
+            (k for k, v in fixtures_by_pair.items() if teams_equal(v["home"], sofa["home"]) and teams_equal(v["away"], sofa["away"])),
             None,
         )
-        if existing_pair is None:
+        if existing is None:
             fixtures_by_pair[pair] = {
                 "home": sofa["home"], "away": sofa["away"],
                 "kickoff": sofa.get("kickoff", "Scheduled"), "odds": None,
@@ -670,18 +975,12 @@ def fetch_fixtures_for_league(league_name: str, date_yyyymmdd: str, date_iso: st
                 "home_score": sofa.get("home_score"), "away_score": sofa.get("away_score"),
             }
 
-    fallback_odds = fetch_fallback_odds_sources(
-        date_iso, tuple((item["home"], item["away"]) for item in fixtures_by_pair.values())
-    )
-
+    fallback_odds = fetch_fallback_odds_sources(date_iso, tuple((v["home"], v["away"]) for v in fixtures_by_pair.values()))
     fixtures = []
-    for _, item in fixtures_by_pair.items():
+    for item in fixtures_by_pair.values():
         home, away = item["home"], item["away"]
         sofa = next(
-            (candidate for candidate in sofa_events.values()
-             if _sofa_event_matches_league(candidate, league_name)
-             and teams_equal(candidate.get("home", ""), home)
-             and teams_equal(candidate.get("away", ""), away)),
+            (c for c in sofa_events.values() if _sofa_event_matches_league(c, league_name) and teams_equal(c["home"], home) and teams_equal(c["away"], away)),
             None,
         )
         if sofa and sofa.get("completed") and sofa.get("home_score") is not None and sofa.get("away_score") is not None:
@@ -693,8 +992,6 @@ def fetch_fixtures_for_league(league_name: str, date_yyyymmdd: str, date_iso: st
         elif sofa and sofa.get("in_progress"):
             item["in_progress"] = True
             item["status"] = sofa.get("status", "In progress")
-            item["home_score"] = sofa.get("home_score", item.get("home_score"))
-            item["away_score"] = sofa.get("away_score", item.get("away_score"))
         sources = ["ESPN"] if item.get("odds") else []
         if sofa:
             sources.append("SofaScore fixture")
@@ -702,243 +999,64 @@ def fetch_fixtures_for_league(league_name: str, date_yyyymmdd: str, date_iso: st
         if not odds and sofa and sofa.get("id"):
             odds = _sofascore_odds_for_event(sofa["id"])
         if not odds:
-            mackolik_pair = next((k for k in fallback_odds if teams_equal(k[0], home) and teams_equal(k[1], away)), None)
-            if mackolik_pair:
-                odds = fallback_odds[mackolik_pair]
+            mk = next((k for k in fallback_odds if teams_equal(k[0], home) and teams_equal(k[1], away)), None)
+            if mk:
+                odds = fallback_odds[mk]
         if odds:
             sources.append(odds.get("provider", "External odds"))
-            ms1, ms0, ms2 = odds["ms1"], odds["ms0"], odds["ms2"]
-            u25, o25 = odds.get("u25"), odds.get("o25")
-            has_market_odds = True
+            ms1, ms0, ms2, u25, o25 = odds["ms1"], odds["ms0"], odds["ms2"], odds.get("u25"), odds.get("o25")
+            has_live = True
             odds_source = odds.get("provider", "External odds")
         else:
             ms1, ms0, ms2, u25, o25 = 2.60, 3.25, 2.60, None, None
-            has_market_odds = False
-            odds_source = "Unavailable — model estimate required"
+            has_live = False
+            odds_source = "Unavailable — model estimate"
+        completed = bool(item.get("completed")) and item.get("home_score") is not None and item.get("away_score") is not None
+        in_progress = bool(item.get("in_progress")) and not completed
+        label = (
+            f"{home} vs {away} ({item['kickoff']} • FT {item['home_score']}-{item['away_score']})"
+            if completed
+            else (
+                f"{home} vs {away} (LIVE • {item.get('status') or 'In progress'})"
+                if in_progress
+                else (
+                    f"{home} vs {away} ({item['kickoff']} • 1: {ms1:.2f} | X: {ms0:.2f} | 2: {ms2:.2f})"
+                    if has_live
+                    else f"{home} vs {away} ({item['kickoff']} • market odds unavailable)"
+                )
+            )
+        )
         fixtures.append({
-            "home": home, "away": away, "kickoff": item.get("kickoff", "Scheduled"),
+            "home": home, "away": away, "kickoff": item["kickoff"],
             "ms1": ms1, "ms0": ms0, "ms2": ms2, "u25": u25, "o25": o25,
-            "has_live": has_market_odds, "has_live_ou": bool(u25 and o25), "odds_source": odds_source,
-            "status": item.get("status", ""),
-            "completed": bool(item.get("completed")) and item.get("home_score") is not None and item.get("away_score") is not None,
-            "in_progress": bool(item.get("in_progress")) and not bool(item.get("completed")),
+            "has_live": has_live, "has_live_ou": bool(u25 and o25), "odds_source": odds_source,
+            "status": item.get("status", ""), "completed": completed, "in_progress": in_progress,
             "home_score": item.get("home_score"), "away_score": item.get("away_score"),
             "provider": " + ".join(dict.fromkeys(sources)) or "Fixture source only",
-            "label": (
-                f"{home} vs {away} ({item.get('kickoff', 'Scheduled')} • FT {item.get('home_score')}-{item.get('away_score')})"
-                if bool(item.get("completed")) and item.get("home_score") is not None and item.get("away_score") is not None
-                else (
-                    f"{home} vs {away} (LIVE • {item.get('home_score')}-{item.get('away_score')})"
-                    if bool(item.get("in_progress")) and item.get("home_score") is not None and item.get("away_score") is not None
-                    else (
-                        f"{home} vs {away} (LIVE • {item.get('status') or 'In progress'})" if bool(item.get("in_progress"))
-                        else (
-                            f"{home} vs {away} ({item.get('kickoff', 'Scheduled')} • 1: {ms1:.2f} | X: {ms0:.2f} | 2: {ms2:.2f})"
-                            if has_market_odds
-                            else f"{home} vs {away} ({item.get('kickoff', 'Scheduled')} • market odds unavailable)"
-                        )
-                    )
-                )
-            ),
+            "label": label,
         })
     return sorted(fixtures, key=lambda x: x["kickoff"])
 
 
-@_cache_data(ttl=3600)
-def fetch_all_teams_in_league(league_name: str):
+def fetch_all_teams_in_league(league_name: str) -> List[str]:
     slug, _, _, _ = LEAGUES[league_name]
     teams = set()
     try:
-        url = f"{ESPN_BASE}/{slug}/teams"
-        data = json.loads(fetch_url_content(url, timeout=4))
+        data = json.loads(fetch_url_content(f"{ESPN_BASE}/{slug}/teams", timeout=5))
         for sp in data.get("sports", []):
             for lg in sp.get("leagues", []):
-                for t_wrap in lg.get("teams", []):
-                    t_name = t_wrap.get("team", {}).get("displayName")
-                    if t_name:
-                        teams.add(t_name)
+                for tw in lg.get("teams", []):
+                    name = tw.get("team", {}).get("displayName")
+                    if name:
+                        teams.add(name)
     except Exception:
         pass
     return sorted(teams)
 
 
-def parse_fduk_csv(text: str, league_name: str, season_tag: str):
-    rows = []
-    for r in csv.DictReader(io.StringIO(text)):
-        try:
-            h = r.get("HomeTeam") or r.get("Home")
-            a = r.get("AwayTeam") or r.get("Away")
-            hg_raw = r.get("FTHG") if r.get("FTHG") not in (None, "") else r.get("HG")
-            ag_raw = r.get("FTAG") if r.get("FTAG") not in (None, "") else r.get("AG")
-            if not (h and a and hg_raw not in (None, "") and ag_raw not in (None, "")):
-                continue
-            hg_num, ag_num = float(hg_raw), float(ag_raw)
-            if (not math.isfinite(hg_num) or not math.isfinite(ag_num)
-                    or hg_num < 0 or ag_num < 0
-                    or not hg_num.is_integer() or not ag_num.is_integer()):
-                continue
-
-            raw_prices = (
-                r.get("B365H") or r.get("AvgH") or r.get("MaxH") or r.get("B365CH") or r.get("AvgCH") or r.get("PSCH") or r.get("MaxCH"),
-                r.get("B365D") or r.get("AvgD") or r.get("MaxD") or r.get("B365CD") or r.get("AvgCD") or r.get("PSCD") or r.get("MaxCD"),
-                r.get("B365A") or r.get("AvgA") or r.get("MaxA") or r.get("B365CA") or r.get("AvgCA") or r.get("PSCA") or r.get("MaxCA"),
-            )
-            parsed_prices = []
-            for raw_price in raw_prices:
-                try:
-                    value = float(str(raw_price).replace(",", ".")) if raw_price not in (None, "") else None
-                    parsed_prices.append(value if value is not None and math.isfinite(value) and 1.01 <= value <= 100.0 else None)
-                except (TypeError, ValueError):
-                    parsed_prices.append(None)
-            if all(value is not None for value in parsed_prices):
-                ms1, ms0, ms2 = parsed_prices
-            else:
-                ms1 = ms0 = ms2 = None
-
-            def parse_ou(raw):
-                try:
-                    value = float(str(raw).replace(",", ".")) if raw not in (None, "") else None
-                    return value if value is not None and math.isfinite(value) and 1.01 <= value <= 100.0 else None
-                except (TypeError, ValueError):
-                    return None
-
-            ht_h, ht_a = r.get("HTHG"), r.get("HTAG")
-            try:
-                ht_str = f"{int(float(ht_h))}-{int(float(ht_a))}" if ht_h not in (None, "") and ht_a not in (None, "") else "-"
-            except (TypeError, ValueError, OverflowError):
-                ht_str = "-"
-            rows.append({
-                "date": r.get("Date", "-"), "season": r.get("Season") or season_tag,
-                "league": league_name, "home": h.strip(), "away": a.strip(),
-                "ms1": ms1, "ms0": ms0, "ms2": ms2,
-                "u25": parse_ou(r.get("B365<2.5") or r.get("Avg<2.5")),
-                "o25": parse_ou(r.get("B365>2.5") or r.get("Avg>2.5")),
-                "ht": ht_str, "ft": f"{int(hg_num)}-{int(ag_num)}",
-            })
-        except (TypeError, ValueError, AttributeError, OverflowError):
-            continue
-    return rows
-
-
-@_cache_data(ttl=3600)
-def fetch_historical_odds_for_league(league_name: str):
-    _, code, kind, _ = LEAGUES[league_name]
-    if not code:
-        return []
-    rows = []
-    if kind == "euro":
-        urls = [(s, f"{FDUK_BASE}/mmz4281/{s}/{code}.csv") for s in SEASONS]
-        with ThreadPoolExecutor(max_workers=5) as ex:
-            futs = {ex.submit(fetch_url_content, u, 5): s for s, u in urls}
-            by_season = {}
-            for fut in as_completed(futs):
-                s = futs[fut]
-                try:
-                    by_season[s] = parse_fduk_csv(fut.result(), league_name, s)
-                except Exception:
-                    by_season[s] = []
-            for s in SEASONS:
-                rows.extend(by_season.get(s, []))
-    elif kind == "extra":
-        try:
-            rows.extend(parse_fduk_csv(fetch_url_content(f"{FDUK_BASE}/new/{code}.csv", 5), league_name, "latest"))
-        except Exception:
-            pass
-    return rows
-
-
-def merge_h2h_history(*row_sets):
-    merged = {}
-    for rows in row_sets:
-        for row in rows or []:
-            if not isinstance(row, dict):
-                continue
-            match_date = parse_match_date(row.get("date"))
-            home, away = str(row.get("home") or "").strip(), str(row.get("away") or "").strip()
-            score = str(row.get("ft") or "").strip()
-            if not match_date or not home or not away or not re.fullmatch(r"\d+\s*-\s*\d+", score):
-                continue
-            key = (match_date.isoformat(), norm_name(home), norm_name(away), re.sub(r"\s+", "", score))
-            if key not in merged:
-                cleaned = dict(row)
-                cleaned["date"] = match_date.isoformat()
-                merged[key] = cleaned
-    return sorted(merged.values(), key=lambda row: parse_match_date(row.get("date")))
-
-
-def recent_h2h_matches(rows, home_team, away_team, before_date=None, limit=None):
-    selected = []
-    cutoff = parse_match_date(before_date) if before_date is not None else None
-    for row in rows or []:
-        try:
-            match_date = parse_match_date(row.get("date"))
-            if match_date is None or (cutoff is not None and match_date >= cutoff):
-                continue
-            direct = teams_equal(home_team, row.get("home", "")) and teams_equal(away_team, row.get("away", ""))
-            reverse = teams_equal(away_team, row.get("home", "")) and teams_equal(home_team, row.get("away", ""))
-            if direct or reverse:
-                selected.append((match_date, row))
-        except (AttributeError, TypeError):
-            continue
-    selected.sort(key=lambda item: item[0])
-    result = [row for _, row in selected]
-    return result[-int(limit):] if limit is not None and int(limit) > 0 else result
-
-
-@_cache_data(ttl=86400, show_spinner=False)
-def fetch_h2h_archive_for_country(country: str):
-    country_key = str(country or "").strip().casefold()
-    competitions = [
-        (name, details[1], details[2])
-        for name, details in LEAGUES.items()
-        if name.split(" - ", 1)[0].strip().casefold() == country_key
-        and details[1] and details[2] == "euro"
-    ]
-    if not competitions:
-        return []
-    rows = []
-    for league_name, _, _ in competitions:
-        try:
-            rows.extend(fetch_historical_odds_for_league(league_name))
-        except Exception:
-            continue
-    jobs = [
-        (league_name, season, f"{FDUK_BASE}/mmz4281/{season}/{code}.csv")
-        for league_name, code, _ in competitions
-        for season in H2H_ARCHIVE_SEASONS
-    ]
-    if jobs:
-        with ThreadPoolExecutor(max_workers=8) as executor:
-            futures = {executor.submit(fetch_url_content, url, 5): (league_name, season)
-                       for league_name, season, url in jobs}
-            for future in as_completed(futures):
-                league_name, season = futures[future]
-                try:
-                    rows.extend(parse_fduk_csv(future.result(), league_name, season))
-                except Exception:
-                    continue
-    return merge_h2h_history(rows)
-
-
-@_cache_data(ttl=3600)
-def load_global_historical_pool():
-    pool = []
-    coded = [lg for lg, (_, code, _, _) in LEAGUES.items() if code]
-    with ThreadPoolExecutor(max_workers=10) as ex:
-        futs = [ex.submit(fetch_historical_odds_for_league, lg) for lg in coded]
-        for fut in as_completed(futs):
-            try:
-                pool.extend(fut.result())
-            except Exception:
-                continue
-    return pool
-
-
-@_cache_data(ttl=300, show_spinner=False)
-def _footyferret_json(path: str):
+def _footyferret_json(path: str) -> dict:
     try:
-        raw = fetch_url_content(f"{FOOTYFERRET_API}/{path.lstrip('/')}", timeout=6)
-        payload = json.loads(raw)
+        payload = json.loads(fetch_url_content(f"{FOOTYFERRET_API}/{path.lstrip('/')}", timeout=6))
         if isinstance(payload, dict) and payload.get("error"):
             return {}
         return payload if isinstance(payload, dict) else {}
@@ -946,207 +1064,442 @@ def _footyferret_json(path: str):
         return {}
 
 
-def _ff_player_names(lineup):
-    players = lineup.get("players", []) if isinstance(lineup, dict) else []
-    if not isinstance(players, list):
-        return []
-    names = []
-    for player in players:
-        if not isinstance(player, dict):
-            continue
-        role = str(player.get("role", player.get("status", ""))).strip().lower()
-        player_obj = player.get("player", {})
-        player_obj = player_obj if isinstance(player_obj, dict) else {}
-        if role in ("starter", "starting", "xi", "start") or player.get("started") is True:
-            name = player.get("name") or player_obj.get("name")
-            if name and str(name).strip():
-                names.append(str(name).strip())
-    if not names and len(players) == 11 and all(isinstance(x, dict) for x in players):
-        for player in players:
-            player_obj = player.get("player", {})
-            player_obj = player_obj if isinstance(player_obj, dict) else {}
-            name = player.get("name") or player_obj.get("name")
-            if name and str(name).strip():
-                names.append(str(name).strip())
-    return names
-
-
-def _is_complete_starting_xi(names):
-    if not isinstance(names, (list, tuple)) or len(names) != 11:
-        return False
-    normalized = [norm_name(name) for name in names]
-    return all(normalized) and len(set(normalized)) == 11
-
-
-def _is_pre_kickoff_timestamp(published_utc, kickoff_utc):
-    if not published_utc or not kickoff_utc:
-        return False
-    try:
-        published = datetime.fromisoformat(str(published_utc).replace("Z", "+00:00"))
-        kickoff = datetime.fromisoformat(str(kickoff_utc).replace("Z", "+00:00"))
-        if published.tzinfo is None or kickoff.tzinfo is None:
-            return False
-        return published.astimezone(timezone.utc) < kickoff.astimezone(timezone.utc)
-    except (TypeError, ValueError):
-        return False
-
-
-def _ff_team_label(value):
-    if isinstance(value, dict):
-        return str(value.get("name") or value.get("display_name") or value.get("short_name") or "")
-    return str(value or "")
-
-
-def _ff_lineup_for_team(team_data, before_utc=None):
-    data = team_data.get("data", {}) if isinstance(team_data, dict) else {}
-    sheet = data.get("sheet") or data.get("lineup")
-    if not isinstance(sheet, dict):
-        return []
-    kickoff = sheet.get("kickoff_utc")
-    if before_utc:
-        if not kickoff:
-            return []
-        try:
-            prior_dt = datetime.fromisoformat(str(kickoff).replace("Z", "+00:00"))
-            fixture_dt = datetime.fromisoformat(str(before_utc).replace("Z", "+00:00"))
-            if prior_dt.tzinfo is None or fixture_dt.tzinfo is None or prior_dt >= fixture_dt:
-                return []
-        except (TypeError, ValueError):
-            return []
-    return _ff_player_names(sheet)
-
-
-@_cache_data(ttl=300, show_spinner=False)
-def fetch_automated_team_intelligence(match_date_iso: str, home_team: str, away_team: str):
+def fetch_automated_team_intelligence(match_date_iso: str, home_team: str, away_team: str) -> dict:
     result = {
         "available": False, "provider": "Footy Ferret", "updated_utc": None,
-        "match_url": None, "home": {"predicted": [], "confirmed": [], "news": [], "missing": []},
+        "match_url": None,
+        "home": {"predicted": [], "confirmed": [], "news": [], "missing": []},
         "away": {"predicted": [], "confirmed": [], "news": [], "missing": []},
-        "status": "No matching team-news record found", "lineups_confirmed": False,
+        "status": "Feed disabled: provider licence excludes betting analysis on free tier",
+        "licence_required": True, "lineups_confirmed": False,
     }
     if not FOOTYFERRET_BETTING_LICENSE:
-        result["status"] = "Feed disabled: provider licence does not permit betting analysis on the free tier"
-        result["licence_required"] = True
         return result
-
-    day_payload = _footyferret_json(f"days/{match_date_iso}.json")
-    day = day_payload.get("data", {})
+    result["licence_required"] = False
+    result["status"] = "No matching team-news record found"
+    day_data = _footyferret_json(f"days/{match_date_iso}.json").get("data", {})
     match_row = None
-    for group in day.get("groups", []):
-        for candidate in group.get("matches", []):
-            h = candidate.get("home", {})
-            a = candidate.get("away", {})
-            hn = h.get("name", "") if isinstance(h, dict) else str(h)
-            an = a.get("name", "") if isinstance(a, dict) else str(a)
+    for group in day_data.get("groups", []):
+        for cand in group.get("matches", []):
+            hn = cand.get("home", {}).get("name", "") if isinstance(cand.get("home"), dict) else str(cand.get("home", ""))
+            an = cand.get("away", {}).get("name", "") if isinstance(cand.get("away"), dict) else str(cand.get("away", ""))
             if teams_equal(hn, home_team) and teams_equal(an, away_team):
-                match_row = candidate
+                match_row = cand
                 break
         if match_row:
             break
     if not match_row or not match_row.get("slug"):
         return result
-
-    match_payload = _footyferret_json(f"matches/{match_row['slug']}.json")
-    data = match_payload.get("data", {})
+    payload = _footyferret_json(f"matches/{match_row['slug']}.json")
+    data = payload.get("data", {})
     if not data:
         return result
     result["available"] = True
-    result["match_url"] = match_payload.get("url") or f"https://footyferret.com/matches/{match_row['slug']}"
-    result["updated_utc"] = match_payload.get("updated_utc")
-    result["status"] = str((data.get("match") or {}).get("state", match_row.get("state", "Fixture found")))
-
-    fixture_kickoff_utc = (data.get("match") or {}).get("kickoff_utc") or match_row.get("kickoff_utc")
-    sheets = data.get("sheets", []) or []
-    if not isinstance(sheets, list):
-        sheets = []
-    for sheet in sheets:
-        if not isinstance(sheet, dict):
-            continue
-        team_name = _ff_team_label(sheet.get("team", ""))
-        key = "home" if teams_equal(team_name, home_team) else ("away" if teams_equal(team_name, away_team) else None)
-        if key:
-            candidate_xi = _ff_player_names(sheet)
-            published_at = sheet.get("we_had_it_utc") or sheet.get("source_published_utc")
-            result[key]["lineup_candidate_count"] = len(candidate_xi)
-            result[key]["lineup_candidate_timestamp_valid"] = _is_pre_kickoff_timestamp(
-                published_at, fixture_kickoff_utc
-            )
-            if _is_complete_starting_xi(candidate_xi) and result[key]["lineup_candidate_timestamp_valid"]:
-                result[key]["confirmed"] = candidate_xi
-                result[key]["lineup_timestamp"] = published_at
-
-    reads = data.get("reads", []) or []
-    if not isinstance(reads, list):
-        reads = []
-    for read in reads:
-        if not isinstance(read, dict):
-            continue
-        team_name = _ff_team_label(read.get("team", ""))
-        key = "home" if teams_equal(team_name, home_team) else ("away" if teams_equal(team_name, away_team) else None)
-        if key:
-            missing_items = read.get("missing", [])
-            facts = read.get("facts", [])
-            result[key]["missing"] = [
-                x.get("name", "") for x in missing_items if isinstance(x, dict) and x.get("name")
-            ] if isinstance(missing_items, list) else []
-            result[key]["news"] = [str(x) for x in facts if str(x).strip()] if isinstance(facts, list) else []
-
-    sides = data.get("sides", []) or []
-    kickoff_utc = (data.get("match") or {}).get("kickoff_utc") or match_row.get("kickoff_utc")
-    for side in sides:
-        if not isinstance(side, dict):
-            continue
-        team_ref = side.get("team", {})
-        if not isinstance(team_ref, dict):
-            continue
-        team_name = _ff_team_label(team_ref)
-        key = "home" if teams_equal(team_name, home_team) else ("away" if teams_equal(team_name, away_team) else None)
-        team_slug = team_ref.get("slug")
-        if key and team_slug:
-            team_payload = _footyferret_json(f"teams/{team_slug}.json")
-            predicted = _ff_lineup_for_team(team_payload, kickoff_utc)
-            if predicted:
-                result[key]["predicted"] = predicted
-
-    result["lineups_confirmed"] = bool(
-        _is_complete_starting_xi(result["home"]["confirmed"])
-        and _is_complete_starting_xi(result["away"]["confirmed"])
-    )
-    if result["lineups_confirmed"]:
-        result["status"] = "Both starting XIs confirmed (11 unique players per team)"
-    elif result["home"].get("lineup_candidate_count") or result["away"].get("lineup_candidate_count"):
-        result["status"] = "Fixture found; lineup is incomplete or lacks a verified pre-kickoff timestamp"
-    else:
-        result["status"] = "Fixture found; confirmed lineups not yet available"
+    result["match_url"] = payload.get("url") or f"https://footyferret.com/matches/{match_row['slug']}"
+    result["updated_utc"] = payload.get("updated_utc")
+    result["status"] = str((data.get("match") or {}).get("state", "Fixture found"))
     return result
 
 
-def lineup_comparison(predicted, confirmed):
-    pred = {norm_name(x): x for x in predicted}
-    conf = {norm_name(x): x for x in confirmed}
-    return {
-        "retained": [name for key, name in pred.items() if key in conf],
-        "added": [name for key, name in conf.items() if key not in pred],
-        "dropped": [name for key, name in pred.items() if key not in conf],
-        "changes": len(pred.keys() ^ conf.keys()) // 2 if pred and conf else None,
-    }
-```
+# ============================================================================
+# MODULE: src\standings.py
+# ============================================================================
+"""Chronological standings, league baselines, and cross-season Davidson Elo."""
 
-#### `baseline_legacy.py`
-```python
-"""Faithful preservation of the original MODEL-CAL-20270101-R8 baseline model.
-
-Used exclusively for independent walk-forward A/B comparison and ablation
-testing against the rebuilt engine on unseen historical matches.
-"""
 
 import math
-from data_providers import LEAGUES, norm_name, parse_match_date, teams_equal
-
-LEGACY_ELO_HFA = 65.0
+from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
 
-def _legacy_current_season_matches(dated_rows, kind):
+
+def current_season_matches(dated_rows: Sequence[dict], league_name: str = "", kind: str = "euro") -> List[dict]:
+    """Select current-season matches using league-appropriate window sizes."""
+    if not dated_rows:
+        return []
+    if kind == "euro":
+        season = dated_rows[-1].get("season", "")
+        if season:
+            return [r for r in dated_rows if r.get("season") == season]
+    # Non-euro feeds sometimes omit clean season tags: use calendar year gap or
+    # league-specific game counts instead of hardcoding 306.
+    last_season = dated_rows[-1].get("season", "")
+    if last_season and last_season != "latest":
+        season_rows = [r for r in dated_rows if r.get("season") == last_season]
+        if len(season_rows) >= 10:
+            return season_rows
+    window = DEFAULT_EXTRA_SEASON_GAMES.get(league_name, 306)
+    return list(dated_rows[-window:])
+
+
+def compute_league_priors(matches: Iterable[dict]) -> dict:
+    """Compute strictly past league-specific scoring rates and Dirichlet-smoothed 1X2 rates."""
+    n = 0
+    hg_sum = ag_sum = 0.0
+    counts = [1.0, 1.0, 1.0]  # symmetric Dirichlet(1,1,1) smoothing
+    hppg_sum = appg_sum = 0.0
+
+    for m in matches or []:
+        score = parse_ft(m.get("ft"))
+        if score is None:
+            continue
+        hg, ag = score
+        n += 1
+        hg_sum += hg
+        ag_sum += ag
+        if hg > ag:
+            counts[0] += 1.0
+            hppg_sum += 3.0
+        elif hg == ag:
+            counts[1] += 1.0
+            hppg_sum += 1.0
+            appg_sum += 1.0
+        else:
+            counts[2] += 1.0
+            appg_sum += 3.0
+
+    if n == 0:
+        return {
+            "n": 0,
+            "home_goals": 1.35,
+            "away_goals": 1.15,
+            "total_goals": 2.50,
+            "home_ppg": 1.50,
+            "away_ppg": 1.20,
+            "outcome_counts": [1.0, 1.0, 1.0],
+            "outcome_probs": (1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0),
+        }
+
+    total_c = sum(counts)
+    return {
+        "n": n,
+        "home_goals": hg_sum / n,
+        "away_goals": ag_sum / n,
+        "total_goals": (hg_sum + ag_sum) / n,
+        "home_ppg": hppg_sum / n,
+        "away_ppg": appg_sum / n,
+        "outcome_counts": counts,
+        "outcome_probs": (counts[0] / total_c, counts[1] / total_c, counts[2] / total_c),
+    }
+
+
+def davidson_1x2_probs(
+    rating_home: float,
+    rating_away: float,
+    home_advantage: float = 55.0,
+    nu: float = 0.35,
+) -> Tuple[float, float, float]:
+    """Davidson (1970) 3-way Elo probability model.
+
+    With r = 10^((R_H + HA - R_A) / 400) and draw parameter nu >= 0:
+        P(1) = r / (r + 1 + 2*nu*sqrt(r))
+        P(X) = 2*nu*sqrt(r) / (r + 1 + 2*nu*sqrt(r))
+        P(2) = 1 / (r + 1 + 2*nu*sqrt(r))
+
+    Properties:
+      - Sums identically to 1.0.
+      - Uses exact Elo base-10 scaling (no arbitrary compression constant).
+      - Naturally decays P(X) -> 0 as strength gap grows.
+      - Symmetric when home_advantage == 0 and rating_home == rating_away.
+    """
+    diff = max(-1600.0, min(1600.0, (float(rating_home) + float(home_advantage) - float(rating_away)) / 400.0))
+    # Work in log space for full numerical stability
+    log_r = diff * math.log(10.0)
+    nu_safe = max(0.01, min(2.0, float(nu)))
+    log_h = log_r
+    log_d = math.log(2.0 * nu_safe) + 0.5 * log_r
+    log_a = 0.0
+    m = max(log_h, log_d, log_a)
+    eh, ed, ea = math.exp(log_h - m), math.exp(log_d - m), math.exp(log_a - m)
+    z = eh + ed + ea
+    return (eh / z, ed / z, ea / z)
+
+
+def fit_davidson_params(
+    elo_history: Sequence[Tuple[float, float, int]],
+    default_ha: float = 55.0,
+    default_nu: float = 0.35,
+    prior_strength: float = 20.0,
+) -> Tuple[float, float]:
+    """Fit league-specific (home_advantage, nu) by minimizing regularized NLL.
+
+    Uses only strictly past (rating_home, rating_away, actual_outcome) triples.
+    """
+    if len(elo_history) < 25:
+        return float(default_ha), float(default_nu)
+
+    ha = float(default_ha)
+    nu = float(default_nu)
+    log_nu = math.log(max(0.05, nu))
+    n = float(len(elo_history))
+
+    def loss(ha_val: float, log_nu_val: float) -> float:
+        nu_val = math.exp(max(-3.0, min(0.7, log_nu_val)))
+        total = 0.0
+        for rh, ra, y in elo_history:
+            p = davidson_1x2_probs(rh, ra, home_advantage=ha_val, nu=nu_val)
+            total -= math.log(max(1e-12, p[y]))
+        # Gentle shrinkage toward neutral prior for stability on small leagues
+        reg = (
+            prior_strength * ((ha_val - default_ha) / 100.0) ** 2
+            + prior_strength * (log_nu_val - math.log(max(0.05, default_nu))) ** 2
+        )
+        return (total + reg) / n
+
+    # Fast deterministic coordinate grid refinement (globally reliable, 2D only)
+    ha_step, lnu_step = 20.0, 0.25
+    best_loss = loss(ha, log_nu)
+    for _ in range(5):
+        improved = True
+        while improved:
+            improved = False
+            for d_ha, d_lnu in ((ha_step, 0), (-ha_step, 0), (0, lnu_step), (0, -lnu_step)):
+                cand_ha = max(-40.0, min(180.0, ha + d_ha))
+                cand_lnu = max(-2.2, min(0.5, log_nu + d_lnu))
+                c_loss = loss(cand_ha, cand_lnu)
+                if c_loss < best_loss - 1e-7:
+                    ha, log_nu, best_loss = cand_ha, cand_lnu, c_loss
+                    improved = True
+        ha_step *= 0.5
+        lnu_step *= 0.5
+
+    return round(ha, 2), round(math.exp(log_nu), 4)
+
+
+class CrossSeasonElo:
+    """League-isolated, venue-neutral Elo tracker with season mean reversion
+    and league-specific Davidson (HA, nu) calibration."""
+
+    def __init__(
+        self,
+        k_factor: float = DEFAULT_MODEL_CONFIG["elo_k"],
+        season_revert: float = DEFAULT_MODEL_CONFIG["elo_season_revert"],
+        default_ha: float = DEFAULT_MODEL_CONFIG["elo_default_ha"],
+        default_nu: float = DEFAULT_MODEL_CONFIG["elo_default_nu"],
+    ):
+        self.k_factor = float(k_factor)
+        self.season_revert = max(0.0, min(1.0, float(season_revert)))
+        self.default_ha = float(default_ha)
+        self.default_nu = float(default_nu)
+        self.ratings: Dict[str, float] = {}
+        self.last_season: Optional[str] = None
+        self.ha: float = self.default_ha
+        self.nu: float = self.default_nu
+        self.history_for_fit: List[Tuple[float, float, int]] = []
+        self._matches_since_fit: int = 0
+        self.matches_seen: int = 0
+
+    def _maybe_revert_season(self, season_tag: Optional[str]) -> None:
+        if season_tag and self.last_season and season_tag != self.last_season:
+            for team in list(self.ratings.keys()):
+                self.ratings[team] = 1500.0 + self.season_revert * (self.ratings[team] - 1500.0)
+        if season_tag:
+            self.last_season = season_tag
+
+    def get_rating(self, team: str) -> float:
+        return self.ratings.get(norm_name(team), 1500.0)
+
+    def predict(self, home_team: str, away_team: str) -> Tuple[float, float, float]:
+        rh = self.get_rating(home_team)
+        ra = self.get_rating(away_team)
+        return davidson_1x2_probs(rh, ra, home_advantage=self.ha, nu=self.nu)
+
+    def update(self, home_team: str, away_team: str, hg: int, ag: int, season: Optional[str] = None) -> None:
+        self._maybe_revert_season(season)
+        hk = norm_name(home_team)
+        ak = norm_name(away_team)
+        if not hk or not ak or hk == ak:
+            return
+        rh = self.ratings.get(hk, 1500.0)
+        ra = self.ratings.get(ak, 1500.0)
+        actual = 0 if hg > ag else (1 if hg == ag else 2)
+        # Record pre-match snapshot for online fitting of (HA, nu)
+        self.history_for_fit.append((rh, ra, actual))
+        probs = davidson_1x2_probs(rh, ra, home_advantage=self.ha, nu=self.nu)
+        # Expected score (W + 0.5*D) matches Elo conservation exactly
+        expected_h = probs[0] + 0.5 * probs[1]
+        score_h = 1.0 if hg > ag else (0.5 if hg == ag else 0.0)
+        # World Football Elo log-margin adjustment (bounded, smooth)
+        gd = abs(hg - ag)
+        if gd <= 1:
+            margin_mult = 1.0
+        elif gd == 2:
+            margin_mult = 1.5
+        else:
+            margin_mult = (11.0 + gd) / 8.0
+        margin_mult = min(2.25, margin_mult)
+        delta = self.k_factor * margin_mult * (score_h - expected_h)
+        self.ratings[hk] = rh + delta
+        self.ratings[ak] = ra - delta
+        self.matches_seen += 1
+        self._matches_since_fit += 1
+
+    def maybe_refit_params(self, refit_every: int = 50, force: bool = False) -> None:
+        if force or (self._matches_since_fit >= refit_every and len(self.history_for_fit) >= 25):
+            # Cap window to recent 1500 matches so league HA adapts to modern eras
+            recent = self.history_for_fit[-1500:]
+            self.ha, self.nu = fit_davidson_params(
+                recent, default_ha=self.default_ha, default_nu=self.default_nu
+            )
+            self._matches_since_fit = 0
+
+
+def build_standings_from_matches(
+    season_matches: Iterable[dict],
+    prior_venue_games: float = 6.0,
+    elo_ratings: Optional[Dict[str, float]] = None,
+    all_history_for_elo: Optional[Iterable[dict]] = None,
+) -> List[dict]:
+    """Build current-season league table with Bayesian-shrunk venue GF/G, GA/G, and PPG.
+
+    Unlike R8:
+      - Venue goal rates (GF/G, GA/G) are shrunk toward the league venue average
+        just like PPG, preventing 1-game 3.00 / 0.00 spikes.
+      - Elo ratings can be supplied from a CrossSeasonElo tracker built over
+        multi-season history instead of resetting to 1500 every August.
+      - Self-matches are rejected using normalized team identity (`teams_equal`).
+    """
+    table: Dict[str, dict] = {}
+    league_n = 0
+    league_hg = league_ag = league_hpts = league_apts = 0.0
+
+    for m in season_matches or []:
+        score = parse_ft(m.get("ft"))
+        h = str(m.get("home") or "").strip()
+        a = str(m.get("away") or "").strip()
+        if score is None or not h or not a or teams_equal(h, a):
+            continue
+        hg, ag = score
+        for team in (h, a):
+            if team not in table:
+                table[team] = {
+                    "Team": team, "P": 0, "W": 0, "D": 0, "L": 0,
+                    "GF": 0, "GA": 0, "Pts": 0,
+                    "HP": 0, "HPts": 0, "HGF": 0, "HGA": 0,
+                    "AP": 0, "APts": 0, "AGF": 0, "AGA": 0,
+                    "form": [],
+                }
+        league_n += 1
+        league_hg += hg
+        league_ag += ag
+        table[h]["P"] += 1
+        table[a]["P"] += 1
+        table[h]["HP"] += 1
+        table[a]["AP"] += 1
+        table[h]["GF"] += hg
+        table[h]["GA"] += ag
+        table[h]["HGF"] += hg
+        table[h]["HGA"] += ag
+        table[a]["GF"] += ag
+        table[a]["GA"] += hg
+        table[a]["AGF"] += ag
+        table[a]["AGA"] += hg
+        if hg > ag:
+            league_hpts += 3.0
+            table[h]["W"] += 1
+            table[h]["Pts"] += 3
+            table[h]["HPts"] += 3
+            table[a]["L"] += 1
+            table[h]["form"].append("W")
+            table[a]["form"].append("L")
+        elif hg < ag:
+            league_apts += 3.0
+            table[a]["W"] += 1
+            table[a]["Pts"] += 3
+            table[a]["APts"] += 3
+            table[h]["L"] += 1
+            table[a]["form"].append("W")
+            table[h]["form"].append("L")
+        else:
+            league_hpts += 1.0
+            league_apts += 1.0
+            table[h]["D"] += 1
+            table[a]["D"] += 1
+            table[h]["Pts"] += 1
+            table[a]["Pts"] += 1
+            table[h]["HPts"] += 1
+            table[a]["APts"] += 1
+            table[h]["form"].append("D")
+            table[a]["form"].append("D")
+
+    if not league_n:
+        return []
+
+    if elo_ratings is None:
+        elo_tracker = CrossSeasonElo()
+        elo_source = all_history_for_elo if all_history_for_elo is not None else season_matches
+        for _, m, hg, ag in sanitize_match_rows(elo_source):
+            elo_tracker.update(m["home"], m["away"], hg, ag, season=m.get("season"))
+            elo_tracker.maybe_refit_params(refit_every=100)
+        elo_tracker.maybe_refit_params(force=True)
+        elo_ratings = elo_tracker.ratings
+
+    lg_hgpg = league_hg / league_n
+    lg_agpg = league_ag / league_n
+    lg_hppg = league_hpts / league_n
+    lg_appg = league_apts / league_n
+    k = max(0.0, float(prior_venue_games))
+
+    ranked = sorted(table.values(), key=lambda x: (x["Pts"], x["GF"] - x["GA"], x["GF"]), reverse=True)
+    out = []
+    for pos, r in enumerate(ranked, 1):
+        p = max(r["P"], 1)
+        hp, ap = r["HP"], r["AP"]
+        # Bayesian empirical-Bayes shrinkage on ALL venue stats (fixes R8 unshrunk GF/GA)
+        home_gf = (r["HGF"] + k * lg_hgpg) / (hp + k)
+        home_ga = (r["HGA"] + k * lg_agpg) / (hp + k)
+        away_gf = (r["AGF"] + k * lg_agpg) / (ap + k)
+        away_ga = (r["AGA"] + k * lg_hgpg) / (ap + k)
+        home_ppg = (r["HPts"] + k * lg_hppg) / (hp + k)
+        away_ppg = (r["APts"] + k * lg_appg) / (ap + k)
+        elo_val = elo_ratings.get(norm_name(r["Team"]), 1500.0)
+        out.append({
+            "Pos": pos,
+            "Team": r["Team"],
+            "P": r["P"],
+            "HP": hp,
+            "AP": ap,
+            "W": r["W"],
+            "D": r["D"],
+            "L": r["L"],
+            "GF:GA": f"{r['GF']}:{r['GA']}",
+            "GD": f"{r['GF'] - r['GA']:+d}",
+            "Pts": r["Pts"],
+            "PPG": f"{r['Pts'] / p:.2f}",
+            "Home PPG": f"{home_ppg:.2f}",
+            "Home GF/G": f"{home_gf:.2f}",
+            "Home GA/G": f"{home_ga:.2f}",
+            "Home GF/G (raw)": f"{(r['HGF'] / hp) if hp else lg_hgpg:.2f}",
+            "Home GA/G (raw)": f"{(r['HGA'] / hp) if hp else lg_agpg:.2f}",
+            "Away PPG": f"{away_ppg:.2f}",
+            "Away GF/G": f"{away_gf:.2f}",
+            "Away GA/G": f"{away_ga:.2f}",
+            "Away GF/G (raw)": f"{(r['AGF'] / ap) if ap else lg_agpg:.2f}",
+            "Away GA/G (raw)": f"{(r['AGA'] / ap) if ap else lg_hgpg:.2f}",
+            "Last 5": " ".join(r["form"][-5:]),
+            "Elo": round(elo_val, 1),
+        })
+    return out
+
+
+# ============================================================================
+# MODULE: src\baseline_r8.py
+# ============================================================================
+"""Faithful reproduction of original MODEL-CAL-20270101-R8 baseline (M0).
+
+Used SOLELY as an immutable historical benchmark inside the ablation suite so
+every proposed fix is proven against the exact original model on identical
+unseen historical matches. Do not edit these formulas to improve M0.
+"""
+
+
+import math
+from typing import Dict, List, Optional, Tuple
+
+
+R8_ELO_HOME_ADVANTAGE_POINTS = 65.0
+
+
+def _r8_current_season_matches(dated_rows: List[dict], kind: str) -> List[dict]:
     if not dated_rows:
         return []
     if kind == "euro":
@@ -1155,9 +1508,9 @@ def _legacy_current_season_matches(dated_rows, kind):
     return dated_rows[-306:]
 
 
-def _legacy_build_standings(season_matches):
-    table = {}
-    elo = {}
+def _r8_build_standings(season_matches: List[dict]) -> List[dict]:
+    table: Dict[str, dict] = {}
+    elo: Dict[str, float] = {}
     league_n = 0
     league_hg = league_ag = league_hpts = league_apts = 0.0
     for m in season_matches:
@@ -1178,14 +1531,12 @@ def _legacy_build_standings(season_matches):
                 }
                 elo[team] = 1500.0
         rh, ra = elo[h], elo[a]
-        expected_h = 1.0 / (1.0 + 10.0 ** ((ra - (rh + LEGACY_ELO_HFA)) / 400.0))
+        expected_h = 1.0 / (1.0 + 10.0 ** ((ra - (rh + R8_ELO_HOME_ADVANTAGE_POINTS)) / 400.0))
         expected_a = 1.0 - expected_h
         if hg > ag:
-            score_h, score_a = 1.0, 0.0
-            home_pts, away_pts = 3, 0
+            score_h, score_a, home_pts, away_pts = 1.0, 0.0, 3, 0
         elif hg < ag:
-            score_h, score_a = 0.0, 1.0
-            home_pts, away_pts = 0, 3
+            score_h, score_a, home_pts, away_pts = 0.0, 1.0, 0, 3
         else:
             score_h = score_a = 0.5
             home_pts = away_pts = 1
@@ -1211,57 +1562,40 @@ def _legacy_build_standings(season_matches):
         table[a]["AGF"] += ag
         table[a]["AGA"] += hg
         if hg > ag:
-            table[h]["W"] += 1
-            table[h]["Pts"] += 3
-            table[h]["HPts"] += 3
-            table[a]["L"] += 1
-            table[h]["form"].append("W")
-            table[a]["form"].append("L")
+            table[h]["W"] += 1; table[h]["Pts"] += 3; table[h]["HPts"] += 3; table[a]["L"] += 1
+            table[h]["form"].append("W"); table[a]["form"].append("L")
         elif hg < ag:
-            table[a]["W"] += 1
-            table[a]["Pts"] += 3
-            table[a]["APts"] += 3
-            table[h]["L"] += 1
-            table[a]["form"].append("W")
-            table[h]["form"].append("L")
+            table[a]["W"] += 1; table[a]["Pts"] += 3; table[a]["APts"] += 3; table[h]["L"] += 1
+            table[a]["form"].append("W"); table[h]["form"].append("L")
         else:
-            table[h]["D"] += 1
-            table[a]["D"] += 1
-            table[h]["Pts"] += 1
-            table[a]["Pts"] += 1
-            table[h]["HPts"] += 1
-            table[a]["APts"] += 1
-            table[h]["form"].append("D")
-            table[a]["form"].append("D")
-
+            table[h]["D"] += 1; table[a]["D"] += 1
+            table[h]["Pts"] += 1; table[a]["Pts"] += 1
+            table[h]["HPts"] += 1; table[a]["APts"] += 1
+            table[h]["form"].append("D"); table[a]["form"].append("D")
     if not league_n:
         return []
-    league_home_gpg = league_hg / league_n
-    league_away_gpg = league_ag / league_n
-    league_home_ppg = league_hpts / league_n
-    league_away_ppg = league_apts / league_n
+    lg_hg, lg_ag = league_hg / league_n, league_ag / league_n
+    lg_hp, lg_ap = league_hpts / league_n, league_apts / league_n
     out = []
     for r in table.values():
-        p = max(r["P"], 1)
-        hp, ap = r["HP"], r["AP"]
-        home_gf = r["HGF"] / hp if hp else league_home_gpg
-        home_ga = r["HGA"] / hp if hp else league_away_gpg
-        away_gf = r["AGF"] / ap if ap else league_away_gpg
-        away_ga = r["AGA"] / ap if ap else league_home_gpg
-        home_ppg = (r["HPts"] + 4.0 * league_home_ppg) / (hp + 4.0)
-        away_ppg = (r["APts"] + 4.0 * league_away_ppg) / (ap + 4.0)
+        p, hp, ap = max(r["P"], 1), r["HP"], r["AP"]
         out.append({
             "Team": r["Team"], "P": r["P"], "HP": hp, "AP": ap,
-            "PPG": f"{r['Pts'] / p:.2f}", "Home PPG": f"{home_ppg:.2f}",
-            "Home GF/G": f"{home_gf:.2f}", "Home GA/G": f"{home_ga:.2f}",
-            "Away PPG": f"{away_ppg:.2f}", "Away GF/G": f"{away_gf:.2f}",
-            "Away GA/G": f"{away_ga:.2f}", "Last 5": " ".join(r["form"][-5:]),
+            "PPG": f"{r['Pts'] / p:.2f}",
+            "Home PPG": f"{(r['HPts'] + 4.0 * lg_hp) / (hp + 4.0):.2f}",
+            "Home GF/G": f"{r['HGF'] / hp if hp else lg_hg:.2f}",
+            "Home GA/G": f"{r['HGA'] / hp if hp else lg_ag:.2f}",
+            "Away PPG": f"{(r['APts'] + 4.0 * lg_ap) / (ap + 4.0):.2f}",
+            "Away GF/G": f"{r['AGF'] / ap if ap else lg_ag:.2f}",
+            "Away GA/G": f"{r['AGA'] / ap if ap else lg_hg:.2f}",
+            "Last 5": " ".join(r["form"][-5:]),
             "Elo": round(elo[r["Team"]], 1),
         })
     return out
 
 
-def _legacy_symmetric_curve(diff, scale=1.65, base_draw=0.30):
+def _r8_symmetric_curve(diff: float, scale: float = 1.65, base_draw: float = 0.30) -> Tuple[float, float, float]:
+    diff = float(diff) if math.isfinite(diff) else 0.0
     draw_p = max(0.16, min(0.42, base_draw * math.exp(-0.30 * min(diff * diff, 100.0))))
     rem = 1.0 - draw_p
     z = max(-50.0, min(50.0, -scale * diff))
@@ -1269,34 +1603,21 @@ def _legacy_symmetric_curve(diff, scale=1.65, base_draw=0.30):
     return rem * home_share * 100.0, draw_p * 100.0, rem * (1.0 - home_share) * 100.0
 
 
-def _legacy_fair_round(p1, px, p2):
-    raw = [max(0.0, float(x)) for x in (p1, px, p2)]
-    tot = sum(raw) or 1.0
-    scaled = [(x / tot) * 100.0 for x in raw]
-    floors = [int(math.floor(x)) for x in scaled]
-    order = sorted(range(3), key=lambda i: scaled[i] - floors[i], reverse=True)
-    for i in range(100 - sum(floors)):
-        floors[order[i]] += 1
-    return floors[0], floors[1], floors[2]
-
-
-def _legacy_dc(h_row, a_row, league_home_avg, league_away_avg, rho=-0.08, max_goals=8):
+def _r8_dixon_coles(h_row: Optional[dict], a_row: Optional[dict], league_home_avg: float, league_away_avg: float):
     if not h_row or not a_row:
         return None
-    h_att, a_def = float(h_row["Home GF/G"]), float(a_row["Away GA/G"])
-    a_att, h_def = float(a_row["Away GF/G"]), float(h_row["Home GA/G"])
-    h_n, a_n = float(h_row["HP"]), float(a_row["AP"])
+    h_att, a_def = float(h_row.get("Home GF/G", 0.0)), float(a_row.get("Away GA/G", 0.0))
+    a_att, h_def = float(a_row.get("Away GF/G", 0.0)), float(h_row.get("Home GA/G", 0.0))
+    h_n, a_n = float(h_row.get("HP", 0)), float(a_row.get("AP", 0))
+    # Original R8 bug preserved: sqrt geometric mean!
     raw_home = math.sqrt(max(0.05, h_att) * max(0.05, a_def))
     raw_away = math.sqrt(max(0.05, a_att) * max(0.05, h_def))
-    h_rel = h_n / (h_n + 8.0)
-    a_rel = a_n / (a_n + 8.0)
+    h_rel, a_rel = h_n / (h_n + 8.0), a_n / (a_n + 8.0)
     lam_h = max(0.25, min(3.5, h_rel * raw_home + (1.0 - h_rel) * league_home_avg))
     lam_a = max(0.25, min(3.5, a_rel * raw_away + (1.0 - a_rel) * league_away_avg))
-
-    def pois(k, r):
-        return math.exp(-r) * (r ** k) / math.factorial(k)
-
-    mat = []
+    rho = -0.08
+    max_goals = 8
+    matrix = []
     for hg in range(max_goals + 1):
         row = []
         for ag in range(max_goals + 1):
@@ -1309,1155 +1630,1060 @@ def _legacy_dc(h_row, a_row, league_home_avg, league_away_avg, rho=-0.08, max_go
                 tau = 1.0 + lam_a * rho
             elif hg == 1 and ag == 1:
                 tau = 1.0 - rho
-            row.append(pois(hg, lam_h) * pois(ag, lam_a) * max(0.05, tau))
-        mat.append(row)
-    tot = sum(sum(r) for r in mat) or 1.0
-    p1 = sum(mat[h][a] for h in range(max_goals + 1) for a in range(max_goals + 1) if h > a) / tot
-    px = sum(mat[g][g] for g in range(max_goals + 1)) / tot
-    p2 = sum(mat[h][a] for h in range(max_goals + 1) for a in range(max_goals + 1) if h < a) / tot
-    return p1 * 100.0, px * 100.0, p2 * 100.0
-
-
-def _legacy_fit_ovr_platt(examples, min_samples=120, ridge=0.05, max_iter=25):
-    if len(examples) < min_samples:
-        return {"calibrated": False}
-
-    def logit(p):
-        p = max(1e-6, min(1.0 - 1e-6, p))
-        return math.log(p / (1.0 - p))
-
-    def sig(z):
-        z = max(-35.0, min(35.0, z))
-        return 1.0 / (1.0 + math.exp(-z)) if z >= 0 else math.exp(z) / (1.0 + math.exp(z))
-
-    n = len(examples)
-    intercepts, slopes = [], []
-    for k in range(3):
-        xs = [logit(p[k]) for p, _ in examples]
-        ys = [1.0 if y == k else 0.0 for _, y in examples]
-        a, b = 0.0, 1.0
-        for _ in range(max_iter):
-            ga = gb = haa = hab = hbb = 0.0
-            for x, y in zip(xs, ys):
-                q = sig(a + b * x)
-                w = max(1e-7, q * (1.0 - q))
-                err = q - y
-                ga += err
-                gb += err * x
-                haa += w
-                hab += w * x
-                hbb += w * x * x
-            ga = ga / n + 2.0 * ridge * a
-            gb = gb / n + 2.0 * ridge * (b - 1.0)
-            haa = haa / n + 2.0 * ridge
-            hab = hab / n
-            hbb = hbb / n + 2.0 * ridge
-            det = haa * hbb - hab * hab
-            if det <= 1e-12:
-                break
-            sa = (ga * hbb - gb * hab) / det
-            sb = (gb * haa - ga * hab) / det
-            a = max(-2.0, min(2.0, a - max(-0.25, min(0.25, sa))))
-            b = max(0.35, min(2.5, b - max(-0.25, min(0.25, sb))))
-        intercepts.append(a)
-        slopes.append(b)
-    return {"calibrated": True, "intercepts": intercepts, "slopes": slopes}
-
-
-def _legacy_apply_ovr_platt(probs, cal):
-    if not cal.get("calibrated"):
-        return probs
-
-    def logit(p):
-        p = max(1e-6, min(1.0 - 1e-6, p))
-        return math.log(p / (1.0 - p))
-
-    def sig(z):
-        z = max(-35.0, min(35.0, z))
-        return 1.0 / (1.0 + math.exp(-z)) if z >= 0 else math.exp(z) / (1.0 + math.exp(z))
-
-    out = [sig(cal["intercepts"][i] + cal["slopes"][i] * logit(probs[i])) for i in range(3)]
-    s = sum(out) or 1.0
-    return tuple(x / s for x in out)
-
-
-def run_legacy_walk_forward(matches, min_train=40):
-    """Run the legacy R8 model chronologically and return (raw_scored, cal_scored)."""
-    valid = []
-    for row in matches:
-        try:
-            d = parse_match_date(row.get("date"))
-            hg, ag = map(int, str(row.get("ft", "")).split("-"))
-            if d and row.get("home") and row.get("away") and hg >= 0 and ag >= 0:
-                valid.append((d, row, hg, ag))
-        except (TypeError, ValueError):
-            continue
-    valid.sort(key=lambda x: x[0])
-    played, counts, totals, meetings = {}, {}, {}, {}
-    cal_hist, models, fit_sizes = {}, {}, {}
-    raw_scored, cal_scored = [], []
-
-    idx = 0
-    while idx < len(valid):
-        day = valid[idx][0]
-        batch = []
-        while idx < len(valid) and valid[idx][0] == day:
-            batch.append(valid[idx])
-            idx += 1
-        day_tables = {}
-        new_ex = []
-        for _, row, hg, ag in batch:
-            lg = str(row.get("league", "Unknown league"))
-            prior = played.get(lg, [])
-            if len(prior) < min_train:
-                continue
-            if lg not in day_tables:
-                kind = LEAGUES.get(lg, (None, None, "euro"))[2]
-                tbl = _legacy_build_standings(_legacy_current_season_matches(prior, kind))
-                day_tables[lg] = {norm_name(r["Team"]): r for r in tbl}
-            h_row = day_tables[lg].get(norm_name(row["home"]))
-            a_row = day_tables[lg].get(norm_name(row["away"]))
-            t = totals[lg]
-            n_p = len(prior)
-            bhg, bag = max(0.5, min(3.5, t[0] / n_p)), max(0.5, min(3.5, t[1] / n_p))
-            bhppg, bappg = max(0.5, min(3.5, t[2] / n_p)), max(0.5, min(3.5, t[3] / n_p))
-            dc = _legacy_dc(h_row, a_row, bhg, bag)
-            draw_base = max(0.16, min(0.42, (dc[1] / 100.0) if dc else 0.30))
-
-            factors = []
-            if h_row and a_row:
-                ad = (float(h_row["Home GF/G"]) / bhg) - (float(a_row["Away GF/G"]) / bag)
-                dd = (float(a_row["Away GA/G"]) / bhg) - (float(h_row["Home GA/G"]) / bag)
-                vd = (float(h_row["Home PPG"]) / bhppg) - (float(a_row["Away PPG"]) / bappg)
-                od = (float(h_row["PPG"]) - float(a_row["PPG"])) / 2.0
-                ed = (float(h_row["Elo"]) - float(a_row["Elo"])) / 400.0
-                for w, diff, sc in ((.18, ad, 1.25), (.18, dd, 1.25), (.12, vd, 1.45), (.20, ed, 1.35), (.10, od, 1.25)):
-                    factors.append((w, _legacy_symmetric_curve(diff, sc, draw_base)))
-                hf, af = h_row["Last 5"].split(), a_row["Last 5"].split()
-                if hf and af and hf != ["-"] and af != ["-"]:
-                    pts = {"W": 3, "D": 1, "L": 0}
-                    h_f = sum(pts.get(x, 0) for x in hf) / len(hf)
-                    a_f = sum(pts.get(x, 0) for x in af) / len(af)
-                    factors.append((.12, _legacy_symmetric_curve((h_f - a_f) / 2.0, 1.25, draw_base)))
-                h2h = meetings.get((lg, frozenset((norm_name(row["home"]), norm_name(row["away"])))), [])[-5:]
-                hw = dr = aw = 0
-                for m in h2h:
-                    mhg, mag = map(int, m["ft"].split("-"))
-                    if mhg == mag:
-                        dr += 1
-                    elif (teams_equal(h_row["Team"], m["home"]) and mhg > mag) or (teams_equal(h_row["Team"], m["away"]) and mag > mhg):
-                        hw += 1
-                    else:
-                        aw += 1
-                if hw + dr + aw:
-                    den = hw + dr + aw + 3.0
-                    factors.append((.02, ((hw + 1) / den * 100, (dr + 1) / den * 100, (aw + 1) / den * 100)))
-            if dc:
-                factors.append((0.20, dc))
-            if factors:
-                tw = sum(w for w, _ in factors)
-                praw = [sum((w / tw) * pr[i] for w, pr in factors) for i in range(3)]
-                p1, px, p2 = _legacy_fair_round(*praw)
-            else:
-                p1, px, p2 = 34, 33, 33
-            cnt = counts[lg]
-            ctot = sum(cnt)
-            prior_p = [c / ctot for c in cnt]
-            pstrength = min(0.10, 0.10 * ctot / (ctot + 120.0))
-            blended = [(1.0 - pstrength) * ([p1, px, p2][i] / 100.0) + pstrength * prior_p[i] for i in range(3)]
-            p1, px, p2 = _legacy_fair_round(*blended)
-            raw_p = (p1 / 100.0, px / 100.0, p2 / 100.0)
-            actual = 0 if hg > ag else (1 if hg == ag else 2)
-            ex_list = cal_hist.get(lg, [])
-            if len(ex_list) >= 120 and len(ex_list) - fit_sizes.get(lg, 0) >= 25:
-                models[lg] = _legacy_fit_ovr_platt(ex_list)
-                fit_sizes[lg] = len(ex_list)
-            cal_p = _legacy_apply_ovr_platt(raw_p, models.get(lg, {}))
-            raw_scored.append((raw_p, actual, lg))
-            cal_scored.append((cal_p, actual, lg))
-            new_ex.append((lg, raw_p, actual))
-
-        for _, row, hg, ag in batch:
-            lg = str(row.get("league", "Unknown league"))
-            played.setdefault(lg, []).append(row)
-            pair = frozenset((norm_name(row["home"]), norm_name(row["away"])))
-            meetings.setdefault((lg, pair), []).append(row)
-            cnt = counts.setdefault(lg, [1.0, 1.0, 1.0])
-            cnt[0 if hg > ag else (1 if hg == ag else 2)] += 1.0
-            t = totals.setdefault(lg, [0, 0, 0, 0])
-            t[0] += hg
-            t[1] += ag
-            t[2] += 3 if hg > ag else (1 if hg == ag else 0)
-            t[3] += 3 if ag > hg else (1 if hg == ag else 0)
-        for lg, rp, act in new_ex:
-            cal_hist.setdefault(lg, []).append((rp, act))
-    return raw_scored, cal_scored
-```
-
-#### `model_engine.py`
-```python
-"""Rebuilt odds-independent 1X2 prediction engine.
-
-Design principles fixing the R8 home-win & draw bias:
-1. Multi-season Elo with off-season mean reversion (25% toward 1500) instead of
-   resetting ratings every season, plus online adaptive league-specific HFA.
-2. Opponent-adjusted online Home/Away Attack & Defence log-strengths updated
-   from strictly prior Poisson residuals (g - lambda) around prior league
-   home/away scoring averages (mu_H, mu_A).
-3. Chronological league-specific Dixon-Coles low-score correlation rho MLE on
-   pre-match (lambda_H, lambda_A) records, with full 11x11 scoreline grid (0..10).
-4. Davidson (1970) 3-way tie/ordinal link for Elo and venue-form components,
-   parameterized by league draw rate nu_league and league HFA—eliminating both
-   neutral-site feature collapse and the double draw penalty.
-5. Continuous log-linear pooling (no intermediate integer rounding) followed by
-   convex Multinomial Temperature + Bias Calibration optimizing multiclass
-   cross-entropy on out-of-sample raw predictions.
-"""
-
-import math
-from data_providers import norm_name, parse_match_date, teams_equal
-
-APP_BUILD_ID = "MODEL-CAL-20270101-REBUILD-V1"
-
-
-def fair_round_100(p1: float, px: float, p2: float):
-    """Largest-remainder rounding summing strictly to 100."""
-    raw = []
-    for value in (p1, px, p2):
-        try:
-            number = float(value)
-            raw.append(max(0.0, number) if math.isfinite(number) else 0.0)
-        except (TypeError, ValueError):
-            raw.append(0.0)
-    tot = sum(raw)
-    if tot <= 0.0:
-        raw = [1.0, 1.0, 1.0]
-        tot = 3.0
-    scaled = [(x / tot) * 100.0 for x in raw]
-    floors = [int(math.floor(x)) for x in scaled]
-    order = sorted(range(3), key=lambda i: scaled[i] - floors[i], reverse=True)
-    for idx_i in range(100 - sum(floors)):
-        floors[order[idx_i]] += 1
-    return floors[0], floors[1], floors[2]
-
-
-def _softmax3(logits):
-    m = max(logits)
-    exps = [math.exp(max(-40.0, min(40.0, x - m))) for x in logits]
-    z = sum(exps) or 1.0
-    return (exps[0] / z, exps[1] / z, exps[2] / z)
-
-
-def _poisson_pmf(k: int, rate: float) -> float:
-    try:
-        k = int(k)
-        rate = max(0.05, min(float(rate), 6.0))
-        return math.exp(-rate) * (rate ** k) / math.factorial(k)
-    except (TypeError, ValueError, OverflowError):
-        return 0.0
-
-
-def davidson_3way(strength_diff: float, hfa_offset: float, draw_rate: float, scale: float = 1.0):
-    """Davidson (1970) 3-way ordinal/tie probability link on the simplex.
-
-    Maps signed effective superiority `z = scale * (strength_diff + hfa_offset)`
-    and league baseline draw rate into (P(1), P(X), P(2)) summing to 1.0.
-    Peaks P(X) at z = 0 where P(X) = draw_rate, decaying smoothly with |z|
-    without imposing artificial caps or double-penalizing draws.
-    """
-    try:
-        d = max(0.14, min(0.38, float(draw_rate)))
-    except (TypeError, ValueError):
-        d = 0.26
-    nu = (2.0 * d) / (1.0 - d)
-    z = max(-8.0, min(8.0, float(scale) * (float(strength_diff) + float(hfa_offset))))
-    ez = math.exp(z)
-    enz = math.exp(-z)
-    denom = ez + enz + nu
-    return (ez / denom, nu / denom, enz / denom)
-
-
-def estimate_dixon_coles_rho(low_score_records, default_rho=-0.06):
-    """Estimate league-specific Dixon-Coles rho via regularized 1D grid MLE.
-
-    low_score_records: list of (hg, ag, lam_h, lam_a) strictly from prior matches.
-    Uses exact low-score cells (0,0), (1,0), (0,1), (1,1) since the sum of the
-    four cells is invariant to rho when tau >= 0.
-    """
-    if len(low_score_records) < 40:
-        return default_rho
-    subset = low_score_records[-600:]
-    best_rho = default_rho
-    best_obj = -1e18
-    # Grid [-0.18, 0.14] step 0.01 with weak Gaussian prior toward -0.05
-    for step in range(-18, 15):
-        rho = step / 100.0
-        ll = -0.5 * ((rho + 0.05) / 0.10) ** 2 * 4.0
-        valid = True
-        for hg, ag, lh, la in subset:
-            if hg == 0 and ag == 0:
-                tau = 1.0 - lh * la * rho
-            elif hg == 1 and ag == 0:
-                tau = 1.0 + la * rho
-            elif hg == 0 and ag == 1:
-                tau = 1.0 + lh * rho
-            elif hg == 1 and ag == 1:
-                tau = 1.0 - rho
-            else:
-                continue
-            if tau <= 0.05:
-                valid = False
-                break
-            ll += math.log(tau)
-        if valid and ll > best_obj:
-            best_obj = ll
-            best_rho = rho
-    return best_rho
-
-
-def dixon_coles_matrix_1x2(lam_home: float, lam_away: float, rho: float = -0.06, max_goals: int = 10):
-    """Compute exact Dixon-Coles 1X2 probabilities and top draw scorelines."""
-    lh = max(0.25, min(3.8, float(lam_home)))
-    la = max(0.25, min(3.8, float(lam_away)))
-    rho = max(-0.20, min(0.16, float(rho)))
-    max_goals = max(6, min(12, int(max_goals)))
-
-    ph = [_poisson_pmf(g, lh) for g in range(max_goals + 1)]
-    pa = [_poisson_pmf(g, la) for g in range(max_goals + 1)]
-
-    matrix = []
-    for hg in range(max_goals + 1):
-        row = []
-        for ag in range(max_goals + 1):
-            tau = 1.0
-            if hg == 0 and ag == 0:
-                tau = 1.0 - lh * la * rho
-            elif hg == 0 and ag == 1:
-                tau = 1.0 + lh * rho
-            elif hg == 1 and ag == 0:
-                tau = 1.0 + la * rho
-            elif hg == 1 and ag == 1:
-                tau = 1.0 - rho
-            row.append(ph[hg] * pa[ag] * max(0.05, tau))
+            row.append(poisson_pmf(hg, lam_h) * poisson_pmf(ag, lam_a) * max(0.05, tau))
         matrix.append(row)
-
-    total = sum(sum(r) for r in matrix) or 1.0
-    p1 = sum(matrix[hg][ag] for hg in range(max_goals + 1) for ag in range(max_goals + 1) if hg > ag) / total
-    px = sum(matrix[g][g] for g in range(max_goals + 1)) / total
-    p2 = sum(matrix[hg][ag] for hg in range(max_goals + 1) for ag in range(max_goals + 1) if hg < ag) / total
-
-    draw_scores = sorted(
-        ((matrix[g][g] / total, g, g) for g in range(4)),
-        reverse=True,
-    )[:3]
-    return {
-        "p1": p1 * 100.0,
-        "px": px * 100.0,
-        "p2": p2 * 100.0,
-        "p_tuple": (p1, px, p2),
-        "lambda_home": lh,
-        "lambda_away": la,
-        "rho": rho,
-        "draw_scorelines": [(f"{hg}-{ag}", round(prob * 100.0, 1)) for prob, hg, ag in draw_scores],
-    }
+    tot = sum(sum(r) for r in matrix) or 1.0
+    p1 = sum(matrix[i][j] for i in range(max_goals + 1) for j in range(max_goals + 1) if i > j) / tot
+    px = sum(matrix[i][i] for i in range(max_goals + 1)) / tot
+    p2 = sum(matrix[i][j] for i in range(max_goals + 1) for j in range(max_goals + 1) if i < j) / tot
+    return {"p1": p1 * 100.0, "px": px * 100.0, "p2": p2 * 100.0}
 
 
-class LeagueState:
-    """Chronological, leakage-safe per-league state for Elo, Attack/Defence & DC rho.
+def r8_predict_raw(
+    h_row: Optional[dict],
+    a_row: Optional[dict],
+    h2h_list: List[dict],
+    baselines: dict,
+    outcome_counts: List[float],
+) -> Tuple[float, float, float]:
+    """Exact reproduction of R8's raw pre-Platt 1X2 prediction (including rounding)."""
+    base_hg = max(0.5, min(3.5, float(baselines.get("home_goals", 1.25))))
+    base_ag = max(0.5, min(3.5, float(baselines.get("away_goals", 1.25))))
+    base_hppg = max(0.5, min(3.5, float(baselines.get("home_ppg", 1.35))))
+    base_appg = max(0.5, min(3.5, float(baselines.get("away_ppg", 1.35))))
 
-    Maintains separate home/away ratings across seasons with off-season mean
-    reversion, eliminating annual Elo/strength wipeouts while keeping all
-    parameters strictly calibrated on prior matchdays.
-    """
+    draw_model = _r8_dixon_coles(h_row, a_row, base_hg, base_ag)
+    match_draw_base = max(0.16, min(0.42, float(draw_model["px"]) / 100.0)) if draw_model else 0.30
 
-    def __init__(self, league_name: str):
-        self.league_name = league_name
-        self.elo = {}
-        self.att_h = {}
-        self.def_h = {}
-        self.att_a = {}
-        self.def_a = {}
-        self.ema_hppg = {}
-        self.ema_appg = {}
-        self.ema_ppg = {}
-        self.season_stats = {}
-        self.current_season = None
-        self.last_match_date = None
+    factors = []
+    if h_row and a_row:
+        attack_diff = (float(h_row["Home GF/G"]) / base_hg) - (float(a_row["Away GF/G"]) / base_ag)
+        defence_diff = (float(a_row["Away GA/G"]) / base_hg) - (float(h_row["Home GA/G"]) / base_ag)
+        venue_diff = (float(h_row["Home PPG"]) / base_hppg) - (float(a_row["Away PPG"]) / base_appg)
+        overall_diff = (float(h_row["PPG"]) - float(a_row["PPG"])) / 2.0
+        # Original R8 bug preserved: NO Elo HA added in live prediction!
+        elo_diff = (float(h_row.get("Elo", 1500.0)) - float(a_row.get("Elo", 1500.0))) / 400.0
+        for w, diff, scale in (
+            (0.18, attack_diff, 1.25),
+            (0.18, defence_diff, 1.25),
+            (0.12, venue_diff, 1.45),
+            (0.20, elo_diff, 1.35),
+            (0.10, overall_diff, 1.25),
+        ):
+            factors.append((w, _r8_symmetric_curve(diff, scale=scale, base_draw=match_draw_base)))
+        hf = h_row.get("Last 5", "-").split()
+        af = a_row.get("Last 5", "-").split()
+        if hf and af and hf != ["-"] and af != ["-"]:
+            pts = {"W": 3, "D": 1, "L": 0}
+            h_form = sum(pts.get(x, 0) for x in hf) / len(hf)
+            a_form = sum(pts.get(x, 0) for x in af) / len(af)
+            factors.append((0.12, _r8_symmetric_curve((h_form - a_form) / 2.0, scale=1.25, base_draw=match_draw_base)))
 
-        # Adaptive league parameters (learned strictly online from prior matches)
-        self.hfa_elo = 55.0
-        self.n_matches = 0
-        self.sum_hg = 0.0
-        self.sum_ag = 0.0
-        self.sum_hppg = 0.0
-        self.sum_appg = 0.0
-        self.outcome_counts = [1.0, 1.0, 1.0]  # symmetric Dirichlet smoothing
-        self.low_score_records = []
-        self.rho = -0.06
-        self._last_rho_n = 0
-
-    def _ensure_team(self, team: str):
-        if team not in self.elo:
-            self.elo[team] = 1500.0
-            self.att_h[team] = 0.0
-            self.def_h[team] = 0.0
-            self.att_a[team] = 0.0
-            self.def_a[team] = 0.0
-            self.ema_hppg[team] = self.league_home_ppg()
-            self.ema_appg[team] = self.league_away_ppg()
-            self.ema_ppg[team] = 1.35
-        if team not in self.season_stats:
-            self.season_stats[team] = {
-                "Team": team, "P": 0, "W": 0, "D": 0, "L": 0,
-                "GF": 0, "GA": 0, "Pts": 0, "HP": 0, "HPts": 0,
-                "HGF": 0, "HGA": 0, "AP": 0, "APts": 0,
-                "AGF": 0, "AGA": 0, "form": [],
-            }
-
-    def _check_season_transition(self, match_date, season_tag):
-        new_season = False
-        if season_tag and season_tag != "latest":
-            if self.current_season is not None and season_tag != self.current_season:
-                new_season = True
-            self.current_season = season_tag
-        elif self.last_match_date is not None and (match_date - self.last_match_date).days > 45:
-            new_season = True
-        self.last_match_date = match_date
-
-        if new_season:
-            # Regress ratings toward neutral prior instead of wiping to zero
-            for t in list(self.elo.keys()):
-                self.elo[t] = 1500.0 + 0.75 * (self.elo[t] - 1500.0)
-                self.att_h[t] *= 0.70
-                self.def_h[t] *= 0.70
-                self.att_a[t] *= 0.70
-                self.def_a[t] *= 0.70
-            # Reset display standings table for the new season while keeping ratings
-            self.season_stats = {}
-
-    def league_home_gpg(self) -> float:
-        prior_n = 20.0
-        return (self.sum_hg + 1.35 * prior_n) / (self.n_matches + prior_n)
-
-    def league_away_gpg(self) -> float:
-        prior_n = 20.0
-        return (self.sum_ag + 1.15 * prior_n) / (self.n_matches + prior_n)
-
-    def league_home_ppg(self) -> float:
-        prior_n = 20.0
-        return (self.sum_hppg + 1.50 * prior_n) / (self.n_matches + prior_n)
-
-    def league_away_ppg(self) -> float:
-        prior_n = 20.0
-        return (self.sum_appg + 1.20 * prior_n) / (self.n_matches + prior_n)
-
-    def league_outcome_rates(self):
-        tot = sum(self.outcome_counts) or 3.0
-        return tuple(c / tot for c in self.outcome_counts)
-
-    def expected_goals(self, home_team: str, away_team: str):
-        hk = norm_name(home_team)
-        ak = norm_name(away_team)
-        mu_h = self.league_home_gpg()
-        mu_a = self.league_away_gpg()
-        att_h = self.att_h.get(hk, 0.0)
-        def_a = self.def_a.get(ak, 0.0)
-        att_a = self.att_a.get(ak, 0.0)
-        def_h = self.def_h.get(hk, 0.0)
-        lam_h = max(0.25, min(3.8, mu_h * math.exp(max(-1.0, min(1.0, att_h - def_a)))))
-        lam_a = max(0.25, min(3.8, mu_a * math.exp(max(-1.0, min(1.0, att_a - def_h)))))
-        return lam_h, lam_a
-
-    def team_profile(self, team: str):
-        tk = norm_name(team)
-        st_row = self.season_stats.get(tk)
-        mu_hg = self.league_home_gpg()
-        mu_ag = self.league_away_gpg()
-        if st_row:
-            p = max(1, st_row["P"])
-            hp = st_row["HP"]
-            ap = st_row["AP"]
-            home_gf = (st_row["HGF"] + 4.0 * mu_hg) / (hp + 4.0)
-            home_ga = (st_row["HGA"] + 4.0 * mu_ag) / (hp + 4.0)
-            away_gf = (st_row["AGF"] + 4.0 * mu_ag) / (ap + 4.0)
-            away_ga = (st_row["AGA"] + 4.0 * mu_hg) / (ap + 4.0)
-            home_ppg = (st_row["HPts"] + 4.0 * self.league_home_ppg()) / (hp + 4.0)
-            away_ppg = (st_row["APts"] + 4.0 * self.league_away_ppg()) / (ap + 4.0)
-            ppg = st_row["Pts"] / p
-            last5 = " ".join(st_row["form"][-5:])
-        else:
-            home_gf, home_ga = mu_hg, mu_ag
-            away_gf, away_ga = mu_ag, mu_hg
-            home_ppg, away_ppg = self.league_home_ppg(), self.league_away_ppg()
-            ppg = 1.35
-            last5 = "-"
-        return {
-            "Team": st_row["Team"] if st_row else team,
-            "Elo": self.elo.get(tk, 1500.0),
-            "att_h": self.att_h.get(tk, 0.0),
-            "def_h": self.def_h.get(tk, 0.0),
-            "att_a": self.att_a.get(tk, 0.0),
-            "def_a": self.def_a.get(tk, 0.0),
-            "ema_hppg": self.ema_hppg.get(tk, self.league_home_ppg()),
-            "ema_appg": self.ema_appg.get(tk, self.league_away_ppg()),
-            "ema_ppg": self.ema_ppg.get(tk, 1.35),
-            "Home GF/G": f"{home_gf:.2f}",
-            "Home GA/G": f"{home_ga:.2f}",
-            "Away GF/G": f"{away_gf:.2f}",
-            "Away GA/G": f"{away_ga:.2f}",
-            "Home PPG": f"{home_ppg:.2f}",
-            "Away PPG": f"{away_ppg:.2f}",
-            "PPG": f"{ppg:.2f}",
-            "HP": st_row["HP"] if st_row else 0,
-            "AP": st_row["AP"] if st_row else 0,
-            "P": st_row["P"] if st_row else 0,
-            "Last 5": last5,
-        }
-
-    def update_batch(self, batch_rows):
-        """Update league state chronologically using pre-batch ratings for all matches on the same date."""
-        if not batch_rows:
-            return
-        # Sort deterministically within date
-        parsed_batch = []
-        for row in batch_rows:
+    if h2h_list and h_row and a_row:
+        hw = dr = aw = 0
+        for m in h2h_list[-5:]:
             try:
-                d = parse_match_date(row.get("date"))
-                hg, ag = map(int, str(row.get("ft", "")).split("-"))
-                h, a = str(row.get("home", "")).strip(), str(row.get("away", "")).strip()
-                if d and h and a and hg >= 0 and ag >= 0 and not teams_equal(h, a):
-                    parsed_batch.append((d, row.get("season", ""), h, a, hg, ag))
+                hg, ag = map(int, str(m.get("ft", "0-0")).split("-"))
+                mh, ma = m.get("home", ""), m.get("away", "")
+                if hg == ag:
+                    dr += 1
+                elif (teams_equal(h_row["Team"], mh) and hg > ag) or (teams_equal(h_row["Team"], ma) and ag > hg):
+                    hw += 1
+                elif (teams_equal(a_row["Team"], mh) and hg > ag) or (teams_equal(a_row["Team"], ma) and ag > hg):
+                    aw += 1
             except (TypeError, ValueError):
                 continue
-        if not parsed_batch:
-            return
+        meetings = hw + dr + aw
+        if meetings:
+            denom = meetings + 3.0
+            factors.append((0.02, ((hw + 1) / denom * 100, (dr + 1) / denom * 100, (aw + 1) / denom * 100)))
 
-        # Handle season transition using the batch date
-        self._check_season_transition(parsed_batch[0][0], parsed_batch[0][1])
+    if draw_model:
+        factors.append((0.20, (draw_model["p1"], draw_model["px"], draw_model["p2"])))
 
-        # Compute pre-match expectations for the entire same-day batch BEFORE mutating ratings
-        snapshots = []
-        for _, _, h, a, hg, ag in parsed_batch:
-            hk, ak = norm_name(h), norm_name(a)
-            self._ensure_team(hk)
-            self._ensure_team(ak)
-            self.season_stats[hk]["Team"] = h
-            self.season_stats[ak]["Team"] = a
-            rh, ra = self.elo[hk], self.elo[ak]
-            exp_h = 1.0 / (1.0 + 10.0 ** ((ra - (rh + self.hfa_elo)) / 400.0))
-            lam_h, lam_a = self.expected_goals(h, a)
-            snapshots.append((hk, ak, hg, ag, rh, ra, exp_h, lam_h, lam_a))
+    if factors:
+        tw = sum(w for w, _ in factors)
+        p_raw = [sum((w / tw) * p[i] for w, p in factors) for i in range(3)]
+        p1, px, p2 = fair_round_100(*p_raw)
+    else:
+        p1, px, p2 = 34, 33, 33
 
-        # Apply updates after all same-day expectations are recorded
-        for hk, ak, hg, ag, rh, ra, exp_h, lam_h, lam_a in snapshots:
-            if hg > ag:
-                sh, sa, hpts, apts, out_idx = 1.0, 0.0, 3, 0, 0
-            elif hg < ag:
-                sh, sa, hpts, apts, out_idx = 0.0, 1.0, 0, 3, 2
-            else:
-                sh, sa, hpts, apts, out_idx = 0.5, 0.5, 1, 1, 1
+    # Original R8 league prior blend + integer rounding
+    counts = [max(1.0, float(outcome_counts[i])) for i in range(3)]
+    ctot = sum(counts)
+    prior = [c / ctot for c in counts]
+    strength = min(0.10, 0.10 * ctot / (ctot + 120.0))
+    base_probs = [p1 / 100.0, px / 100.0, p2 / 100.0]
+    blended = [(1.0 - strength) * base_probs[i] + strength * prior[i] for i in range(3)]
+    p1, px, p2 = fair_round_100(*blended)
+    return (p1 / 100.0, px / 100.0, p2 / 100.0)
 
-            # 1. Elo + adaptive league HFA
-            margin_mult = min(1.5, 1.0 + 0.15 * max(0, abs(hg - ag) - 1))
-            k_elo = 20.0 * margin_mult
-            self.elo[hk] += k_elo * (sh - exp_h)
-            self.elo[ak] += k_elo * (sa - (1.0 - exp_h))
-            eta_hfa = 4.0 / math.sqrt(1.0 + self.n_matches / 150.0)
-            self.hfa_elo = max(0.0, min(140.0, self.hfa_elo + eta_hfa * (sh - exp_h)))
 
-            # 2. Online opponent-adjusted Poisson Attack & Defence
-            eh = max(-3.0, min(3.0, hg - lam_h))
-            ea = max(-3.0, min(3.0, ag - lam_a))
-            eta = 0.045
-            eta_cross = 0.015
-            decay = 0.006
-            self.att_h[hk] = max(-1.0, min(1.0, (1.0 - decay) * self.att_h[hk] + eta * eh))
-            self.def_a[ak] = max(-1.0, min(1.0, (1.0 - decay) * self.def_a[ak] - eta * eh))
-            self.att_a[ak] = max(-1.0, min(1.0, (1.0 - decay) * self.att_a[ak] + eta * ea))
-            self.def_h[hk] = max(-1.0, min(1.0, (1.0 - decay) * self.def_h[hk] - eta * ea))
-            # Gentle cross-venue spillover for early-season/promoted teams
-            self.att_a[hk] = max(-1.0, min(1.0, self.att_a[hk] + eta_cross * eh))
-            self.def_a[hk] = max(-1.0, min(1.0, self.def_a[hk] - eta_cross * ea))
-            self.att_h[ak] = max(-1.0, min(1.0, self.att_h[ak] + eta_cross * ea))
-            self.def_h[ak] = max(-1.0, min(1.0, self.def_h[ak] - eta_cross * eh))
+def fit_r8_ovr_platt(examples, min_samples: int = 120, ridge: float = 0.05, max_iter: int = 25) -> dict:
+    """Original R8 one-vs-rest Platt scaling (for honest A/B testing)."""
+    clean = []
+    for probs, actual in examples or []:
+        try:
+            a = int(actual)
+            vals = [float(probs[i]) for i in range(3)]
+            s = sum(vals)
+            if a in (0, 1, 2) and s > 0 and all(math.isfinite(v) and v >= 0 for v in vals):
+                clean.append(([max(1e-6, min(1.0 - 1e-6, v / s)) for v in vals], a))
+        except Exception:
+            continue
+    n = len(clean)
+    if n < min_samples:
+        return {"method": "ovr_platt", "calibrated": False, "intercepts": [0.0] * 3, "slopes": [1.0] * 3, "n": n}
 
-            # 3. Exponentially smoothed venue and overall PPG
-            alpha_v = 0.16
-            alpha_o = 0.10
-            self.ema_hppg[hk] = (1.0 - alpha_v) * self.ema_hppg[hk] + alpha_v * hpts
-            self.ema_appg[ak] = (1.0 - alpha_v) * self.ema_appg[ak] + alpha_v * apts
-            self.ema_ppg[hk] = (1.0 - alpha_o) * self.ema_ppg[hk] + alpha_o * hpts
-            self.ema_ppg[ak] = (1.0 - alpha_o) * self.ema_ppg[ak] + alpha_o * apts
+    intercepts, slopes = [], []
+    for c in range(3):
+        xs = [logit(p[c]) for p, _ in clean]
+        ys = [1.0 if y == c else 0.0 for _, y in clean]
+        a, b = 0.0, 1.0
+        for _ in range(max_iter):
+            g_a = g_b = h_aa = h_ab = h_bb = 0.0
+            for x, y in zip(xs, ys):
+                q = sigmoid(a + b * x)
+                w = max(1e-7, q * (1.0 - q))
+                err = q - y
+                g_a += err
+                g_b += err * x
+                h_aa += w
+                h_ab += w * x
+                h_bb += w * x * x
+            g_a = g_a / n + 2.0 * ridge * a
+            g_b = g_b / n + 2.0 * ridge * (b - 1.0)
+            h_aa = h_aa / n + 2.0 * ridge
+            h_ab = h_ab / n
+            h_bb = h_bb / n + 2.0 * ridge
+            det = h_aa * h_bb - h_ab * h_ab
+            if det <= 1e-12:
+                break
+            sa = (g_a * h_bb - g_b * h_ab) / det
+            sb = (g_b * h_aa - g_a * h_ab) / det
+            a = max(-2.0, min(2.0, a - max(-0.25, min(0.25, sa))))
+            b = max(0.35, min(2.5, b - max(-0.25, min(0.25, sb))))
+            if abs(sa) + abs(sb) < 1e-6:
+                break
+        intercepts.append(a)
+        slopes.append(b)
+    return {"method": "ovr_platt", "calibrated": True, "intercepts": intercepts, "slopes": slopes, "n": n}
 
-            # 4. League scoring & outcome counters
-            self.n_matches += 1
-            self.sum_hg += hg
-            self.sum_ag += ag
-            self.sum_hppg += hpts
-            self.sum_appg += apts
-            self.outcome_counts[out_idx] += 1.0
-            if hg <= 1 and ag <= 1:
-                self.low_score_records.append((hg, ag, lam_h, lam_a))
 
-            # 5. Season standings counters
-            hs, aws = self.season_stats[hk], self.season_stats[ak]
-            hs["P"] += 1
-            aws["P"] += 1
-            hs["HP"] += 1
-            aws["AP"] += 1
-            hs["GF"] += hg
-            hs["GA"] += ag
-            hs["HGF"] += hg
-            hs["HGA"] += ag
-            aws["GF"] += ag
-            aws["GA"] += hg
-            aws["AGF"] += ag
-            aws["AGA"] += hg
-            if hg > ag:
-                hs["W"] += 1
-                hs["Pts"] += 3
-                hs["HPts"] += 3
-                aws["L"] += 1
-                hs["form"].append("W")
-                aws["form"].append("L")
-            elif hg < ag:
-                aws["W"] += 1
-                aws["Pts"] += 3
-                aws["APts"] += 3
-                hs["L"] += 1
-                aws["form"].append("W")
-                hs["form"].append("L")
-            else:
-                hs["D"] += 1
-                aws["D"] += 1
-                hs["Pts"] += 1
-                aws["Pts"] += 1
-                hs["HPts"] += 1
-                aws["APts"] += 1
-                hs["form"].append("D")
-                aws["form"].append("D")
+def apply_r8_ovr_platt(probs: Tuple[float, float, float], cal: Optional[dict]) -> Tuple[float, float, float]:
+    s = sum(probs) or 1.0
+    norm = [max(1e-6, min(1.0 - 1e-6, float(v) / s)) for v in probs]
+    if not cal or not cal.get("calibrated"):
+        return (norm[0], norm[1], norm[2])
+    trans = [
+        sigmoid(cal["intercepts"][i] + cal["slopes"][i] * logit(norm[i]))
+        for i in range(3)
+    ]
+    z = sum(trans) or 1.0
+    return (trans[0] / z, trans[1] / z, trans[2] / z)
 
-        if self.n_matches - self._last_rho_n >= 25 and len(self.low_score_records) >= 40:
-            self.rho = estimate_dixon_coles_rho(self.low_score_records, default_rho=self.rho)
-            self._last_rho_n = self.n_matches
 
-    def standings_rows(self):
-        ranked = sorted(
-            self.season_stats.values(),
-            key=lambda x: (x["Pts"], x["GF"] - x["GA"], x["GF"]),
-            reverse=True,
-        )
-        mu_hg = self.league_home_gpg()
-        mu_ag = self.league_away_gpg()
-        mu_hp = self.league_home_ppg()
-        mu_ap = self.league_away_ppg()
+# ============================================================================
+# MODULE: src\models.py
+# ============================================================================
+"""Mathematically sound 1X2 modeling engine:
+  1. True Bivariate Dixon-Coles MLE (shared OR hierarchically shrunk venue splits)
+     with exponential time decay, exact analytic gradients, pure-Python L-BFGS
+     solver (plus automatic SciPy acceleration when available).
+  2. Closed-form multiplicative Dixon-Coles Poisson fallback (fixes R8 sqrt bug).
+  3. Clean, non-redundant ensemble combining DC-MLE + Davidson Elo + league prior
+     with full floating-point precision (no intermediate integer rounding).
+"""
+
+
+import math
+from dataclasses import dataclass, field
+from datetime import date
+from typing import Dict, Iterable, List, Optional, Sequence, Tuple
+
+
+try:
+    from scipy.optimize import minimize as _scipy_minimize  # type: ignore
+    HAS_SCIPY = True
+except Exception:
+    _scipy_minimize = None
+    HAS_SCIPY = False
+
+
+def _dot(a: Sequence[float], b: Sequence[float]) -> float:
+    return sum(x * y for x, y in zip(a, b))
+
+
+def _lbfgs_minimize(
+    obj_grad,
+    x0: List[float],
+    bounds: Optional[Sequence[Tuple[Optional[float], Optional[float]]]] = None,
+    max_iter: int = 120,
+    tol: float = 1e-6,
+    m: int = 8,
+) -> List[float]:
+    """Compact pure-Python L-BFGS optimizer with backtracking Armijo line search."""
+    n = len(x0)
+
+    def project(vec: List[float]) -> List[float]:
+        if not bounds:
+            return vec
         out = []
-        for pos, r in enumerate(ranked, 1):
-            tk = norm_name(r["Team"])
-            p = max(r["P"], 1)
-            hp, ap = r["HP"], r["AP"]
-            home_gf = (r["HGF"] + 4.0 * mu_hg) / (hp + 4.0)
-            home_ga = (r["HGA"] + 4.0 * mu_ag) / (hp + 4.0)
-            away_gf = (r["AGF"] + 4.0 * mu_ag) / (ap + 4.0)
-            away_ga = (r["AGA"] + 4.0 * mu_hg) / (ap + 4.0)
-            home_ppg = (r["HPts"] + 4.0 * mu_hp) / (hp + 4.0)
-            away_ppg = (r["APts"] + 4.0 * mu_ap) / (ap + 4.0)
-            out.append({
-                "Pos": pos, "Team": r["Team"], "P": r["P"], "HP": hp, "AP": ap,
-                "W": r["W"], "D": r["D"], "L": r["L"],
-                "GF:GA": f"{r['GF']}:{r['GA']}", "GD": f"{r['GF'] - r['GA']:+d}", "Pts": r["Pts"],
-                "PPG": f"{r['Pts'] / p:.2f}", "Home PPG": f"{home_ppg:.2f}",
-                "Home GF/G": f"{home_gf:.2f}", "Home GA/G": f"{home_ga:.2f}",
-                "Away PPG": f"{away_ppg:.2f}", "Away GF/G": f"{away_gf:.2f}",
-                "Away GA/G": f"{away_ga:.2f}", "Last 5": " ".join(r["form"][-5:]),
-                "Elo": round(self.elo.get(tk, 1500.0), 1),
-                "Att (H/A)": f"{self.att_h.get(tk, 0.0):+.2f} / {self.att_a.get(tk, 0.0):+.2f}",
-                "Def (H/A)": f"{self.def_h.get(tk, 0.0):+.2f} / {self.def_a.get(tk, 0.0):+.2f}",
-            })
+        for v, (lo, hi) in zip(vec, bounds):
+            if lo is not None and v < lo:
+                v = lo
+            if hi is not None and v > hi:
+                v = hi
+            out.append(v)
         return out
 
+    x = project(list(x0))
+    f, g = obj_grad(x)
+    s_hist: List[List[float]] = []
+    y_hist: List[List[float]] = []
+    rho_hist: List[float] = []
 
-def build_league_state(dated_prior_rows, league_name: str) -> LeagueState:
-    """Build complete chronological LeagueState strictly from matches prior to fixture date."""
-    state = LeagueState(league_name)
-    valid = []
-    for r in dated_prior_rows or []:
-        d = parse_match_date(r.get("date"))
-        if d is not None:
-            valid.append((d, r))
-    valid.sort(key=lambda x: x[0])
-    idx = 0
-    while idx < len(valid):
-        day = valid[idx][0]
-        batch = []
-        while idx < len(valid) and valid[idx][0] == day:
-            batch.append(valid[idx][1])
-            idx += 1
-        state.update_batch(batch)
-    return state
-
-
-def fit_multinomial_calibrator(examples, min_samples=100, ridge_u=0.04, ridge_b=0.04, max_iter=35):
-    """Fit convex Multinomial Temperature + Bias Scaling on out-of-sample raw forecasts.
-
-    Optimizes logits_k = u * log(p_k) + b_k (with sum(b_k) = 0, u = 1/T > 0)
-    by minimizing regularized multiclass cross-entropy over prior out-of-sample
-    forecasts. Preserves simplex coherence and calibrates all 3 outcomes jointly.
-    """
-    clean = []
-    eps = 1e-6
-    for item in examples or []:
-        try:
-            probs, actual = item
-            actual = int(actual)
-            vals = [float(probs[i]) for i in range(3)]
-            if actual not in (0, 1, 2) or any(not math.isfinite(v) or v < 0 for v in vals):
-                continue
-            tot = sum(vals)
-            if tot <= 0:
-                continue
-            vals = [max(eps, min(1.0 - eps, v / tot)) for v in vals]
-            logs = [math.log(v) for v in vals]
-            clean.append((logs, actual))
-        except (TypeError, ValueError, IndexError):
-            continue
-
-    n = len(clean)
-    identity = {
-        "calibrated": False,
-        "u": 1.0,
-        "temperature": 1.0,
-        "bias": [0.0, 0.0, 0.0],
-        "n": n,
-        "method": "identity: insufficient out-of-sample history",
-    }
-    if n < int(min_samples):
-        return identity
-
-    u = 1.0
-    b = [0.0, 0.0, 0.0]
-
-    def loss_fn(u_val, b_vec):
-        total_loss = 0.0
-        for logs, y in clean:
-            logits = [u_val * logs[k] + b_vec[k] for k in range(3)]
-            q = _softmax3(logits)
-            total_loss -= math.log(max(eps, q[y]))
-        reg = ridge_u * (u_val - 1.0) ** 2 + ridge_b * sum(bk * bk for bk in b_vec)
-        return total_loss / n + reg
-
-    curr_loss = loss_fn(u, b)
     for _ in range(max_iter):
-        g_u = 0.0
-        g_b = [0.0, 0.0, 0.0]
-        h_u = 0.0
-        h_b = [0.0, 0.0, 0.0]
-        for logs, y in clean:
-            logits = [u * logs[k] + b[k] for k in range(3)]
-            q = _softmax3(logits)
-            mean_log = sum(q[k] * logs[k] for k in range(3))
-            var_log = sum(q[k] * (logs[k] - mean_log) ** 2 for k in range(3))
-            h_u += var_log
-            for k in range(3):
-                err = q[k] - (1.0 if y == k else 0.0)
-                g_u += err * logs[k]
-                g_b[k] += err
-                h_b[k] += q[k] * (1.0 - q[k])
+        gnorm = math.sqrt(sum(gi * gi for gi in g))
+        if gnorm < tol:
+            break
 
-        g_u = g_u / n + 2.0 * ridge_u * (u - 1.0)
-        h_u = h_u / n + 2.0 * ridge_u
-        for k in range(3):
-            g_b[k] = g_b[k] / n + 2.0 * ridge_b * b[k]
-            h_b[k] = h_b[k] / n + 2.0 * ridge_b
+        # Two-loop recursion for H_k * g_k
+        q = list(g)
+        k_len = len(s_hist)
+        alphas = [0.0] * k_len
+        for i in range(k_len - 1, -1, -1):
+            ai = rho_hist[i] * _dot(s_hist[i], q)
+            alphas[i] = ai
+            yi = y_hist[i]
+            q = [q[j] - ai * yi[j] for j in range(n)]
 
-        step_u = g_u / max(1e-6, h_u)
-        step_b = [g_b[k] / max(1e-6, h_b[k]) for k in range(3)]
+        if k_len > 0:
+            yy = _dot(y_hist[-1], y_hist[-1])
+            sy = _dot(s_hist[-1], y_hist[-1])
+            gamma = (sy / yy) if yy > 1e-16 else 1.0
+        else:
+            gamma = 1.0
+        r = [gamma * q[j] for j in range(n)]
 
-        # Backtracking line search
-        alpha = 1.0
-        accepted = False
-        while alpha >= 0.05:
-            cand_u = max(0.55, min(1.60, u - alpha * step_u))
-            cand_b = [b[k] - alpha * step_b[k] for k in range(3)]
-            mean_b = sum(cand_b) / 3.0
-            cand_b = [max(-0.50, min(0.50, x - mean_b)) for x in cand_b]
-            cand_loss = loss_fn(cand_u, cand_b)
-            if cand_loss <= curr_loss + 1e-10:
-                delta = abs(cand_u - u) + sum(abs(cand_b[k] - b[k]) for k in range(3))
-                u, b, curr_loss = cand_u, cand_b, cand_loss
-                accepted = True
-                if delta < 1e-6:
-                    return {
-                        "calibrated": True,
-                        "u": u,
-                        "temperature": 1.0 / u,
-                        "bias": b,
-                        "n": n,
-                        "method": "prequential multinomial temperature + bias scaling",
-                    }
+        for i in range(k_len):
+            bi = rho_hist[i] * _dot(y_hist[i], r)
+            si = s_hist[i]
+            r = [r[j] + si[j] * (alphas[i] - bi) for j in range(n)]
+
+        d = [-rj for rj in r]
+        gd = _dot(g, d)
+        if gd >= 0.0 or not math.isfinite(gd):
+            # Restart with steepest descent
+            s_hist.clear()
+            y_hist.clear()
+            rho_hist.clear()
+            d = [-gi for gi in g]
+            gd = _dot(g, d)
+            if gd >= 0.0:
                 break
-            alpha *= 0.5
+
+        # Projected Armijo backtracking
+        step = 1.0
+        accepted = False
+        f_new, g_new, x_new = f, g, x
+        for _ in range(25):
+            cand = project([x[j] + step * d[j] for j in range(n)])
+            diff_vec = [cand[j] - x[j] for j in range(n)]
+            actual_gd = _dot(g, diff_vec)
+            if actual_gd >= 0.0:
+                step *= 0.5
+                continue
+            f_cand, g_cand = obj_grad(cand)
+            if math.isfinite(f_cand) and f_cand <= f + 1e-4 * actual_gd:
+                x_new, f_new, g_new = cand, f_cand, g_cand
+                accepted = True
+                break
+            step *= 0.5
         if not accepted:
             break
 
+        s = [x_new[j] - x[j] for j in range(n)]
+        y = [g_new[j] - g[j] for j in range(n)]
+        sy = _dot(s, y)
+        ss = _dot(s, s)
+        if sy > 1e-10 * ss and math.isfinite(sy):
+            if len(s_hist) >= m:
+                s_hist.pop(0)
+                y_hist.pop(0)
+                rho_hist.pop(0)
+            s_hist.append(s)
+            y_hist.append(y)
+            rho_hist.append(1.0 / sy)
+
+        x, f, g = x_new, f_new, g_new
+        if max(abs(si) for si in s) < 1e-9:
+            break
+    return x
+
+
+def _dc_tau(lam: float, eta: float, hg: int, ag: int, rho: float) -> float:
+    if hg == 0 and ag == 0:
+        return 1.0 - lam * eta * rho
+    if hg == 0 and ag == 1:
+        return 1.0 + lam * rho
+    if hg == 1 and ag == 0:
+        return 1.0 + eta * rho
+    if hg == 1 and ag == 1:
+        return 1.0 - rho
+    return 1.0
+
+
+def scoreline_matrix_to_outputs(
+    lam_home: float,
+    lam_away: float,
+    rho: float,
+    max_goals: int = 10,
+) -> dict:
+    """Compute exact 1X2, O/U, BTTS, and top scorelines from bivariate DC distribution."""
+    lam_h = max(0.05, min(6.0, float(lam_home)))
+    lam_a = max(0.05, min(6.0, float(lam_away)))
+    # Enforce exact theoretical feasibility of tau >= 0 for low scores
+    rho_lo = max(-0.30, -0.95 / max(lam_h, lam_a, 1.0))
+    rho_hi = min(0.30, 0.95 / max(lam_h * lam_a, 1.0))
+    rho_safe = max(rho_lo, min(rho_hi, float(rho)))
+
+    ph = [poisson_pmf(i, lam_h) for i in range(max_goals + 1)]
+    pa = [poisson_pmf(j, lam_a) for j in range(max_goals + 1)]
+
+    p_home = p_draw = p_away = 0.0
+    p_o25 = p_o35 = p_o45 = p_btts = 0.0
+    total = 0.0
+    all_scores: List[Tuple[float, int, int]] = []
+    draw_scores: List[Tuple[float, int, int]] = []
+
+    for hg in range(max_goals + 1):
+        for ag in range(max_goals + 1):
+            tau = _dc_tau(lam_h, lam_a, hg, ag, rho_safe)
+            prob = ph[hg] * pa[ag] * max(0.0, tau)
+            total += prob
+            if hg > ag:
+                p_home += prob
+            elif hg == ag:
+                p_draw += prob
+                if hg <= 4:
+                    draw_scores.append((prob, hg, ag))
+            else:
+                p_away += prob
+            if hg + ag >= 3:
+                p_o25 += prob
+            if hg + ag >= 4:
+                p_o35 += prob
+            if hg + ag >= 5:
+                p_o45 += prob
+            if hg > 0 and ag > 0:
+                p_btts += prob
+            if hg <= 5 and ag <= 5:
+                all_scores.append((prob, hg, ag))
+
+    if total <= 0.0:
+        total = 1.0
+    probs = normalize_probs((p_home / total, p_draw / total, p_away / total))
+    all_scores.sort(reverse=True)
+    draw_scores.sort(reverse=True)
+
     return {
-        "calibrated": True,
-        "u": u,
-        "temperature": 1.0 / u,
-        "bias": b,
-        "n": n,
-        "method": "prequential multinomial temperature + bias scaling",
+        "probs": probs,
+        "p1": probs[0] * 100.0,
+        "px": probs[1] * 100.0,
+        "p2": probs[2] * 100.0,
+        "lambda_home": lam_h,
+        "lambda_away": lam_a,
+        "rho": rho_safe,
+        "tail_mass_captured": min(1.0, total),
+        "p_o25": p_o25 / total,
+        "p_o35": p_o35 / total,
+        "p_o45": p_o45 / total,
+        "p_btts": p_btts / total,
+        "top_scores": [(f"{h}-{a}", round(p / total * 100.0, 1)) for p, h, a in all_scores[:5]],
+        "draw_scorelines": [(f"{h}-{a}", round(p / total * 100.0, 1)) for p, h, a in draw_scores[:3]],
     }
 
 
-def apply_multinomial_calibrator(probabilities, calibrator):
-    """Apply Multinomial Temperature + Bias Scaling cleanly on the simplex."""
-    eps = 1e-6
-    vals = []
-    for i in range(3):
-        try:
-            v = float(probabilities[i])
-            vals.append(v if math.isfinite(v) and v >= 0 else 0.0)
-        except (TypeError, ValueError, IndexError):
-            vals.append(0.0)
-    tot = sum(vals)
-    if tot <= 0.0:
-        vals = [1.0 / 3.0] * 3
-    else:
-        vals = [max(eps, min(1.0 - eps, v / tot)) for v in vals]
+@dataclass
+class DixonColesMLE:
+    """Bivariate Dixon-Coles (1997) MLE with optional hierarchically shrunk venue splits.
 
-    if not isinstance(calibrator, dict) or not calibrator.get("calibrated"):
-        return tuple(vals)
+    Model equations:
+        log(lambda_home) = mu + gamma + (alpha_h + d_alpha_h) - (beta_a - d_beta_a)
+        log(lambda_away) = mu         + (alpha_a - d_alpha_a) - (beta_h + d_beta_h)
 
-    u = float(calibrator.get("u", 1.0))
-    bias = calibrator.get("bias", [0.0, 0.0, 0.0])
-    if not math.isfinite(u) or any(not math.isfinite(float(x)) for x in bias):
-        return tuple(vals)
-    logits = [u * math.log(vals[k]) + float(bias[k]) for k in range(3)]
-    return _softmax3(logits)
-
-
-def find_similar_matches(pool, target_odds, limit=50):
-    if not pool or not isinstance(target_odds, dict) or limit <= 0:
-        return []
-
-    def fair_1x2(row):
-        try:
-            inv = [1.0 / float(row[k]) for k in ("ms1", "ms0", "ms2")]
-            if not all(math.isfinite(v) and v > 0 for v in inv):
-                return None
-            total = sum(inv)
-            return tuple(v / total for v in inv) if total > 0 else None
-        except (KeyError, TypeError, ValueError, ZeroDivisionError):
-            return None
-
-    target = fair_1x2(target_odds)
-    if target is None:
-        return []
-    scored = []
-    for row in pool:
-        values = fair_1x2(row)
-        if values is None:
-            continue
-        distance = math.sqrt(sum((x - y) ** 2 for x, y in zip(values, target)) / 3.0)
-        scored.append((distance, 1.0 / (distance + 0.01), row))
-    scored.sort(key=lambda item: item[0])
-    return [(weight, row) for _, weight, row in scored[:int(limit)]]
-
-
-def compute_match_metrics(
-    weighted_matches,
-    current_odds,
-    home_team=None,
-    away_team=None,
-    league_state: LeagueState = None,
-    h_row=None,
-    a_row=None,
-    h2h_list=None,
-    has_live_odds=True,
-    custom_weights=None,
-    multiclass_calibration=None,
-):
-    """Compute odds-independent 1X2 probabilities and separate historical goal summaries.
-
-    Replaces neutral-site curves and redundant feature blending with three
-    statistically orthogonal, home-advantage-consistent components combined in
-    log-probability space and calibrated via Multinomial Temperature + Bias Scaling.
+    Sign convention:
+      - alpha_i > 0: team i attacks stronger than average (scores MORE).
+      - beta_i  > 0: team i defends stronger than average (concedes FEWER).
+      - gamma   > 0: league-wide home advantage in log-goals.
+      - rho     < 0: positive correlation between low scores (boosts 0-0 & 1-1).
+      - d_alpha, d_beta: venue-specific deviations shrunk toward 0 by l2_venue_split.
     """
-    o25_hits = o35_hits = o45_hits = btts_hits = total_goals = 0
-    table_rows = []
 
-    def display_price(value):
-        try:
-            number = float(value)
-            return f"{number:.2f}" if math.isfinite(number) and number > 1.0 else "-"
-        except (TypeError, ValueError):
-            return "-"
+    xi: float = DEFAULT_MODEL_CONFIG["dc_xi"]
+    l2_strength: float = DEFAULT_MODEL_CONFIG["dc_l2_strength"]
+    l2_venue_split: float = DEFAULT_MODEL_CONFIG["dc_l2_venue_split"]
+    use_venue_splits: bool = True
+    max_goals: int = DEFAULT_MODEL_CONFIG["dc_max_goals"]
 
-    for idx, (_, r) in enumerate(weighted_matches or [], start=1):
-        try:
-            hg, ag = map(int, r["ft"].split("-"))
-        except (KeyError, TypeError, ValueError):
-            continue
-        goals = hg + ag
-        total_goals += goals
-        is_o25, is_o35, is_o45 = goals >= 3, goals >= 4, goals >= 5
-        o25_hits += int(is_o25)
-        o35_hits += int(is_o35)
-        o45_hits += int(is_o45)
-        btts_hits += int(hg > 0 and ag > 0)
-        table_rows.append({
-            "#": idx, "Home": r.get("home", "-"), "Away": r.get("away", "-"),
-            "1": display_price(r.get("ms1")), "X": display_price(r.get("ms0")),
-            "2": display_price(r.get("ms2")), "U 2.5": display_price(r.get("u25")),
-            "O 2.5": display_price(r.get("o25")), "HT": r.get("ht", "-"), "FT": r.get("ft", "-"),
-            "2.5 O/U": "OVER" if is_o25 else "UNDER", "3.5 O/U": "OVER" if is_o35 else "UNDER",
-            "4.5 O/U": "OVER" if is_o45 else "UNDER",
-        })
+    teams: List[str] = field(default_factory=list)
+    team_idx: Dict[str, int] = field(default_factory=dict)
+    mu: float = 0.14  # ~1.15 away goals default
+    gamma: float = 0.22  # ~1.25x home/away goal ratio default
+    rho: float = -0.05
+    alpha: List[float] = field(default_factory=list)
+    beta: List[float] = field(default_factory=list)
+    d_alpha: List[float] = field(default_factory=list)
+    d_beta: List[float] = field(default_factory=list)
+    n_matches: int = 0
+    fitted: bool = False
+    solver_used: str = "unfitted"
 
-    # Resolve team names and profiles from LeagueState or fallback standings row
-    h_name = home_team or (h_row.get("Team") if h_row else "Home")
-    a_name = away_team or (a_row.get("Team") if a_row else "Away")
+    def fit(self, matches: Iterable[dict], as_of_date: Optional[date] = None) -> "DixonColesMLE":
+        rows = sanitize_match_rows(matches)
+        if not rows:
+            self.fitted = False
+            self.n_matches = 0
+            return self
 
-    if league_state is not None and league_state.n_matches > 0:
-        hp = league_state.team_profile(h_name)
-        ap = league_state.team_profile(a_name)
-        mu_hg = league_state.league_home_gpg()
-        mu_ag = league_state.league_away_gpg()
-        mu_hppg = league_state.league_home_ppg()
-        mu_appg = league_state.league_away_ppg()
-        hfa_elo = league_state.hfa_elo
-        league_rates = league_state.league_outcome_rates()
-        draw_rate = league_rates[1]
-        lam_h, lam_a = league_state.expected_goals(h_name, a_name)
-        dc_rho = league_state.rho
-        has_team_evidence = (norm_name(h_name) in league_state.elo) or (norm_name(a_name) in league_state.elo)
-        venue_is_proxy = False
-    elif h_row and a_row:
-        # Fallback when only SoccerSTATS overall standings are available
-        mu_hg, mu_ag = 1.35, 1.15
-        mu_hppg, mu_appg = 1.50, 1.20
-        hfa_elo = 55.0
-        league_rates = (0.44, 0.27, 0.29)
-        draw_rate = 0.27
-        dc_rho = -0.06
-        venue_is_proxy = "overall stats proxy" in str(h_row.get("Venue Split Source", "")).lower()
+        ref_date = as_of_date if as_of_date is not None else rows[-1][0]
+        team_set = sorted({norm_name(r["home"]) for _, r, _, _ in rows} | {norm_name(r["away"]) for _, r, _, _ in rows})
+        k = len(team_set)
+        if k < 2 or len(rows) < 20:
+            self.fitted = False
+            self.n_matches = len(rows)
+            return self
 
-        def _f(row, key, default):
+        t_idx = {t: i for i, t in enumerate(team_set)}
+        h_ids: List[int] = []
+        a_ids: List[int] = []
+        hgs: List[int] = []
+        ags: List[int] = []
+        weights: List[float] = []
+
+        xi = max(0.0, float(self.xi))
+        sum_w = 0.0
+        sum_wh = 0.0
+        sum_wa = 0.0
+        for d, r, hg, ag in rows:
+            days = max(0.0, float((ref_date - d).days))
+            w = math.exp(-xi * days)
+            h_ids.append(t_idx[norm_name(r["home"])])
+            a_ids.append(t_idx[norm_name(r["away"])])
+            hgs.append(hg)
+            ags.append(ag)
+            weights.append(w)
+            sum_w += w
+            sum_wh += w * hg
+            sum_wa += w * ag
+
+        if sum_w <= 0.0:
+            self.fitted = False
+            return self
+
+        # Normalize effective weight scale so ridge regularization is invariant to decay/sample size
+        # Wait: keeping raw effective sample weight makes ridge naturally stronger when data is scarce!
+        mu0 = math.log(max(0.4, sum_wa / sum_w))
+        ha_ratio = max(0.5, sum_wh / max(sum_wa, 1e-6))
+        gamma0 = max(-0.5, min(1.0, math.log(ha_ratio)))
+        rho0 = -0.05
+
+        use_vs = bool(self.use_venue_splits)
+        # Parameter layout:
+        # [mu, gamma, rho, alpha_0..k-1, beta_0..k-1, (optional d_alpha_0..k-1, d_beta_0..k-1)]
+        n_params = 3 + (4 * k if use_vs else 2 * k)
+        x0 = [mu0, gamma0, rho0] + [0.0] * (n_params - 3)
+
+        bounds: List[Tuple[Optional[float], Optional[float]]] = [
+            (-1.5, 1.5),   # mu
+            (-0.8, 1.2),   # gamma (home advantage in log-goals)
+            (-0.25, 0.25), # rho (low-score dependence)
+        ] + [(-2.5, 2.5)] * (n_params - 3)
+
+        l2_s = max(1e-4, float(self.l2_strength)) * 10.0  # scaled for sum-of-log-lik magnitude
+        l2_d = max(1e-4, float(self.l2_venue_split)) * 10.0
+        l2_rho = 4.0  # gentle prior keeping rho well-behaved on small samples
+        l2_gamma = 0.2
+
+        def obj_and_grad(params):
+            mu = params[0]
+            gamma = params[1]
+            rho = params[2]
+            o_a = 3
+            o_b = 3 + k
+            o_da = 3 + 2 * k
+            o_db = 3 + 3 * k
+
+            nll = 0.0
+            grad = [0.0] * n_params
+            infeasible = False
+
+            for m in range(len(h_ids)):
+                hi = h_ids[m]
+                ai = a_ids[m]
+                hg = hgs[m]
+                ag = ags[m]
+                w = weights[m]
+
+                if use_vs:
+                    eta_h = mu + gamma + (params[o_a + hi] + params[o_da + hi]) - (params[o_b + ai] - params[o_db + ai])
+                    eta_a = mu + (params[o_a + ai] - params[o_da + ai]) - (params[o_b + hi] + params[o_db + hi])
+                else:
+                    eta_h = mu + gamma + params[o_a + hi] - params[o_b + ai]
+                    eta_a = mu + params[o_a + ai] - params[o_b + hi]
+
+                eta_h = max(-3.5, min(2.5, eta_h))
+                eta_a = max(-3.5, min(2.5, eta_a))
+                lam = math.exp(eta_h)
+                eta = math.exp(eta_a)
+
+                # Core Poisson negative log-likelihood (dropping constant log(k!))
+                nll += w * ((lam - hg * eta_h) + (eta - ag * eta_a))
+                g_lam = w * (lam - hg)
+                g_eta = w * (eta - ag)
+
+                # Exact Dixon-Coles low-score tau adjustment + exact derivatives
+                if hg == 0 and ag == 0:
+                    tau = 1.0 - lam * eta * rho
+                    if tau <= 1e-4:
+                        infeasible = True
+                        tau_c = 1e-4
+                        nll += 50.0 * w * (1e-4 - tau) ** 2 + 10.0 * w
+                    else:
+                        tau_c = tau
+                    nll -= w * math.log(tau_c)
+                    inv_t = w / tau_c
+                    g_lam += lam * eta * rho * inv_t
+                    g_eta += lam * eta * rho * inv_t
+                    grad[2] += lam * eta * inv_t
+                elif hg == 0 and ag == 1:
+                    tau = 1.0 + lam * rho
+                    if tau <= 1e-4:
+                        infeasible = True
+                        tau_c = 1e-4
+                        nll += 50.0 * w * (1e-4 - tau) ** 2 + 10.0 * w
+                    else:
+                        tau_c = tau
+                    nll -= w * math.log(tau_c)
+                    inv_t = w / tau_c
+                    g_lam -= lam * rho * inv_t
+                    grad[2] -= lam * inv_t
+                elif hg == 1 and ag == 0:
+                    tau = 1.0 + eta * rho
+                    if tau <= 1e-4:
+                        infeasible = True
+                        tau_c = 1e-4
+                        nll += 50.0 * w * (1e-4 - tau) ** 2 + 10.0 * w
+                    else:
+                        tau_c = tau
+                    nll -= w * math.log(tau_c)
+                    inv_t = w / tau_c
+                    g_eta -= eta * rho * inv_t
+                    grad[2] -= eta * inv_t
+                elif hg == 1 and ag == 1:
+                    tau = 1.0 - rho
+                    if tau <= 1e-4:
+                        infeasible = True
+                        tau_c = 1e-4
+                        nll += 50.0 * w * (1e-4 - tau) ** 2 + 10.0 * w
+                    else:
+                        tau_c = tau
+                    nll -= w * math.log(tau_c)
+                    grad[2] += w / tau_c
+
+                grad[0] += g_lam + g_eta
+                grad[1] += g_lam
+                grad[o_a + hi] += g_lam
+                grad[o_b + ai] -= g_lam
+                grad[o_a + ai] += g_eta
+                grad[o_b + hi] -= g_eta
+                if use_vs:
+                    grad[o_da + hi] += g_lam
+                    grad[o_db + ai] += g_lam
+                    grad[o_da + ai] -= g_eta
+                    grad[o_db + hi] -= g_eta
+
+            # Ridge regularization (enforces smooth identifiability without hard constraint singularity)
+            nll += 0.5 * l2_gamma * (gamma - gamma0) ** 2
+            grad[1] += l2_gamma * (gamma - gamma0)
+            nll += 0.5 * l2_rho * (rho - rho0) ** 2
+            grad[2] += l2_rho * (rho - rho0)
+
+            for i in range(k):
+                ai_v = params[o_a + i]
+                bi_v = params[o_b + i]
+                nll += 0.5 * l2_s * (ai_v * ai_v + bi_v * bi_v)
+                grad[o_a + i] += l2_s * ai_v
+                grad[o_b + i] += l2_s * bi_v
+                if use_vs:
+                    dai_v = params[o_da + i]
+                    dbi_v = params[o_db + i]
+                    nll += 0.5 * l2_d * (dai_v * dai_v + dbi_v * dbi_v)
+                    grad[o_da + i] += l2_d * dai_v
+                    grad[o_db + i] += l2_d * dbi_v
+
+            if infeasible:
+                nll += 1e3
+            return nll, grad
+
+        sol = None
+        if HAS_SCIPY and _scipy_minimize is not None:
             try:
-                v = float(row.get(key, default))
-                return v if math.isfinite(v) else default
-            except (TypeError, ValueError):
-                return default
+                import numpy as np  # type: ignore
 
-        h_gf = max(0.3, _f(h_row, "Home GF/G", mu_hg))
-        h_ga = max(0.3, _f(h_row, "Home GA/G", mu_ag))
-        a_gf = max(0.3, _f(a_row, "Away GF/G", mu_ag))
-        a_ga = max(0.3, _f(a_row, "Away GA/G", mu_hg))
-        # If venue split is unavailable, re-apply neutral home/away ratio (mu_hg/mu_ag)
-        if venue_is_proxy:
-            lam_h = max(0.25, min(3.8, (h_gf * a_ga) / 1.25 * (mu_hg / 1.25)))
-            lam_a = max(0.25, min(3.8, (a_gf * h_ga) / 1.25 * (mu_ag / 1.25)))
-        else:
-            lam_h = max(0.25, min(3.8, (h_gf * a_ga) / mu_hg))
-            lam_a = max(0.25, min(3.8, (a_gf * h_ga) / mu_ag))
-        hp = {
-            "Elo": _f(h_row, "Elo", 1500.0 + (_f(h_row, "PPG", 1.35) - 1.35) * 140.0),
-            "ema_hppg": _f(h_row, "Home PPG", mu_hppg),
-            "ema_ppg": _f(h_row, "PPG", 1.35),
-            "Last 5": h_row.get("Last 5", "-"),
-        }
-        ap = {
-            "Elo": _f(a_row, "Elo", 1500.0 + (_f(a_row, "PPG", 1.35) - 1.35) * 140.0),
-            "ema_appg": _f(a_row, "Away PPG", mu_appg),
-            "ema_ppg": _f(a_row, "PPG", 1.35),
-            "Last 5": a_row.get("Last 5", "-"),
-        }
-        has_team_evidence = True
-    else:
-        hp = ap = None
-        mu_hg, mu_ag = 1.35, 1.15
-        mu_hppg, mu_appg = 1.50, 1.20
-        hfa_elo = 55.0
-        league_rates = (0.44, 0.27, 0.29)
-        draw_rate = 0.27
-        lam_h, lam_a, dc_rho = mu_hg, mu_ag, -0.06
-        has_team_evidence = False
-        venue_is_proxy = False
+                def scipy_fn(arr):
+                    val, gr = obj_and_grad(arr.tolist())
+                    return val, np.asarray(gr, dtype=float)
 
-    # Construct orthogonal components
-    components = []
-    draw_model = None
-
-    if has_team_evidence and hp is not None and ap is not None:
-        # 1. Dixon-Coles Opponent-Adjusted Venue Poisson (Attack + Defence + Home Scoring)
-        draw_model = dixon_coles_matrix_1x2(lam_h, lam_a, rho=dc_rho, max_goals=10)
-        p_dc = draw_model["p_tuple"]
-
-        # 2. Multi-Season Elo with Adaptive League HFA (Davidson 3-way link)
-        elo_diff = (hp["Elo"] - ap["Elo"]) / 400.0
-        elo_hfa = hfa_elo / 400.0
-        p_elo = davidson_3way(elo_diff, elo_hfa, draw_rate=draw_rate, scale=0.95)
-
-        # 3. Venue-Adjusted Exponential Form & Overall Strength (Davidson 3-way link)
-        # Compare home team's venue PPG vs away team's venue PPG centered around league baselines,
-        # plus league HFA so it does not collapse to neutral 50/50.
-        if venue_is_proxy:
-            perf_diff = (hp["ema_ppg"] - ap["ema_ppg"]) * 0.45
-        else:
-            perf_diff = ((hp["ema_hppg"] - mu_hppg) - (ap["ema_appg"] - mu_appg)) * 0.35 + (hp["ema_ppg"] - ap["ema_ppg"]) * 0.25
-        perf_hfa = (mu_hppg - mu_appg) * 0.42
-        p_perf = davidson_3way(perf_diff, perf_hfa, draw_rate=draw_rate, scale=0.90)
-
-        # Optional custom weight mapping (preserving all UI sliders without double-counting)
-        if custom_weights:
-            w_dc = max(0.0, float(custom_weights.get("attack", 0.18)) + float(custom_weights.get("defence", 0.18)) + 0.10)
-            w_elo = max(0.0, float(custom_weights.get("elo", 0.20)))
-            w_perf = max(0.0, float(custom_weights.get("venue", 0.12)) + float(custom_weights.get("form", 0.12)) + float(custom_weights.get("overall", 0.10)))
-            w_h2h = max(0.0, float(custom_weights.get("h2h", 0.02)))
-        else:
-            w_dc, w_elo, w_perf, w_h2h = 0.46, 0.30, 0.22, 0.02
-
-        if w_dc > 0:
-            components.append(("Dixon-Coles Poisson (attack/defence)", w_dc, p_dc))
-        if w_elo > 0:
-            components.append(("Multi-season Elo (adaptive league HFA)", w_elo, p_elo))
-        if w_perf > 0:
-            components.append(("Venue-adjusted form & performance", w_perf, p_perf))
-
-        # 4. Recent H2H (strictly capped at last 5 meetings, smoothed toward league prior)
-        if h2h_list and w_h2h > 0:
-            recent = h2h_list[-5:]
-            hw = dr = aw = 0
-            for m in recent:
-                try:
-                    hg, ag = map(int, str(m.get("ft", m.get("FT", "0-0"))).split("-"))
-                    mh, ma = m.get("home", m.get("Home", "")), m.get("away", m.get("Away", ""))
-                    if hg == ag:
-                        dr += 1
-                    elif (teams_equal(h_name, mh) and hg > ag) or (teams_equal(h_name, ma) and ag > hg):
-                        hw += 1
-                    elif (teams_equal(a_name, mh) and hg > ag) or (teams_equal(a_name, ma) and ag > hg):
-                        aw += 1
-                except (TypeError, ValueError):
-                    continue
-            meetings = hw + dr + aw
-            if meetings > 0:
-                prior_strength = 4.0
-                p_h2h = (
-                    (hw + prior_strength * league_rates[0]) / (meetings + prior_strength),
-                    (dr + prior_strength * league_rates[1]) / (meetings + prior_strength),
-                    (aw + prior_strength * league_rates[2]) / (meetings + prior_strength),
+                res = _scipy_minimize(
+                    scipy_fn,
+                    np.asarray(x0, dtype=float),
+                    method="L-BFGS-B",
+                    jac=True,
+                    bounds=bounds,
+                    options={"maxiter": 150, "ftol": 1e-8},
                 )
-                components.append(("Recent head-to-head (max five)", w_h2h, p_h2h))
+                sol = res.x.tolist()
+                self.solver_used = "scipy_lbfgsb"
+            except Exception:
+                sol = None
 
-    if components:
-        total_w = sum(w for _, w, _ in components) or 1.0
-        eps = 1e-6
-        # Log-linear pooling preserves sharp draw/win odds without flattening
-        log_pool = [
-            sum((w / total_w) * math.log(max(eps, probs[i])) for _, w, probs in components)
-            for i in range(3)
-        ]
-        p_raw = _softmax3(log_pool)
-        breakdown = []
-        for label, w, probs in components:
-            b1, bx, b2 = fair_round_100(*(x * 100.0 for x in probs))
-            breakdown.append({
-                "Factor": label,
-                "Weight": f"{w / total_w * 100:.1f}%",
-                "1": f"{b1}%", "X": f"{bx}%", "2": f"{b2}%",
+        if sol is None:
+            sol = _lbfgs_minimize(obj_and_grad, x0, bounds=bounds, max_iter=120, tol=1e-5)
+            self.solver_used = "python_lbfgs"
+
+        mu = sol[0]
+        gamma = sol[1]
+        rho = sol[2]
+        alpha = sol[3 : 3 + k]
+        beta = sol[3 + k : 3 + 2 * k]
+        if use_vs:
+            d_alpha = sol[3 + 2 * k : 3 + 3 * k]
+            d_beta = sol[3 + 3 * k : 3 + 4 * k]
+        else:
+            d_alpha = [0.0] * k
+            d_beta = [0.0] * k
+
+        # Exact sum-to-zero re-centering (leaves every lambda_home and lambda_away invariant!)
+        mean_a = sum(alpha) / k
+        mean_b = sum(beta) / k
+        alpha = [a - mean_a for a in alpha]
+        beta = [b - mean_b for b in beta]
+        mu = mu + mean_a - mean_b
+
+        self.teams = team_set
+        self.team_idx = t_idx
+        self.mu = mu
+        self.gamma = gamma
+        self.rho = rho
+        self.alpha = alpha
+        self.beta = beta
+        self.d_alpha = d_alpha
+        self.d_beta = d_beta
+        self.n_matches = len(rows)
+        self.fitted = True
+        return self
+
+    def team_strength_table(self) -> List[dict]:
+        """Return interpretable attack/defence ratings for each team."""
+        if not self.fitted:
+            return []
+        rows = []
+        for i, t in enumerate(self.teams):
+            ah = self.alpha[i] + self.d_alpha[i]
+            aa = self.alpha[i] - self.d_alpha[i]
+            bh = self.beta[i] + self.d_beta[i]
+            ba = self.beta[i] - self.d_beta[i]
+            rows.append({
+                "Team_key": t,
+                "Attack": round(self.alpha[i], 3),
+                "Defence": round(self.beta[i], 3),
+                "Home Attack": round(ah, 3),
+                "Away Attack": round(aa, 3),
+                "Home Defence": round(bh, 3),
+                "Away Defence": round(ba, 3),
+                "Attack Multiplier": round(math.exp(self.alpha[i]), 2),
+                "Concede Multiplier": round(math.exp(-self.beta[i]), 2),
             })
-    else:
-        p_raw = league_rates if league_state and league_state.n_matches > 0 else (0.44, 0.27, 0.29)
-        breakdown = [{
-            "Factor": "League historical baseline (insufficient team history)",
-            "Weight": "100.0%",
-            "1": f"{fair_round_100(*(x * 100.0 for x in p_raw))[0]}%",
-            "X": f"{fair_round_100(*(x * 100.0 for x in p_raw))[1]}%",
-            "2": f"{fair_round_100(*(x * 100.0 for x in p_raw))[2]}%",
-        }]
+        rows.sort(key=lambda r: r["Attack"] + r["Defence"], reverse=True)
+        return rows
 
-    # Light Dirichlet league-rate shrinkage (capped at 6%, purely in probability space)
-    prior_strength = 0.0
-    if league_state is not None and league_state.n_matches > 0:
-        n_lg = league_state.n_matches
-        prior_strength = min(0.06, 0.06 * n_lg / (n_lg + 150.0))
-        p_raw = tuple(
-            (1.0 - prior_strength) * p_raw[i] + prior_strength * league_rates[i]
-            for i in range(3)
-        )
-        for row in breakdown:
-            try:
-                old_w = float(str(row["Weight"]).rstrip("%"))
-                row["Weight"] = f"{old_w * (1.0 - prior_strength):.1f}%"
-            except (TypeError, ValueError, KeyError):
-                continue
-        l1, lx, l2 = fair_round_100(*(x * 100.0 for x in league_rates))
-        breakdown.append({
-            "Factor": "League historical outcome prior (past matches only)",
-            "Weight": f"{prior_strength * 100.0:.1f}%",
-            "1": f"{l1}%", "X": f"{lx}%", "2": f"{l2}%",
-        })
+    def predict(self, home_team: str, away_team: str) -> dict:
+        hk = norm_name(home_team)
+        ak = norm_name(away_team)
+        hi = self.team_idx.get(hk)
+        ai = self.team_idx.get(ak)
 
-    # Apply Multinomial Temperature + Bias Calibration (on continuous probabilities!)
-    p_cal = apply_multinomial_calibrator(p_raw, multiclass_calibration)
-    p1, px, p2 = fair_round_100(*(x * 100.0 for x in p_cal))
-    raw_1, raw_x, raw_2 = fair_round_100(*(x * 100.0 for x in p_raw))
+        # Unseen / newly promoted team defaults cleanly to 0 (league average)
+        ah = (self.alpha[hi] + self.d_alpha[hi]) if hi is not None else 0.0
+        aa = (self.alpha[ai] - self.d_alpha[ai]) if ai is not None else 0.0
+        bh = (self.beta[hi] + self.d_beta[hi]) if hi is not None else 0.0
+        ba = (self.beta[ai] - self.d_beta[ai]) if ai is not None else 0.0
 
-    calibration_applied = bool(
-        isinstance(multiclass_calibration, dict)
-        and multiclass_calibration.get("calibrated")
-    )
-    if calibration_applied:
-        breakdown.append({
-            "Factor": f"Multinomial calibration (T={multiclass_calibration.get('temperature', 1.0):.2f})",
-            "Weight": "Post-process",
-            "1": f"{p1}%", "X": f"{px}%", "2": f"{p2}%",
-        })
+        lam_h = math.exp(max(-2.5, min(2.0, self.mu + self.gamma + ah - ba)))
+        lam_a = math.exp(max(-2.5, min(2.0, self.mu + aa - bh)))
+        out = scoreline_matrix_to_outputs(lam_h, lam_a, self.rho, max_goals=self.max_goals)
+        out["model_name"] = "Dixon-Coles MLE (venue splits)" if self.use_venue_splits else "Dixon-Coles MLE (shared)"
+        out["home_advantage_log_goals"] = round(self.gamma, 4)
+        out["home_goal_ratio"] = round(math.exp(self.gamma), 3)
+        out["home_team_known"] = hi is not None
+        out["away_team_known"] = ai is not None
+        return out
 
-    valid_n = len(table_rows)
-    goal_rate = lambda hits: (hits, round(hits / valid_n * 100)) if valid_n else (0, None)
+
+def multiplicative_dixon_coles_fallback(
+    h_row: Optional[dict],
+    a_row: Optional[dict],
+    league_home_avg: float = 1.35,
+    league_away_avg: float = 1.15,
+    rho: float = -0.05,
+    max_goals: int = 10,
+) -> dict:
+    """Proper multiplicative Poisson/DC formula (fixes R8's sqrt distortion).
+
+        lambda_home = (Home_GF/G * Away_GA/G) / league_home_avg
+        lambda_away = (Away_GF/G * Home_GA/G) / league_away_avg
+    """
+    mu_h = max(0.5, min(3.0, float(league_home_avg)))
+    mu_a = max(0.5, min(3.0, float(league_away_avg)))
+    if not h_row or not a_row:
+        return scoreline_matrix_to_outputs(mu_h, mu_a, rho, max_goals=max_goals)
+
+    def val(row: dict, key: str, default: float) -> float:
+        try:
+            v = float(row.get(key, default))
+            return max(0.05, v) if math.isfinite(v) else default
+        except (TypeError, ValueError):
+            return default
+
+    h_gf = val(h_row, "Home GF/G", mu_h)
+    a_ga = val(a_row, "Away GA/G", mu_h)
+    a_gf = val(a_row, "Away GF/G", mu_a)
+    h_ga = val(h_row, "Home GA/G", mu_a)
+    # Note: home team scores against away team's away defense (benchmark = mu_h).
+    lam_h = (h_gf * a_ga) / mu_h
+    lam_a = (a_gf * h_ga) / mu_a
+    out = scoreline_matrix_to_outputs(lam_h, lam_a, rho, max_goals=max_goals)
+    out["model_name"] = "Multiplicative Dixon-Coles (shrunk splits)"
+    return out
+
+
+def predict_ensemble_1x2(
+    dc_result: dict,
+    elo_probs: Tuple[float, float, float],
+    league_prior_probs: Tuple[float, float, float],
+    dc_weight: float = DEFAULT_MODEL_CONFIG["ensemble_dc_weight"],
+    elo_weight: float = DEFAULT_MODEL_CONFIG["ensemble_elo_weight"],
+    prior_weight: float = DEFAULT_MODEL_CONFIG["ensemble_prior_weight"],
+    mode: str = DEFAULT_MODEL_CONFIG["ensemble_mode"],
+) -> dict:
+    """Clean, non-redundant ensemble combining DC-MLE, Davidson Elo, and league prior.
+
+    No feature is counted twice:
+      - DC-MLE captures attack/defence, home advantage, venue splits, and low-score correlation.
+      - Davidson Elo captures long-horizon, opponent-adjusted match outcomes across seasons.
+      - League prior provides gentle Dirichlet regularization on the 1X2 base rate.
+    All math runs in full floating-point precision on the simplex (no integer rounding).
+    """
+    dc_probs = normalize_probs(dc_result["probs"])
+    elo_p = normalize_probs(elo_probs)
+    prior_p = normalize_probs(league_prior_probs)
+
+    weights = [max(0.0, float(dc_weight)), max(0.0, float(elo_weight)), max(0.0, float(prior_weight))]
+    tw = sum(weights) or 1.0
+    norm_w = [w / tw for w in weights]
+
+    raw_probs = pool_probabilities([dc_probs, elo_p, prior_p], norm_w, mode=mode)
+    breakdown = [
+        {
+            "Component": dc_result.get("model_name", "Dixon-Coles MLE"),
+            "Weight": f"{norm_w[0] * 100:.1f}%",
+            "1": f"{dc_probs[0] * 100:.1f}%",
+            "X": f"{dc_probs[1] * 100:.1f}%",
+            "2": f"{dc_probs[2] * 100:.1f}%",
+        },
+        {
+            "Component": "Cross-season Davidson Elo",
+            "Weight": f"{norm_w[1] * 100:.1f}%",
+            "1": f"{elo_p[0] * 100:.1f}%",
+            "X": f"{elo_p[1] * 100:.1f}%",
+            "2": f"{elo_p[2] * 100:.1f}%",
+        },
+        {
+            "Component": "League outcome prior (past only)",
+            "Weight": f"{norm_w[2] * 100:.1f}%",
+            "1": f"{prior_p[0] * 100:.1f}%",
+            "X": f"{prior_p[1] * 100:.1f}%",
+            "2": f"{prior_p[2] * 100:.1f}%",
+        },
+    ]
     return {
-        "total": valid_n,
-        "p1": p1, "px": px, "p2": p2,
-        "raw_p1": raw_1, "raw_px": raw_x, "raw_p2": raw_2,
-        "raw_probs": p_raw,
-        "cal_probs": p_cal,
-        "o25": goal_rate(o25_hits),
-        "o35": goal_rate(o35_hits),
-        "o45": goal_rate(o45_hits),
-        "btts": goal_rate(btts_hits),
-        "goal_stats_available": valid_n > 0,
-        "avg_goals": (total_goals / valid_n) if valid_n else None,
-        "table_rows": table_rows,
+        "raw_probs": raw_probs,
+        "dc_result": dc_result,
+        "elo_probs": elo_p,
+        "league_prior_probs": prior_p,
         "breakdown": breakdown,
-        "draw_model": draw_model,
-        "similarity_basis": "verified market 1X2 prices" if has_live_odds else "estimated/manual 1X2 price profile",
-        "outcome_prior": [x * 100.0 for x in league_rates],
-        "outcome_prior_strength": prior_strength,
-        "multiclass_calibration": multiclass_calibration,
-        "calibration_applied": calibration_applied,
-        "calibration_training_examples": (multiclass_calibration or {}).get("n", 0),
-        "league_hfa_elo": round(hfa_elo, 1),
-        "dc_rho": round(dc_rho, 3),
-        "draw_level": ("Strong draw candidate" if px >= 30 else ("Draw possibility" if px >= 25 else "Lower draw expectation")),
+        "weights": {"dc": norm_w[0], "elo": norm_w[1], "prior": norm_w[2]},
+        "mode": mode,
     }
 
 
-def classify_prediction_confidence(probabilities):
+# ============================================================================
+# MODULE: src\calibration.py
+# ============================================================================
+"""Proper multiclass probability calibration (strictly prequential).
+
+Supported methods (all directly compared in the ablation suite):
+  - "none":             Identity (raw float probabilities).
+  - "temperature":      1-parameter multiclass Temperature Scaling minimizing NLL.
+  - "bias_temperature": 3-free-parameter Vector Intercept + Temperature Softmax
+                        calibration minimizing regularized multiclass NLL.
+                        Directly removes systematic Home/Draw/Away bias while
+                        staying coherently on the probability simplex.
+  - "ovr_platt":        Original R8 one-vs-rest Platt scaling (comparison only).
+"""
+
+
+import math
+from typing import Iterable, List, Optional, Sequence, Tuple
+
+
+
+def _clean_examples(examples: Iterable[Tuple[Sequence[float], int]]) -> List[Tuple[Tuple[float, float, float], int]]:
+    clean = []
+    for item in examples or []:
+        try:
+            probs, actual = item
+            a = int(actual)
+            if a not in (0, 1, 2):
+                continue
+            p = normalize_probs(probs, eps=1e-6)
+            clean.append((p, a))
+        except Exception:
+            continue
+    return clean
+
+
+def fit_temperature_scaler(
+    examples: Iterable[Tuple[Sequence[float], int]],
+    min_samples: int = 120,
+    ridge: float = 0.02,
+) -> dict:
+    """Fit q = softmax(log(p) / T) minimizing regularized multiclass NLL."""
+    clean = _clean_examples(examples)
+    n = len(clean)
+    if n < min_samples:
+        return {"method": "temperature", "calibrated": False, "temperature": 1.0, "n": n}
+
+    log_ps = [[math.log(p[i]) for i in range(3)] for p, _ in clean]
+    ys = [y for _, y in clean]
+
+    # Optimize s = 1 / T (inverse temperature) via 1D Newton / golden search
+    def loss(inv_t: float) -> float:
+        total = 0.0
+        for lp, y in zip(log_ps, ys):
+            q = softmax([inv_t * x for x in lp])
+            total -= math.log(max(1e-12, q[y]))
+        reg = ridge * n * (inv_t - 1.0) ** 2
+        return (total + reg) / n
+
+    lo, hi = 0.35, 2.5
+    phi = (math.sqrt(5.0) - 1.0) / 2.0
+    c = hi - phi * (hi - lo)
+    d = lo + phi * (hi - lo)
+    fc, fd = loss(c), loss(d)
+    for _ in range(35):
+        if fc < fd:
+            hi, d, fd = d, c, fc
+            c = hi - phi * (hi - lo)
+            fc = loss(c)
+        else:
+            lo, c, fc = c, d, fd
+            d = lo + phi * (hi - lo)
+            fd = loss(d)
+    best_inv_t = 0.5 * (lo + hi)
+    best_t = 1.0 / max(1e-4, best_inv_t)
+    return {"method": "temperature", "calibrated": True, "temperature": round(best_t, 5), "inv_t": best_inv_t, "n": n}
+
+
+def fit_bias_temperature_scaler(
+    examples: Iterable[Tuple[Sequence[float], int]],
+    min_samples: int = 120,
+    ridge_bias: float = 0.03,
+    ridge_inv_t: float = 0.04,
+    max_iter: int = 40,
+) -> dict:
+    """Fit q = softmax(inv_t * log(p) + b) with sum(b)=0 via exact Newton updates.
+
+    Directly minimizes regularized multiclass cross-entropy on the probability
+    simplex, fixing both confidence miscalibration (inv_t) AND outcome-level
+    Home/Draw/Away bias (b) coherently — unlike one-vs-rest Platt scaling.
+    """
+    clean = _clean_examples(examples)
+    n = len(clean)
+    if n < min_samples:
+        return {
+            "method": "bias_temperature",
+            "calibrated": False,
+            "inv_t": 1.0,
+            "temperature": 1.0,
+            "biases": [0.0, 0.0, 0.0],
+            "n": n,
+        }
+
+    log_ps = [[math.log(p[i]) for i in range(3)] for p, _ in clean]
+    ys = [y for _, y in clean]
+
+    # Parameter vector theta = [b0, b1, inv_t], with b2 = -(b0 + b1)
+    b0 = b1 = 0.0
+    inv_t = 1.0
+
+    for _ in range(max_iter):
+        g = [0.0, 0.0, 0.0]
+        H = [[0.0, 0.0, 0.0] for _ in range(3)]
+        for lp, y in zip(log_ps, ys):
+            b2 = -(b0 + b1)
+            q = softmax([inv_t * lp[0] + b0, inv_t * lp[1] + b1, inv_t * lp[2] + b2])
+            e0 = q[0] - (1.0 if y == 0 else 0.0)
+            e1 = q[1] - (1.0 if y == 1 else 0.0)
+            e2 = q[2] - (1.0 if y == 2 else 0.0)
+
+            # Chain rule for b0, b1 given b2 = -b0 - b1
+            g[0] += e0 - e2
+            g[1] += e1 - e2
+            g[2] += e0 * lp[0] + e1 * lp[1] + e2 * lp[2]
+
+            # Exact multinomial Hessian contributions
+            # Cov matrix Sigma_ij = q_i*(delta_ij - q_j), projected by J
+            # J rows: j0 = [1, 0, -1], j1 = [0, 1, -1], j2 = [lp0, lp1, lp2]
+            j_vecs = (
+                (1.0, 0.0, -1.0),
+                (0.0, 1.0, -1.0),
+                (lp[0], lp[1], lp[2]),
+            )
+            j_means = [sum(q[k] * jv[k] for k in range(3)) for jv in j_vecs]
+            for r in range(3):
+                for c in range(r, 3):
+                    val = sum(
+                        q[k] * (j_vecs[r][k] - j_means[r]) * (j_vecs[c][k] - j_means[c])
+                        for k in range(3)
+                    )
+                    H[r][c] += val
+                    if r != c:
+                        H[c][r] += val
+
+        b2 = -(b0 + b1)
+        # Regularize average and centered bias symmetrically across all 3 classes
+        g[0] = g[0] / n + 2.0 * ridge_bias * (b0 - b2)
+        g[1] = g[1] / n + 2.0 * ridge_bias * (b1 - b2)
+        g[2] = g[2] / n + 2.0 * ridge_inv_t * (inv_t - 1.0)
+
+        for r in range(3):
+            for c in range(3):
+                H[r][c] /= n
+        H[0][0] += 4.0 * ridge_bias
+        H[1][1] += 4.0 * ridge_bias
+        H[0][1] += 2.0 * ridge_bias
+        H[1][0] += 2.0 * ridge_bias
+        H[2][2] += 2.0 * ridge_inv_t
+
+        # Solve 3x3 linear system H * step = g via Gaussian elimination
+        aug = [H[i] + [g[i]] for i in range(3)]
+        singular = False
+        for col in range(3):
+            piv = max(range(col, 3), key=lambda r: abs(aug[r][col]))
+            if abs(aug[piv][col]) < 1e-12:
+                singular = True
+                break
+            aug[col], aug[piv] = aug[piv], aug[col]
+            pv = aug[col][col]
+            for j in range(col, 4):
+                aug[col][j] /= pv
+            for r in range(3):
+                if r == col:
+                    continue
+                fac = aug[r][col]
+                for j in range(col, 4):
+                    aug[r][j] -= fac * aug[col][j]
+        if singular:
+            break
+        s0, s1, s2 = aug[0][3], aug[1][3], aug[2][3]
+        b0 = max(-1.2, min(1.2, b0 - max(-0.25, min(0.25, s0))))
+        b1 = max(-1.2, min(1.2, b1 - max(-0.25, min(0.25, s1))))
+        inv_t = max(0.35, min(2.5, inv_t - max(-0.25, min(0.25, s2))))
+        if abs(s0) + abs(s1) + abs(s2) < 1e-6:
+            break
+
+    biases = [b0, b1, -(b0 + b1)]
+    return {
+        "method": "bias_temperature",
+        "calibrated": True,
+        "inv_t": round(inv_t, 5),
+        "temperature": round(1.0 / max(1e-4, inv_t), 5),
+        "biases": [round(x, 5) for x in biases],
+        "n": n,
+    }
+
+
+def fit_calibrator(
+    examples: Iterable[Tuple[Sequence[float], int]],
+    method: str = "bias_temperature",
+    min_samples: int = 120,
+) -> dict:
+    method = str(method or "none").lower().strip()
+    if method == "none":
+        return {"method": "none", "calibrated": False, "n": len(_clean_examples(examples))}
+    if method == "temperature":
+        return fit_temperature_scaler(examples, min_samples=min_samples)
+    if method == "bias_temperature":
+        return fit_bias_temperature_scaler(examples, min_samples=min_samples)
+    if method == "ovr_platt":
+        return fit_r8_ovr_platt(examples, min_samples=min_samples)
+    raise ValueError(f"Unknown calibration method: {method!r}")
+
+
+def apply_calibrator(probs: Sequence[float], cal: Optional[dict]) -> Tuple[float, float, float]:
+    p = normalize_probs(probs, eps=1e-6)
+    if not isinstance(cal, dict) or not cal.get("calibrated"):
+        return p
+    method = cal.get("method", "none")
+    if method == "temperature":
+        inv_t = float(cal.get("inv_t", 1.0 / max(1e-4, float(cal.get("temperature", 1.0)))))
+        return normalize_probs(softmax([inv_t * math.log(p[i]) for i in range(3)]))
+    if method == "bias_temperature":
+        inv_t = float(cal.get("inv_t", 1.0))
+        biases = cal.get("biases", [0.0, 0.0, 0.0])
+        return normalize_probs(softmax([inv_t * math.log(p[i]) + float(biases[i]) for i in range(3)]))
+    if method == "ovr_platt":
+        return apply_r8_ovr_platt(p, cal)
+    return p
+
+
+# ============================================================================
+# MODULE: src\context.py
+# ============================================================================
+"""Pre-match context adjustments, confidence classification, and odds comparison."""
+
+
+import math
+from typing import Iterable, List, Optional, Sequence, Tuple
+
+
+
+def classify_prediction_confidence(probabilities_pct: Sequence[float]) -> dict:
     labels = ("HOME WIN (1)", "DRAW (X)", "AWAY WIN (2)")
-    ordered = sorted(enumerate(probabilities), key=lambda item: item[1], reverse=True)
+    ordered = sorted(enumerate(probabilities_pct), key=lambda item: item[1], reverse=True)
     winner_idx, top = ordered[0]
     second = ordered[1][1]
     gap = top - second
-    if top < 45 or gap < 7:
+    if top < 45.0 or gap < 7.0:
         level = "Highly competitive — no clear prediction"
         color = "warning"
-    elif top >= 60:
+    elif top >= 60.0:
         level = "Strong favourite"
         color = "success"
-    elif top >= 50:
+    elif top >= 50.0:
         level = "Moderate favourite"
         color = "info"
     else:
@@ -2466,17 +2692,27 @@ def classify_prediction_confidence(probabilities):
     return {"label": labels[winner_idx], "probability": top, "gap": gap, "level": level, "color": color}
 
 
-def apply_match_intelligence(probabilities, context):
+def apply_match_intelligence(
+    probs_01: Sequence[float],
+    context: dict,
+    league_prior_probs: Optional[Sequence[float]] = None,
+) -> dict:
+    """Apply transparent, capped pre-match adjustments in full float precision.
+
+    Key fix vs R8:
+      - Operates on float probabilities (not integer-rounded percentages).
+      - Managerial-change uncertainty shrinks toward the *league base rate*
+        instead of uniform [1/3, 1/3, 1/3], avoiding artificial Draw/Away bias
+        when a heavy favourite has a new manager.
+    """
     eps = 1e-6
-    probs = [max(eps, float(x) / 100.0) for x in probabilities]
-    total = sum(probs)
-    probs = [x / total for x in probs]
-    logits = [math.log(x) for x in probs]
+    probs = list(normalize_probs(probs_01, eps=eps))
+    logits = [math.log(max(eps, x)) for x in probs]
 
     abs_home = max(0, min(5, int(context.get("home_key_absences", 0))))
     abs_away = max(0, min(5, int(context.get("away_key_absences", 0))))
-    rest_home = max(0, min(14, float(context.get("home_rest_days", 5))))
-    rest_away = max(0, min(14, float(context.get("away_rest_days", 5))))
+    rest_home = max(0.0, min(14.0, float(context.get("home_rest_days", 5))))
+    rest_away = max(0.0, min(14.0, float(context.get("away_rest_days", 5))))
     lineup_edge = max(-3.0, min(3.0, float(context.get("lineup_edge", 0.0))))
     xgf_h = context.get("home_xgf")
     xga_h = context.get("home_xga")
@@ -2499,30 +2735,41 @@ def apply_match_intelligence(probabilities, context):
     logits[0] += shift
     logits[2] -= shift
 
+    max_l = max(logits)
+    exps = [math.exp(x - max_l) for x in logits]
+    z = sum(exps) or 1.0
+    adjusted = [x / z for x in exps]
+
     manager_change = bool(context.get("home_new_manager")) or bool(context.get("away_new_manager"))
     if manager_change:
         shrink = 0.12
-        neutral = [1.0 / 3.0] * 3
-        raw = list(_softmax3(logits))
-        raw = [(1 - shrink) * raw[i] + shrink * neutral[i] for i in range(3)]
-        logits = [math.log(max(eps, x)) for x in raw]
+        target_prior = (
+            normalize_probs(league_prior_probs, eps=eps)
+            if league_prior_probs is not None
+            else (1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0)
+        )
+        adjusted = [(1.0 - shrink) * adjusted[i] + shrink * target_prior[i] for i in range(3)]
+        adjusted = list(normalize_probs(adjusted, eps=eps))
 
-    adjusted = _softmax3(logits)
-    rounded = fair_round_100(*(x * 100.0 for x in adjusted))
+    display_pct = fair_round_100(*(x * 100.0 for x in adjusted))
     return {
-        "probabilities": rounded,
+        "probs": tuple(adjusted),
+        "probabilities": display_pct,
         "home_away_logit_shift": round(shift, 3),
         "manager_uncertainty_applied": manager_change,
         "xg_context_used": xg_used,
         "context_summary": {
-            "home_key_absences": abs_home, "away_key_absences": abs_away,
-            "home_rest_days": rest_home, "away_rest_days": rest_away,
+            "home_key_absences": abs_home,
+            "away_key_absences": abs_away,
+            "home_rest_days": rest_home,
+            "away_rest_days": rest_away,
             "lineup_edge": lineup_edge,
         },
     }
 
 
-def market_probability_comparison(decimal_odds):
+def market_probability_comparison(decimal_odds: dict) -> Optional[Tuple[float, float, float]]:
+    """Margin-removed 1X2 implied market probabilities (benchmark only)."""
     try:
         inv = [1.0 / max(float(decimal_odds[k]), 1.01) for k in ("ms1", "ms0", "ms2")]
         total = sum(inv)
@@ -2533,207 +2780,526 @@ def market_probability_comparison(decimal_odds):
         return None
 
 
-def estimate_odds_from_standings(h_row, a_row, league_state: LeagueState = None):
-    """Estimate placeholder display odds when bookmaker odds are unavailable."""
-    if not (h_row and a_row) and league_state is None:
-        return 2.60, 3.25, 2.60, 1.85, 1.85
-    try:
-        res = compute_match_metrics([], {}, league_state=league_state, h_row=h_row, a_row=a_row)
-        p1, px, p2 = res["raw_probs"]
-        margin = 1.05
-        est_1 = round(max(1.15, min(15.0, 1.0 / (max(0.05, p1) * margin))), 2)
-        est_x = round(max(2.50, min(7.50, 1.0 / (max(0.05, px) * margin))), 2)
-        est_2 = round(max(1.15, min(15.0, 1.0 / (max(0.05, p2) * margin))), 2)
-        dm = res.get("draw_model")
-        exp_g = (dm["lambda_home"] + dm["lambda_away"]) if dm else 2.55
-        over_p = max(0.25, min(0.75, 0.50 + (exp_g - 2.55) * 0.22))
-        est_o25 = round(max(1.25, min(4.50, 1.0 / (over_p * margin))), 2)
-        est_u25 = round(max(1.25, min(4.50, 1.0 / ((1.0 - over_p) * margin))), 2)
-        return est_1, est_x, est_2, est_u25, est_o25
-    except Exception:
-        return 2.60, 3.25, 2.60, 1.85, 1.85
-```
+def estimate_odds_from_probs(probs_01: Sequence[float], exp_goals: float = 2.55, margin: float = 1.05):
+    """Estimate reference decimal odds directly from the v2 calibrated model."""
+    p = normalize_probs(probs_01, eps=1e-4)
+    est_1 = round(max(1.05, min(20.0, 1.0 / (p[0] * margin))), 2)
+    est_x = round(max(2.10, min(10.0, 1.0 / (p[1] * margin))), 2)
+    est_2 = round(max(1.05, min(20.0, 1.0 / (p[2] * margin))), 2)
+    over_p = max(0.15, min(0.85, 0.50 + (float(exp_goals) - 2.55) * 0.22))
+    est_o25 = round(max(1.20, min(5.00, 1.0 / (over_p * margin))), 2)
+    est_u25 = round(max(1.20, min(5.00, 1.0 / ((1.0 - over_p) * margin))), 2)
+    return est_1, est_x, est_2, est_u25, est_o25
 
-#### `validation.py`
-```python
-"""Chronological walk-forward validation & automated bias diagnostics."""
+
+def find_similar_matches(pool: Iterable[dict], target_odds: dict, limit: int = 50) -> List[Tuple[float, dict]]:
+    """Return nearest same-league historical matches in margin-removed 1X2 space."""
+    if not pool or not isinstance(target_odds, dict) or limit <= 0:
+        return []
+
+    def fair_1x2(row: dict) -> Optional[Tuple[float, float, float]]:
+        try:
+            inv = [1.0 / float(row[k]) for k in ("ms1", "ms0", "ms2")]
+            if not all(math.isfinite(v) and v > 0 for v in inv):
+                return None
+            total = sum(inv)
+            if total <= 0:
+                return None
+            return (inv[0] / total, inv[1] / total, inv[2] / total)
+        except (KeyError, TypeError, ValueError, ZeroDivisionError):
+            return None
+
+    target = fair_1x2(target_odds)
+    if target is None:
+        return []
+    scored = []
+    for row in pool:
+        values = fair_1x2(row)
+        if values is None:
+            continue
+        distance = math.sqrt(sum((x - y) ** 2 for x, y in zip(values, target)) / 3.0)
+        scored.append((distance, 1.0 / (distance + 0.01), row))
+    scored.sort(key=lambda item: item[0])
+    return [(weight, row) for _, weight, row in scored[:int(limit)]]
+
+
+def summarize_similar_matches(weighted_matches: Sequence[Tuple[float, dict]]) -> dict:
+    """Compute goal-market summary statistics (O/U 2.5, 3.5, 4.5, BTTS) separate from 1X2."""
+    o25_hits = o35_hits = o45_hits = btts_hits = total_goals = 0
+    table_rows = []
+
+    def disp(value):
+        try:
+            number = float(value)
+            return f"{number:.2f}" if math.isfinite(number) and number > 1.0 else "-"
+        except (TypeError, ValueError):
+            return "-"
+
+    for idx, (_, r) in enumerate(weighted_matches, start=1):
+        try:
+            hg, ag = map(int, str(r["ft"]).split("-"))
+        except (KeyError, TypeError, ValueError):
+            continue
+        goals = hg + ag
+        total_goals += goals
+        is_o25, is_o35, is_o45 = goals >= 3, goals >= 4, goals >= 5
+        o25_hits += int(is_o25)
+        o35_hits += int(is_o35)
+        o45_hits += int(is_o45)
+        btts_hits += int(hg > 0 and ag > 0)
+        table_rows.append({
+            "#": idx,
+            "Date": r.get("date", "-"),
+            "Home": r.get("home", "-"),
+            "Away": r.get("away", "-"),
+            "1": disp(r.get("ms1")),
+            "X": disp(r.get("ms0")),
+            "2": disp(r.get("ms2")),
+            "U 2.5": disp(r.get("u25")),
+            "O 2.5": disp(r.get("o25")),
+            "HT": r.get("ht", "-"),
+            "FT": r.get("ft", "-"),
+            "2.5 O/U": "OVER" if is_o25 else "UNDER",
+            "3.5 O/U": "OVER" if is_o35 else "UNDER",
+            "4.5 O/U": "OVER" if is_o45 else "UNDER",
+        })
+    valid_n = len(table_rows)
+    rate = lambda hits: (hits, round(hits / valid_n * 100)) if valid_n else (0, None)
+    return {
+        "total": valid_n,
+        "o25": rate(o25_hits),
+        "o35": rate(o35_hits),
+        "o45": rate(o45_hits),
+        "btts": rate(btts_hits),
+        "goal_stats_available": valid_n > 0,
+        "avg_goals": (total_goals / valid_n) if valid_n else None,
+        "table_rows": table_rows,
+    }
+
+
+# ============================================================================
+# MODULE: src\evaluation.py
+# ============================================================================
+"""Chronological walk-forward validation, proper scoring rules, bias diagnostics,
+and head-to-head ablation suite (M0_baseline_r8 vs M1..M7).
+"""
+
 
 import math
 import random
-from data_providers import _cache_data, norm_name, parse_match_date, teams_equal
-from model_engine import (
-    LeagueState,
-    apply_multinomial_calibrator,
-    compute_match_metrics,
-    davidson_3way,
-    dixon_coles_matrix_1x2,
-    fit_multinomial_calibrator,
-)
+from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
 
-def compute_multiclass_metrics(scored_records, label="Model"):
-    """Compute Brier, log-loss, confusion matrix, precision/recall, and bias diagnostics.
+OUTCOME_LABELS = ("Home win (1)", "Draw (X)", "Away win (2)")
 
-    scored_records: list of (probs_tuple_0_1, actual_class_0_1_2, league_name)
-    """
-    if not scored_records:
+
+def compute_brier(records: Sequence[Tuple[Tuple[float, float, float], int]]) -> float:
+    if not records:
+        return 0.0
+    return sum(
+        sum((p[i] - (1.0 if i == y else 0.0)) ** 2 for i in range(3))
+        for p, y in records
+    ) / len(records)
+
+
+def compute_log_loss(records: Sequence[Tuple[Tuple[float, float, float], int]], eps: float = 1e-12) -> float:
+    if not records:
+        return 0.0
+    return -sum(math.log(max(eps, p[y])) for p, y in records) / len(records)
+
+
+def compute_rps(records: Sequence[Tuple[Tuple[float, float, float], int]]) -> float:
+    """Ranked Probability Score for ordinal 1X2 (Home > Draw > Away). Lower is better."""
+    if not records:
+        return 0.0
+    total = 0.0
+    for p, y in records:
+        cp0 = p[0]
+        cp1 = p[0] + p[1]
+        cy0 = 1.0 if y == 0 else 0.0
+        cy1 = 1.0 if y <= 1 else 0.0
+        total += 0.5 * ((cp0 - cy0) ** 2 + (cp1 - cy1) ** 2)
+    return total / len(records)
+
+
+def compute_multiclass_ece(
+    records: Sequence[Tuple[Tuple[float, float, float], int]],
+    n_bins: int = 10,
+) -> float:
+    """Class-averaged Expected Calibration Error across probability bins."""
+    if not records:
+        return 0.0
+    n = len(records)
+    class_eces = []
+    for c in range(3):
+        ece_c = 0.0
+        for b in range(n_bins):
+            lo = b / n_bins
+            hi = (b + 1) / n_bins
+            bucket = [
+                (p[c], 1.0 if y == c else 0.0)
+                for p, y in records
+                if (lo <= p[c] < hi) or (b == n_bins - 1 and lo <= p[c] <= 1.0)
+            ]
+            if bucket:
+                mp = sum(x for x, _ in bucket) / len(bucket)
+                my = sum(y for _, y in bucket) / len(bucket)
+                ece_c += (len(bucket) / n) * abs(mp - my)
+        class_eces.append(ece_c)
+    return sum(class_eces) / 3.0
+
+
+def compute_class_calibration_bins(
+    records: Sequence[Tuple[Tuple[float, float, float], int]],
+    class_idx: int,
+    edges: Sequence[float] = (0.0, 0.15, 0.25, 0.35, 0.45, 0.55, 0.70, 1.001),
+) -> List[dict]:
+    rows = []
+    for lo, hi in zip(edges[:-1], edges[1:]):
+        bucket = [
+            (p[class_idx], 1.0 if y == class_idx else 0.0)
+            for p, y in records
+            if lo <= p[class_idx] < hi
+        ]
+        if bucket:
+            mp = sum(x for x, _ in bucket) / len(bucket)
+            my = sum(y for _, y in bucket) / len(bucket)
+            rows.append({
+                "Probability band": f"{lo:.0%}–{min(hi, 1.0):.0%}",
+                "Matches": len(bucket),
+                "Mean predicted %": round(mp * 100.0, 1),
+                "Actual %": round(my * 100.0, 1),
+                "Gap (pp)": round((mp - my) * 100.0, 1),
+            })
+    return rows
+
+
+def diagnose_bias(records: Sequence[Tuple[Tuple[float, float, float], int]]) -> dict:
+    """Automated Home-bias, Draw-bias, and Away-bias diagnostics."""
+    n = len(records)
+    if n == 0:
+        return {"flags": [], "outcomes": []}
+
+    pred_classes = [max(range(3), key=lambda i: p[i]) for p, _ in records]
+    flags: List[dict] = []
+    outcome_diag: List[dict] = []
+
+    for c, label in enumerate(OUTCOME_LABELS):
+        mean_pred = sum(p[c] for p, _ in records) / n
+        actual_rate = sum(1 for _, y in records if y == c) / n
+        prob_bias_pp = (mean_pred - actual_rate) * 100.0
+        se = math.sqrt(max(1e-9, actual_rate * (1.0 - actual_rate)) / n)
+        z_score = (mean_pred - actual_rate) / se if se > 0 else 0.0
+
+        pred_cnt = sum(1 for pc in pred_classes if pc == c)
+        actual_cnt = sum(1 for _, y in records if y == c)
+        pred_share_pp = pred_cnt / n * 100.0
+        actual_share_pp = actual_cnt / n * 100.0
+        sel_ratio = pred_cnt / max(1, actual_cnt)
+
+        if abs(prob_bias_pp) >= 3.0:
+            severity = "SEVERE"
+        elif abs(prob_bias_pp) >= 1.5:
+            severity = "MODERATE"
+        else:
+            severity = "OK"
+
+        outcome_diag.append({
+            "Outcome": label,
+            "Mean predicted %": round(mean_pred * 100.0, 2),
+            "Actual %": round(actual_rate * 100.0, 2),
+            "Prob bias (pp)": round(prob_bias_pp, 2),
+            "z-score": round(z_score, 2),
+            "Bias severity": severity,
+            "Argmax picks": pred_cnt,
+            "Argmax %": round(pred_share_pp, 1),
+            "Selection ratio": round(sel_ratio, 2),
+        })
+
+        if c == 0 and (prob_bias_pp >= 1.5 or (pred_share_pp - actual_share_pp) >= 15.0):
+            flags.append({
+                "code": "HOME_BIAS",
+                "severity": "SEVERE" if (prob_bias_pp >= 3.0 or (pred_share_pp - actual_share_pp) >= 22.0) else "MODERATE",
+                "message": (
+                    f"Home probability bias {prob_bias_pp:+.2f} pp (z={z_score:+.2f}); "
+                    f"Home picked {pred_share_pp:.1f}% vs actual {actual_share_pp:.1f}%."
+                ),
+            })
+        if c == 1 and (pred_cnt == 0 or pred_share_pp < 2.0):
+            flags.append({
+                "code": "DRAW_COLLAPSE",
+                "severity": "SEVERE" if pred_cnt == 0 else "MODERATE",
+                "message": f"Draw picked only {pred_cnt}/{n} times ({pred_share_pp:.2f}%) vs actual {actual_share_pp:.1f}%.",
+            })
+        if c == 1 and abs(prob_bias_pp) >= 1.5:
+            flags.append({
+                "code": "DRAW_PROB_BIAS",
+                "severity": severity,
+                "message": f"Draw probability bias {prob_bias_pp:+.2f} pp (z={z_score:+.2f}).",
+            })
+        if c == 2 and prob_bias_pp <= -1.5:
+            flags.append({
+                "code": "AWAY_UNDERPREDICTED",
+                "severity": severity,
+                "message": f"Away probability bias {prob_bias_pp:+.2f} pp (z={z_score:+.2f}).",
+            })
+
+    return {
+        "flags": flags,
+        "outcomes": outcome_diag,
+        "home_prob_bias_pp": outcome_diag[0]["Prob bias (pp)"],
+        "draw_prob_bias_pp": outcome_diag[1]["Prob bias (pp)"],
+        "away_prob_bias_pp": outcome_diag[2]["Prob bias (pp)"],
+        "home_argmax_pct": outcome_diag[0]["Argmax %"],
+        "draw_argmax_pct": outcome_diag[1]["Argmax %"],
+        "away_argmax_pct": outcome_diag[2]["Argmax %"],
+        "home_z": outcome_diag[0]["z-score"],
+        "draw_z": outcome_diag[1]["z-score"],
+        "away_z": outcome_diag[2]["z-score"],
+    }
+
+
+def summarize_predictions(
+    scored: Sequence[Tuple[Tuple[float, float, float], int, str]],
+    raw_scored: Optional[Sequence[Tuple[Tuple[float, float, float], int, str]]] = None,
+    rolling_prior_scored: Optional[Sequence[Tuple[Tuple[float, float, float], int, str]]] = None,
+    model_name: str = "model",
+    extra_meta: Optional[dict] = None,
+) -> Optional[dict]:
+    if not scored:
         return None
-    n = len(scored_records)
-    eps = 1e-12
-    actual_counts = [sum(1 for _, a, _ in scored_records if a == k) for k in range(3)]
-    actual_rates = [c / n for c in actual_counts]
-
-    mean_probs = [sum(p[k] for p, _, _ in scored_records) / n for k in range(3)]
-    prob_bias_pp = [(mean_probs[k] - actual_rates[k]) * 100.0 for k in range(3)]
-
-    pred_classes = [max(range(3), key=lambda k: p[k]) for p, _, _ in scored_records]
-    pred_counts = [sum(1 for pc in pred_classes if pc == k) for k in range(3)]
-    pick_skew_pp = [((pred_counts[k] / n) - actual_rates[k]) * 100.0 for k in range(3)]
-
-    correct = sum(1 for pc, (_, a, _) in zip(pred_classes, scored_records) if pc == a)
-    brier = sum(sum((p[k] - (1.0 if k == a else 0.0)) ** 2 for k in range(3)) for p, a, _ in scored_records) / n
-    log_loss = -sum(math.log(max(eps, p[a])) for p, a, _ in scored_records) / n
+    n = len(scored)
+    pairs = [(p, y) for p, y, _ in scored]
+    pred_classes = [max(range(3), key=lambda i: p[i]) for p, _ in pairs]
+    correct = sum(1 for pc, (_, y) in zip(pred_classes, pairs) if pc == y)
 
     confusion = [[0, 0, 0] for _ in range(3)]
-    for (_, actual, _), pred in zip(scored_records, pred_classes):
-        confusion[actual][pred] += 1
+    for (_, y), pc in zip(pairs, pred_classes):
+        confusion[y][pc] += 1
 
     outcome_rows = []
-    for k, name in enumerate(("Home win (1)", "Draw (X)", "Away win (2)")):
-        act_c = sum(confusion[k])
-        prd_c = sum(confusion[r][k] for r in range(3))
-        tp = confusion[k][k]
-        prec = tp / prd_c * 100.0 if prd_c else 0.0
-        rec = tp / act_c * 100.0 if act_c else 0.0
+    f1_vals = []
+    for c, label in enumerate(OUTCOME_LABELS):
+        actual_cnt = sum(confusion[c])
+        pred_cnt = sum(confusion[r][c] for r in range(3))
+        tp = confusion[c][c]
+        prec = tp / pred_cnt * 100.0 if pred_cnt else 0.0
+        rec = tp / actual_cnt * 100.0 if actual_cnt else 0.0
+        f1 = (2 * prec * rec / (prec + rec)) if (prec + rec) > 0 else 0.0
+        f1_vals.append(f1)
         outcome_rows.append({
-            "Outcome": name,
-            "Actual %": round(actual_rates[k] * 100.0, 1),
-            "Mean P %": round(mean_probs[k] * 100.0, 1),
-            "Prob Bias (pp)": round(prob_bias_pp[k], 2),
-            "Predicted Picks": prd_c,
-            "Pick Share %": round(prd_c / n * 100.0, 1),
-            "Pick Skew (pp)": round(pick_skew_pp[k], 1),
+            "Outcome": label,
+            "Actual matches": actual_cnt,
+            "Predicted as most likely": pred_cnt,
+            "Actual %": round(actual_cnt / n * 100.0, 1),
+            "Predicted %": round(pred_cnt / n * 100.0, 1),
             "Precision %": round(prec, 1),
             "Recall %": round(rec, 1),
+            "F1 %": round(f1, 1),
         })
 
-    confusion_rows = []
-    for k, alabel in enumerate(("Actual Home (1)", "Actual Draw (X)", "Actual Away (2)")):
-        confusion_rows.append({
-            "Actual / Predicted": alabel,
-            "Home (1)": confusion[k][0],
-            "Draw (X)": confusion[k][1],
-            "Away (2)": confusion[k][2],
-        })
+    confusion_rows = [
+        {
+            "Actual / Predicted": ("Actual Home (1)", "Actual Draw (X)", "Actual Away (2)")[r],
+            "Home (1)": confusion[r][0],
+            "Draw (X)": confusion[r][1],
+            "Away (2)": confusion[r][2],
+        }
+        for r in range(3)
+    ]
 
-    # Per-outcome calibration bins (for all 3 outcomes)
-    outcome_bins = {}
-    for k, name in enumerate(("Home (1)", "Draw (X)", "Away (2)")):
-        bins_k = []
-        for lo in (0.0, 0.15, 0.25, 0.35, 0.45, 0.55, 0.65):
-            hi = lo + 0.10 if lo > 0 else 0.15
-            if lo == 0.65:
-                hi = 1.01
-            bucket = [(p[k], 1 if a == k else 0) for p, a, _ in scored_records if lo <= p[k] < hi]
-            if len(bucket) >= 5:
-                mp = sum(x for x, _ in bucket) / len(bucket) * 100.0
-                ar = sum(y for _, y in bucket) / len(bucket) * 100.0
-                bins_k.append({
-                    "Band": f"{lo:.0%}–{min(hi, 1.0):.0%}",
-                    "Matches": len(bucket),
-                    "Mean Pred %": round(mp, 1),
-                    "Actual %": round(ar, 1),
-                    "Gap (pp)": round(mp - ar, 1),
-                })
-        outcome_bins[name] = bins_k
-
-    # Top-pick confidence bins
+    # Confidence reliability bins
     conf_bins = []
-    for lo, hi in ((0.0, 0.40), (0.40, 0.50), (0.50, 0.60), (0.60, 0.70), (0.70, 1.001)):
-        bucket = [(max(p), a == max(range(3), key=lambda i: p[i])) for p, a, _ in scored_records if lo <= max(p) < hi]
+    for lo, hi in ((0.0, 0.4), (0.4, 0.5), (0.5, 0.6), (0.6, 0.7), (0.7, 1.001)):
+        bucket = [
+            (max(p), 1 if y == max(range(3), key=lambda i: p[i]) else 0)
+            for p, y in pairs
+            if lo <= max(p) < hi
+        ]
         if bucket:
             conf_bins.append({
                 "Top probability band": f"{lo:.0%}–{min(hi, 1.0):.0%}",
                 "Matches": len(bucket),
-                "Mean top probability": round(sum(x for x, _ in bucket) / len(bucket) * 100.0, 1),
-                "Top-pick hit rate": round(sum(y for _, y in bucket) / len(bucket) * 100.0, 1),
+                "Mean top prob %": round(sum(x for x, _ in bucket) / len(bucket) * 100.0, 1),
+                "Actual hit rate %": round(sum(y for _, y in bucket) / len(bucket) * 100.0, 1),
             })
 
-    # Automated bias diagnostics
-    home_prob_bias = prob_bias_pp[0]
-    draw_prob_bias = prob_bias_pp[1]
-    away_prob_bias = prob_bias_pp[2]
-    home_flag = "OK"
-    if abs(home_prob_bias) > 3.0:
-        home_flag = "HOME OVER-PREDICTION BIAS" if home_prob_bias > 0 else "HOME UNDER-PREDICTION BIAS"
-    elif abs(home_prob_bias) > 1.5:
-        home_flag = "MILD HOME PROBABILITY DRIFT"
+    # Per-league metrics + bias
+    league_rows = []
+    for lg in sorted({l for _, _, l in scored}):
+        sub = [(p, y) for p, y, l in scored if l == lg]
+        if len(sub) < 20:
+            continue
+        sub_bias = diagnose_bias(sub)
+        sub_acc = sum(max(range(3), key=lambda i: p[i]) == y for p, y in sub) / len(sub) * 100.0
+        league_rows.append({
+            "League": lg,
+            "Matches": len(sub),
+            "Accuracy %": round(sub_acc, 1),
+            "Brier": round(compute_brier(sub), 4),
+            "Log Loss": round(compute_log_loss(sub), 4),
+            "RPS": round(compute_rps(sub), 4),
+            "Home bias (pp)": sub_bias["home_prob_bias_pp"],
+            "Draw bias (pp)": sub_bias["draw_prob_bias_pp"],
+            "Away bias (pp)": sub_bias["away_prob_bias_pp"],
+        })
 
-    draw_flag = "OK"
-    if abs(draw_prob_bias) > 3.0:
-        draw_flag = "DRAW OVER-PREDICTION BIAS" if draw_prob_bias > 0 else "DRAW UNDER-PREDICTION BIAS"
-    elif abs(draw_prob_bias) > 1.5:
-        draw_flag = "MILD DRAW PROBABILITY DRIFT"
+    # Reference baselines
+    actual_counts = [sum(y == i for _, y in pairs) for i in range(3)]
+    actual_rates = [c / n for c in actual_counts]
+    hindsight_maj_acc = max(actual_rates) * 100.0
+    hindsight_maj_label = OUTCOME_LABELS[max(range(3), key=lambda i: actual_rates[i])]
+    hindsight_clim_brier = 1.0 - sum(r * r for r in actual_rates)
+    hindsight_clim_ll = -sum(r * math.log(max(r, 1e-12)) for r in actual_rates)
 
-    return {
-        "label": label,
+    # Deployable training-only rolling climatology baseline
+    if rolling_prior_scored:
+        rp_pairs = [(p, y) for p, y, _ in rolling_prior_scored]
+        train_clim_brier = compute_brier(rp_pairs)
+        train_clim_ll = compute_log_loss(rp_pairs)
+        train_clim_rps = compute_rps(rp_pairs)
+        train_clim_acc = sum(max(range(3), key=lambda i: p[i]) == y for p, y in rp_pairs) / len(rp_pairs) * 100.0
+    else:
+        train_clim_brier = hindsight_clim_brier
+        train_clim_ll = hindsight_clim_ll
+        train_clim_rps = 0.0
+        train_clim_acc = hindsight_maj_acc
+
+    rng = random.Random(20270101)
+    rand_correct = sum(rng.randrange(3) == y for _, y in pairs)
+
+    brier = compute_brier(pairs)
+    log_loss = compute_log_loss(pairs)
+    rps = compute_rps(pairs)
+    ece = compute_multiclass_ece(pairs)
+    bias = diagnose_bias(pairs)
+
+    out = {
+        "model_name": model_name,
         "matches": n,
         "accuracy": correct / n * 100.0,
+        "macro_f1": sum(f1_vals) / 3.0,
         "brier": brier,
         "log_loss": log_loss,
-        "actual_rates": [r * 100.0 for r in actual_rates],
-        "mean_probs": [m * 100.0 for m in mean_probs],
-        "prob_bias_pp": prob_bias_pp,
-        "pick_skew_pp": pick_skew_pp,
-        "home_prob_bias_pp": home_prob_bias,
-        "draw_prob_bias_pp": draw_prob_bias,
-        "away_prob_bias_pp": away_prob_bias,
-        "home_bias_status": home_flag,
-        "draw_bias_status": draw_flag,
-        "draw_predicted_count": pred_counts[1],
-        "actual_draw_count": actual_counts[1],
-        "draw_prediction_precision": outcome_rows[1]["Precision %"],
-        "draw_prediction_recall": outcome_rows[1]["Recall %"],
+        "rps": rps,
+        "ece": ece,
+        "bias": bias,
         "outcomes": outcome_rows,
         "confusion": confusion_rows,
-        "outcome_bins": outcome_bins,
         "confidence_bins": conf_bins,
+        "class_bins": {
+            "Home (1)": compute_class_calibration_bins(pairs, 0),
+            "Draw (X)": compute_class_calibration_bins(pairs, 1),
+            "Away (2)": compute_class_calibration_bins(pairs, 2),
+        },
+        "leagues": league_rows,
+        "train_climatology": {
+            "accuracy": train_clim_acc,
+            "brier": train_clim_brier,
+            "log_loss": train_clim_ll,
+            "rps": train_clim_rps,
+        },
+        "hindsight_reference": {
+            "majority_accuracy": hindsight_maj_acc,
+            "majority_label": hindsight_maj_label,
+            "climatology_brier": hindsight_clim_brier,
+            "climatology_log_loss": hindsight_clim_ll,
+        },
+        "random_baseline": {
+            "accuracy": rand_correct / n * 100.0,
+            "expected_accuracy": 100.0 / 3.0,
+            "brier": 2.0 / 3.0,
+            "log_loss": math.log(3.0),
+        },
+        "draw_predicted_count": outcome_rows[1]["Predicted as most likely"],
+        "actual_draw_count": outcome_rows[1]["Actual matches"],
+        "draw_prediction_precision": outcome_rows[1]["Precision %"],
+        "draw_prediction_recall": outcome_rows[1]["Recall %"],
     }
 
+    if raw_scored:
+        raw_pairs = [(p, y) for p, y, _ in raw_scored]
+        out["raw_metrics"] = {
+            "accuracy": sum(max(range(3), key=lambda i: p[i]) == y for p, y in raw_pairs) / len(raw_pairs) * 100.0,
+            "brier": compute_brier(raw_pairs),
+            "log_loss": compute_log_loss(raw_pairs),
+            "rps": compute_rps(raw_pairs),
+            "ece": compute_multiclass_ece(raw_pairs),
+            "bias": diagnose_bias(raw_pairs),
+        }
+    if extra_meta:
+        out.update(extra_meta)
+    return out
 
-@_cache_data(ttl=86400, show_spinner=False, max_entries=20)
-def walk_forward_full_model_backtest(matches, min_train=60):
-    """Chronological walk-forward validation of the rebuilt engine.
 
-    All fixtures on a date are predicted strictly before any same-day results
-    update league state. Tracks raw (pre-calibration), calibrated, and
-    training-only climatology baselines, plus apples-to-apples calibrated window
-    comparisons.
+def walk_forward_backtest(
+    matches: Iterable[dict],
+    model_id: str = "M6_ensemble_bias_cal",
+    min_train: int = 80,
+    dc_refit_days: int = 14,
+    calibration_min_samples: int = 120,
+    calibration_refit_every: int = 25,
+    config: Optional[dict] = None,
+) -> Optional[dict]:
+    """Strict chronological walk-forward backtest (zero same-day leakage).
+
+    Every fixture on a calendar date is predicted before ANY result from that
+    date updates models, Elo, league outcome rates, or calibrators.
+    Leagues are strictly isolated.
+
+    Supported `model_id` values:
+      - "M0_baseline_r8":       Exact original R8 model + OvR Platt
+      - "M0_baseline_r8_raw":   Exact original R8 model BEFORE OvR Platt
+      - "M1_davidson_elo":      Cross-season Elo w/ league-specific Davidson (HA, nu)
+      - "M2_dc_mle_shared":     True Dixon-Coles MLE (shared team strengths + gamma, rho)
+      - "M3_dc_mle_venue":      True Dixon-Coles MLE (shrunk home/away splits + gamma, rho)
+      - "M4_ensemble_raw":      Clean DC-MLE(venue) + Davidson Elo + league prior (uncalibrated)
+      - "M5_ensemble_temp_cal": M4 + prequential multiclass Temperature Scaling
+      - "M6_ensemble_bias_cal": M4 + prequential multiclass Bias + Temperature Softmax
+      - "M7_ensemble_ovr_platt":M4 + R8's One-vs-Rest Platt Scaling (A/B test)
     """
-    valid = []
-    for row in matches or []:
-        try:
-            d = parse_match_date(row.get("date"))
-            hg, ag = map(int, str(row.get("ft", "")).split("-"))
-            if d and row.get("home") and row.get("away") and hg >= 0 and ag >= 0:
-                valid.append((d, row, hg, ag))
-        except (TypeError, ValueError):
-            continue
+    cfg = dict(DEFAULT_MODEL_CONFIG)
+    if config:
+        cfg.update(config)
+
+    valid = sanitize_match_rows(matches)
     if len(valid) <= min_train:
         return None
-    valid.sort(key=lambda x: x[0])
 
-    states = {}
-    meetings = {}
-    cal_history = {}
-    cal_models = {}
-    fit_sizes = {}
+    # Per-league state
+    played: Dict[str, List[dict]] = {}
+    meetings: Dict[Tuple[str, frozenset], List[dict]] = {}
+    outcome_counts: Dict[str, List[float]] = {}
+    elo_trackers: Dict[str, CrossSeasonElo] = {}
+    dc_models: Dict[str, DixonColesMLE] = {}
+    dc_last_fit_date: Dict[str, object] = {}
+    cal_history: Dict[str, List[Tuple[Tuple[float, float, float], int]]] = {}
+    cal_models: Dict[str, dict] = {}
+    cal_fit_sizes: Dict[str, int] = {}
 
-    raw_scored = []
-    cal_scored = []
-    clim_scored = []
-    cal_window_raw = []
-    cal_window_cal = []
+    scored: List[Tuple[Tuple[float, float, float], int, str]] = []
+    raw_scored: List[Tuple[Tuple[float, float, float], int, str]] = []
+    rolling_prior_scored: List[Tuple[Tuple[float, float, float], int, str]] = []
+    match_logs: List[dict] = []
+
+    is_r8 = model_id in ("M0_baseline_r8", "M0_baseline_r8_raw")
+    if model_id == "M2_dc_mle_shared":
+        use_venue_splits = False
+    elif model_id == "M3_dc_mle_venue":
+        use_venue_splits = True
+    else:
+        use_venue_splits = bool(cfg.get("dc_use_venue_splits", True))
+    cal_method = {
+        "M0_baseline_r8": "ovr_platt",
+        "M0_baseline_r8_raw": "none",
+        "M1_davidson_elo": "none",
+        "M2_dc_mle_shared": "none",
+        "M3_dc_mle_venue": "none",
+        "M4_ensemble_raw": "none",
+        "M5_ensemble_temp_cal": "temperature",
+        "M6_ensemble_bias_cal": "bias_temperature",
+        "M7_ensemble_ovr_platt": "ovr_platt",
+    }.get(model_id, cfg["calibration_method"])
 
     idx = 0
     while idx < len(valid):
@@ -2743,28 +3309,1163 @@ def walk_forward_full_model_backtest(matches, min_train=60):
             batch.append(valid[idx])
             idx += 1
 
-        new_examples = []
-        by_league = {}
+        day_r8_tables: Dict[str, Dict[str, dict]] = {}
+        day_priors: Dict[str, dict] = {}
+        new_cal_examples: List[Tuple[str, Tuple[float, float, float], int]] = []
+
+        # 1. PREDICT ALL MATCHES ON `day` STRICTLY BEFORE UPDATING ANY STATE
         for _, row, hg, ag in batch:
-            lg = str(row.get("league", "Unknown league"))
-            by_league.setdefault(lg, []).append((row, hg, ag))
+            league = str(row.get("league") or "Unknown league")
+            prior_rows = played.get(league, [])
+            if len(prior_rows) < min_train:
+                continue
 
-        for lg, items in by_league.items():
-            state = states.setdefault(lg, LeagueState(lg))
-            if state.n_matches >= min_train:
-                for row, hg, ag in items:
-                    home, away = row["home"], row["away"]
-                    pair = frozenset((norm_name(home), norm_name(away)))
-                    res = compute_match_metrics(
-                        [], {},
-                        home_team=home,
-                        away_team=away,
-                        league_state=state,
-                        h2h_list=meetings.get((lg, pair), []),
+            if league not in day_priors:
+                day_priors[league] = compute_league_priors(prior_rows)
+            lp = day_priors[league]
+            actual = 0 if hg > ag else (1 if hg == ag else 2)
+            home, away = row["home"], row["away"]
+
+            if is_r8:
+                if league not in day_r8_tables:
+                    kind = LEAGUES.get(league, (None, None, "euro"))[2]
+                    tbl = _r8_build_standings(_r8_current_season_matches(prior_rows, kind))
+                    day_r8_tables[league] = {norm_name(r["Team"]): r for r in tbl}
+                baselines = {
+                    "home_goals": lp["home_goals"],
+                    "away_goals": lp["away_goals"],
+                    "home_ppg": lp["home_ppg"],
+                    "away_ppg": lp["away_ppg"],
+                }
+                pair_key = (league, frozenset((norm_name(home), norm_name(away))))
+                raw_p = r8_predict_raw(
+                    day_r8_tables[league].get(norm_name(home)),
+                    day_r8_tables[league].get(norm_name(away)),
+                    meetings.get(pair_key, []),
+                    baselines,
+                    outcome_counts[league],
+                )
+            else:
+                elo = elo_trackers.setdefault(
+                    league,
+                    CrossSeasonElo(
+                        k_factor=cfg["elo_k"],
+                        season_revert=cfg["elo_season_revert"],
+                        default_ha=cfg["elo_default_ha"],
+                        default_nu=cfg["elo_default_nu"],
+                    ),
+                )
+                elo_p = elo.predict(home, away)
+
+                if model_id == "M1_davidson_elo":
+                    raw_p = elo_p
+                else:
+                    # Refit Dixon-Coles MLE periodically on strictly prior matches
+                    last_fit = dc_last_fit_date.get(league)
+                    if (
+                        league not in dc_models
+                        or last_fit is None
+                        or (day - last_fit).days >= dc_refit_days
+                    ):
+                        dc = DixonColesMLE(
+                            xi=cfg["dc_xi"],
+                            l2_strength=cfg["dc_l2_strength"],
+                            l2_venue_split=cfg["dc_l2_venue_split"],
+                            use_venue_splits=use_venue_splits,
+                            max_goals=cfg["dc_max_goals"],
+                        ).fit(prior_rows, as_of_date=day)
+                        dc_models[league] = dc
+                        dc_last_fit_date[league] = day
+                    dc_res = dc_models[league].predict(home, away)
+
+                    if model_id in ("M2_dc_mle_shared", "M3_dc_mle_venue"):
+                        raw_p = dc_res["probs"]
+                    else:
+                        ens = predict_ensemble_1x2(
+                            dc_result=dc_res,
+                            elo_probs=elo_p,
+                            league_prior_probs=lp["outcome_probs"],
+                            dc_weight=cfg["ensemble_dc_weight"],
+                            elo_weight=cfg["ensemble_elo_weight"],
+                            prior_weight=cfg["ensemble_prior_weight"],
+                            mode=cfg["ensemble_mode"],
+                        )
+                        raw_p = ens["raw_probs"]
+
+            raw_p = normalize_probs(raw_p, eps=1e-6)
+
+            # Prequential calibration (fitted strictly on earlier out-of-sample predictions)
+            examples = cal_history.get(league, [])
+            if (
+                cal_method != "none"
+                and len(examples) >= calibration_min_samples
+                and len(examples) - cal_fit_sizes.get(league, 0) >= calibration_refit_every
+            ):
+                if is_r8:
+                    cal_models[league] = fit_r8_ovr_platt(examples, min_samples=calibration_min_samples)
+                else:
+                    cal_models[league] = fit_calibrator(examples, method=cal_method, min_samples=calibration_min_samples)
+                cal_fit_sizes[league] = len(examples)
+
+            if cal_method == "none":
+                final_p = raw_p
+            elif is_r8:
+                final_p = apply_r8_ovr_platt(raw_p, cal_models.get(league))
+            else:
+                final_p = apply_calibrator(raw_p, cal_models.get(league))
+
+            final_p = normalize_probs(final_p, eps=1e-6)
+            scored.append((final_p, actual, league))
+            raw_scored.append((raw_p, actual, league))
+            rolling_prior_scored.append((lp["outcome_probs"], actual, league))
+            new_cal_examples.append((league, raw_p, actual))
+            match_logs.append({
+                "date": day.isoformat(),
+                "league": league,
+                "home": home,
+                "away": away,
+                "ft": f"{hg}-{ag}",
+                "actual": actual,
+                "p1": round(final_p[0], 4),
+                "px": round(final_p[1], 4),
+                "p2": round(final_p[2], 4),
+            })
+
+        # 2. UPDATE STATE ONLY AFTER ALL SAME-DAY PREDICTIONS ARE RECORDED
+        for _, row, hg, ag in batch:
+            league = str(row.get("league") or "Unknown league")
+            played.setdefault(league, []).append(row)
+            pair_key = (league, frozenset((norm_name(row["home"]), norm_name(row["away"]))))
+            meetings.setdefault(pair_key, []).append(row)
+            counts = outcome_counts.setdefault(league, [1.0, 1.0, 1.0])
+            counts[0 if hg > ag else (1 if hg == ag else 2)] += 1.0
+            elo = elo_trackers.setdefault(
+                league,
+                CrossSeasonElo(
+                    k_factor=cfg["elo_k"],
+                    season_revert=cfg["elo_season_revert"],
+                    default_ha=cfg["elo_default_ha"],
+                    default_nu=cfg["elo_default_nu"],
+                ),
+            )
+            elo.update(row["home"], row["away"], hg, ag, season=row.get("season"))
+            elo.maybe_refit_params(refit_every=50)
+
+        for league, raw_p, actual in new_cal_examples:
+            cal_history.setdefault(league, []).append((raw_p, actual))
+
+    # Final calibrator snapshots (for live inference, using the exact same method)
+    final_cal_models = {
+        lg: (
+            fit_r8_ovr_platt(ex, min_samples=calibration_min_samples)
+            if is_r8
+            else fit_calibrator(ex, method=cal_method, min_samples=calibration_min_samples)
+        )
+        for lg, ex in cal_history.items()
+    }
+
+    return summarize_predictions(
+        scored=scored,
+        raw_scored=raw_scored,
+        rolling_prior_scored=rolling_prior_scored,
+        model_name=model_id,
+        extra_meta={
+            "calibration_method": cal_method,
+            "calibration_models": final_cal_models,
+            "calibration_training_counts": {lg: len(ex) for lg, ex in cal_history.items()},
+            "match_logs": match_logs,
+        },
+    )
+
+
+DEFAULT_ABLATION_MODELS = [
+    ("M0_baseline_r8_raw", "Original R8 (raw, pre-Platt)"),
+    ("M0_baseline_r8", "Original R8 (with OvR Platt)"),
+    ("M1_davidson_elo", "Cross-season Davidson Elo (fitted HA & nu)"),
+    ("M2_dc_mle_shared", "Dixon-Coles MLE (shared attack/defence)"),
+    ("M3_dc_mle_venue", "Dixon-Coles MLE (shrunk home/away splits)"),
+    ("M4_ensemble_raw", "Ensemble: DC-MLE + Elo + prior (raw)"),
+    ("M5_ensemble_temp_cal", "Ensemble + Temperature Scaling"),
+    ("M6_ensemble_bias_cal", "Ensemble + Bias & Temperature Softmax"),
+    ("M7_ensemble_ovr_platt", "Ensemble + R8 OvR Platt (A/B test)"),
+]
+
+
+def run_ablation_suite(
+    matches: Iterable[dict],
+    min_train: int = 80,
+    dc_refit_days: int = 14,
+    models: Optional[Sequence[Tuple[str, str]]] = None,
+) -> dict:
+    """Run independent chronological walk-forward comparison across all model variants.
+
+    Applies a strict PASS/FAIL verdict gate: a candidate is declared superior ONLY
+    if it beats `M0_baseline_r8` on BOTH Brier Score and Log Loss on the exact
+    same unseen historical matches.
+    """
+    model_list = list(models or DEFAULT_ABLATION_MODELS)
+    results = {}
+    table = []
+    for model_id, label in model_list:
+        bt = walk_forward_backtest(
+            matches,
+            model_id=model_id,
+            min_train=min_train,
+            dc_refit_days=dc_refit_days,
+        )
+        if not bt:
+            continue
+        results[model_id] = bt
+        b = bt["bias"]
+        table.append({
+            "Model": model_id,
+            "Description": label,
+            "Matches": bt["matches"],
+            "Accuracy %": round(bt["accuracy"], 2),
+            "Macro F1 %": round(bt["macro_f1"], 2),
+            "Brier": round(bt["brier"], 5),
+            "Log Loss": round(bt["log_loss"], 5),
+            "RPS": round(bt["rps"], 5),
+            "ECE": round(bt["ece"], 5),
+            "Home Bias (pp)": b["home_prob_bias_pp"],
+            "Draw Bias (pp)": b["draw_prob_bias_pp"],
+            "Away Bias (pp)": b["away_prob_bias_pp"],
+            "Home Argmax %": b["home_argmax_pct"],
+            "Draw Argmax %": b["draw_argmax_pct"],
+            "Draw Recall %": bt["draw_prediction_recall"],
+        })
+
+    baseline = results.get("M0_baseline_r8")
+    verdict = {
+        "has_baseline": baseline is not None,
+        "best_model": None,
+        "beats_baseline_brier_and_ll": False,
+        "beats_train_climatology": False,
+        "summary": "Insufficient historical matches to run ablation.",
+    }
+    if results:
+        best_id = min(results.keys(), key=lambda mid: results[mid]["log_loss"])
+        best = results[best_id]
+        verdict["best_model"] = best_id
+        verdict["best_log_loss"] = round(best["log_loss"], 5)
+        verdict["best_brier"] = round(best["brier"], 5)
+        clim = best["train_climatology"]
+        verdict["beats_train_climatology"] = (
+            best["log_loss"] < clim["log_loss"] and best["brier"] < clim["brier"]
+        )
+        if baseline and best_id not in ("M0_baseline_r8", "M0_baseline_r8_raw"):
+            d_brier = best["brier"] - baseline["brier"]
+            d_ll = best["log_loss"] - baseline["log_loss"]
+            d_rps = best["rps"] - baseline["rps"]
+            d_hbias = abs(best["bias"]["home_prob_bias_pp"]) - abs(baseline["bias"]["home_prob_bias_pp"])
+            passed = d_brier < 0.0 and d_ll < 0.0
+            verdict.update({
+                "beats_baseline_brier_and_ll": passed,
+                "delta_brier_vs_m0": round(d_brier, 5),
+                "delta_log_loss_vs_m0": round(d_ll, 5),
+                "delta_rps_vs_m0": round(d_rps, 5),
+                "delta_abs_home_bias_pp": round(d_hbias, 2),
+                "summary": (
+                    f"PASS: {best_id} outperforms M0_baseline_r8 on unseen matches "
+                    f"(Brier {d_brier:+.5f}, Log Loss {d_ll:+.5f}, RPS {d_rps:+.5f}, "
+                    f"|Home Bias| {d_hbias:+.2f} pp)."
+                    if passed
+                    else f"NOT PROVEN: {best_id} did not beat M0_baseline_r8 on BOTH Brier and Log Loss "
+                    f"(Brier {d_brier:+.5f}, Log Loss {d_ll:+.5f}). Do not claim bias is fixed yet."
+                ),
+            })
+        elif baseline:
+            verdict["summary"] = (
+                f"NOT PROVEN: {best_id} achieved the lowest log loss on this sample "
+                f"(Brier {best['brier']:.5f}, Log Loss {best['log_loss']:.5f}). "
+                "Inspect per-league bias diagnostics and tune regularization/weights on a separate validation split."
+            )
+
+    return {"table": table, "results": results, "verdict": verdict}
+
+
+# ============================================================================
+# MODULE: src\exports.py
+# ============================================================================
+"""CSV and landscape A4 PDF export helpers (preserving & upgrading R8 exports)."""
+
+
+import csv
+import io
+import logging
+import os
+from typing import Iterable, List, Optional
+from xml.sax.saxutils import escape as xml_escape
+
+from reportlab.lib import colors
+from reportlab.lib.pagesizes import A4, landscape
+from reportlab.lib.styles import getSampleStyleSheet
+from reportlab.pdfbase import pdfmetrics
+from reportlab.pdfbase.pdfmetrics import registerFontFamily
+from reportlab.pdfbase.ttfonts import TTFont
+from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
+
+logger = logging.getLogger("analysis_room")
+
+
+def convert_to_csv(rows: Iterable[dict]) -> str:
+    """Export rows with potentially heterogeneous schemas without dropping columns."""
+    rows_list = list(rows or [])
+    if not rows_list:
+        return ""
+    fieldnames: List[str] = []
+    seen = set()
+    for row in rows_list:
+        for key in row.keys():
+            if key not in seen:
+                seen.add(key)
+                fieldnames.append(key)
+    buf = io.StringIO()
+    writer = csv.DictWriter(buf, fieldnames=fieldnames, extrasaction="ignore", restval="-")
+    writer.writeheader()
+    writer.writerows(rows_list)
+    return buf.getvalue()
+
+
+def _pdf_fonts():
+    here = os.path.dirname(os.path.abspath(__file__))
+    for folder in (here, "/usr/share/fonts/truetype/dejavu"):
+        regular = os.path.join(folder, "DejaVuSans.ttf")
+        bold = os.path.join(folder, "DejaVuSans-Bold.ttf")
+        if os.path.isfile(regular) and os.path.isfile(bold):
+            try:
+                pdfmetrics.registerFont(TTFont("DejaVu", regular))
+                pdfmetrics.registerFont(TTFont("DejaVu-Bold", bold))
+                registerFontFamily("DejaVu", normal="DejaVu", bold="DejaVu-Bold", italic="DejaVu", boldItalic="DejaVu-Bold")
+                return "DejaVu", "DejaVu-Bold"
+            except Exception:
+                pass
+    return "Helvetica", "Helvetica-Bold"
+
+
+def generate_match_pdf(
+    home_team: str,
+    away_team: str,
+    league_name: str,
+    match_date_str: str,
+    display_rows: List[dict],
+    summary: dict,
+    primary_pick: str,
+    secondary_note: str,
+    breakdown: Optional[List[dict]] = None,
+) -> bytes:
+    buf = io.BytesIO()
+    doc = SimpleDocTemplate(buf, pagesize=landscape(A4), leftMargin=24, rightMargin=24, topMargin=24, bottomMargin=24)
+    styles = getSampleStyleSheet()
+    font, font_bold = _pdf_fonts()
+    styles["Normal"].fontName = font
+    styles["Title"].fontName = styles["Heading3"].fontName = font_bold
+
+    safe_home = xml_escape(str(home_team).upper())
+    safe_away = xml_escape(str(away_team).upper())
+    story = [
+        Paragraph(f"<b>Analysis Room v2 | {safe_home} vs {safe_away}</b>", styles["Title"]),
+        Paragraph(f"Competition: {xml_escape(str(league_name))} &nbsp;|&nbsp; Date: {xml_escape(str(match_date_str))}", styles["Normal"]),
+        Spacer(1, 10),
+    ]
+
+    if display_rows:
+        headers = list(dict.fromkeys(k for r in display_rows for k in r.keys()))
+        small = styles["Normal"].clone("cell", fontSize=6, leading=7, alignment=1)
+        head = small.clone("head", textColor=colors.white, fontName=font_bold)
+        table_data = [[Paragraph(xml_escape(str(h)), head) for h in headers]]
+        for r in display_rows:
+            table_data.append([Paragraph(xml_escape(str(r.get(h, "-"))), small) for h in headers])
+        tbl = Table(table_data, colWidths=[doc.width / len(headers)] * len(headers), repeatRows=1)
+        tbl.setStyle(TableStyle([
+            ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#1f2937")),
+            ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+            ("GRID", (0, 0), (-1, -1), 0.4, colors.HexColor("#cbd5e1")),
+            ("ROWBACKGROUNDS", (0, 1), (-1, -2), [colors.white, colors.HexColor("#f8fafc")]),
+            ("BACKGROUND", (0, -1), (-1, -1), colors.HexColor("#fef3c7")),
+            ("ALIGN", (0, 0), (-1, -1), "CENTER"),
+        ]))
+        story.extend([tbl, Spacer(1, 12)])
+
+    o25_cnt, o25_pct = summary["o25"]
+    o35_cnt, o35_pct = summary["o35"]
+    o45_cnt, o45_pct = summary["o45"]
+    tot = summary["total"]
+
+    lines = [f"<b>MATCH SUMMARY: {safe_home} - {safe_away}</b>"]
+    if tot:
+        lines.extend([
+            f"• <b>OVER 2.5 GOALS:</b> {o25_cnt}/{tot} ({o25_pct}%)",
+            f"• <b>OVER 3.5 GOALS:</b> {o35_cnt}/{tot} ({o35_pct}%)",
+            f"• <b>OVER 4.5 GOALS:</b> {o45_cnt}/{tot} ({o45_pct}%)",
+            f"• <b>SIMILAR-MATCH GOAL AVG:</b> {summary['avg_goals']:.2f}",
+        ])
+    else:
+        lines.append("• <b>SIMILAR-ODDS GOALS:</b> Unavailable (no valid same-league history matched).")
+
+    if not str(primary_pick).startswith("LIVE MATCH"):
+        lines.append(
+            f"• <b>1X2 PROBABILITIES:</b> 1: {summary['p1']}% &nbsp;|&nbsp; X: {summary['px']}% &nbsp;|&nbsp; 2: {summary['p2']}%"
+        )
+    if summary.get("lambda_home") is not None:
+        lines.append(
+            f"• <b>DIXON–COLES MLE xG:</b> {summary['lambda_home']:.2f} – {summary['lambda_away']:.2f} "
+            f"(rho={summary.get('rho', 0.0):+.3f})"
+        )
+    lines.append(f"• <b>PRIMARY EXPECTATION:</b> {xml_escape(str(primary_pick))} — {xml_escape(str(secondary_note))}")
+    for line in lines:
+        story.extend([Paragraph(line, styles["Normal"]), Spacer(1, 4)])
+
+    if breakdown:
+        story.extend([Spacer(1, 8), Paragraph("<b>1X2 Model Component Breakdown</b>", styles["Heading3"])])
+        bh = list(breakdown[0].keys())
+        bdata = [bh] + [[str(r.get(h, "-")) for h in bh] for r in breakdown]
+        btbl = Table(bdata, repeatRows=1)
+        btbl.setStyle(TableStyle([
+            ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#334155")),
+            ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+            ("FONTNAME", (0, 0), (-1, 0), font_bold),
+            ("FONTNAME", (0, 1), (-1, -1), font),
+            ("FONTSIZE", (0, 0), (-1, -1), 8),
+            ("ALIGN", (1, 0), (-1, -1), "CENTER"),
+            ("GRID", (0, 0), (-1, -1), 0.4, colors.HexColor("#cbd5e1")),
+        ]))
+        story.append(btbl)
+
+    doc.build(story)
+    return buf.getvalue()
+
+
+# ============================================================================
+# MODULE: app.py
+# ============================================================================
+"""Analysis Room v2 — Calibrated Football 1X2 Prediction Application (Streamlit).
+
+Preserves all original features (64 global leagues, multi-source fixtures/odds,
+similar-odds goal summaries, H2H multi-division archive, team news, CSV/PDF
+exports) while replacing the biased R8 prediction engine with:
+  - True bivariate Dixon-Coles MLE (shared or shrunk venue-split strengths)
+  - Cross-season Davidson (1970) 3-way Elo with league-specific fitted HA & nu
+  - Clean non-redundant log-pool/linear-pool ensemble (zero double-counting)
+  - Proper multiclass calibration (Temperature / Bias+Temperature Softmax)
+  - Full walk-forward validation, confusion matrix, bias diagnostics & ablation
+"""
+
+
+import math
+import re
+from datetime import datetime, timedelta, timezone
+
+import streamlit as st
+
+
+
+st.set_page_config(
+    page_title="Analysis Room v2 | Calibrated 1X2 Analytics",
+    page_icon="⚽",
+    layout="wide",
+)
+
+
+# ---------------------------------------------------------------------------
+# Cached wrappers (keeps core src/ modules framework-agnostic and testable)
+# ---------------------------------------------------------------------------
+@st.cache_data(ttl=900, show_spinner=False)
+def _cached_source_check():
+    return check_primary_sources()
+
+
+@st.cache_data(ttl=900, show_spinner=False)
+def _cached_fixtures(league_name: str, date_yyyymmdd: str, date_iso: str):
+    return fetch_fixtures_for_league(league_name, date_yyyymmdd, date_iso)
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def _cached_league_history(league_name: str):
+    return fetch_historical_odds_for_league(league_name)
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def _cached_global_history():
+    return fetch_global_historical_pool()
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def _cached_teams(league_name: str):
+    return fetch_all_teams_in_league(league_name)
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def _cached_soccerstats(ss_code):
+    return fetch_soccerstats_standings(ss_code)
+
+
+@st.cache_data(ttl=86400, show_spinner=False)
+def _cached_h2h_country(country: str):
+    return fetch_h2h_archive_for_country(country)
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def _cached_team_news(date_iso: str, home_team: str, away_team: str):
+    return fetch_automated_team_intelligence(date_iso, home_team, away_team)
+
+
+@st.cache_data(ttl=3600, show_spinner=False, max_entries=16)
+def _cached_calibration_snapshot(
+    league_name: str,
+    rows_key: tuple,
+    model_id: str,
+    dc_weight: float,
+    elo_weight: float,
+    prior_weight: float,
+    ensemble_mode: str,
+    dc_xi: float,
+    use_venue_splits: bool,
+):
+    """Fit prequential calibration strictly on rows strictly before selected_date."""
+    # Rebuild minimal row dicts from compact immutable key
+    rows = [
+        {"date": d, "season": s, "league": league_name, "home": h, "away": a, "ft": ft}
+        for d, s, h, a, ft in rows_key
+    ]
+    cfg = dict(DEFAULT_MODEL_CONFIG)
+    cfg.update({
+        "ensemble_dc_weight": dc_weight,
+        "ensemble_elo_weight": elo_weight,
+        "ensemble_prior_weight": prior_weight,
+        "ensemble_mode": ensemble_mode,
+        "dc_xi": dc_xi,
+        "dc_use_venue_splits": use_venue_splits,
+    })
+    return walk_forward_backtest(
+        rows,
+        model_id=model_id,
+        min_train=80,
+        dc_refit_days=14,
+        calibration_min_samples=120,
+        calibration_refit_every=25,
+        config=cfg,
+    )
+
+
+def _rows_to_cache_key(rows: list) -> tuple:
+    return tuple(
+        (str(r.get("date", "")), str(r.get("season", "")), str(r.get("home", "")), str(r.get("away", "")), str(r.get("ft", "")))
+        for r in rows
+    )
+
+
+# ---------------------------------------------------------------------------
+# Header & Controls
+# ---------------------------------------------------------------------------
+st.title("⚽ Analysis Room v2")
+st.caption(
+    f"Build: `{APP_BUILD_ID}` · Bivariate Dixon–Coles MLE · Cross-Season Davidson Elo · "
+    "Proper Multiclass Calibration · Automated Home/Draw/Away Bias Diagnostics"
+)
+
+hdr_c1, hdr_c2 = st.columns([1, 5])
+if hdr_c1.button("↻ Refresh provider data", key="refresh_data"):
+    st.cache_data.clear()
+    st.rerun()
+
+pending_date = st.session_state.pop("_pending_match_date_picker", None)
+if pending_date is not None:
+    st.session_state["match_date_picker"] = pending_date
+
+src_status = _cached_source_check()
+if src_status.get("Sofascore"):
+    hdr_c2.caption("🟢 SofaScore connectivity check passed. League history & odds verified per fixture.")
+else:
+    hdr_c2.caption("🟡 SofaScore unreachable (offline or blocked). ESPN, Football-Data.co.uk, Mackolik, or uploaded CSVs remain supported.")
+
+# Sidebar: Model Configuration & CSV Import
+with st.sidebar:
+    st.header("⚙️ Model Configuration")
+    calibration_choice = st.selectbox(
+        "Multiclass Calibration",
+        options=["bias_temperature", "temperature", "none", "ovr_platt"],
+        format_func=lambda k: {
+            "bias_temperature": "Bias + Temperature Softmax (Recommended)",
+            "temperature": "Temperature Scaling (1-param)",
+            "none": "None (Raw probabilities)",
+            "ovr_platt": "R8 One-vs-Rest Platt (Legacy A/B)",
+        }[k],
+        index=0,
+    )
+    use_venue_splits = st.checkbox("Separate home/away DC strength splits", value=True, help="Hierarchically shrunk toward shared team strength so sparse venue splits never spike.")
+    ensemble_mode = st.selectbox("Pooling Method", ["log_pool", "linear_pool"], index=0)
+    dc_xi = st.slider("Time-decay rate (ξ per day)", 0.0, 0.006, float(DEFAULT_MODEL_CONFIG["dc_xi"]), 0.0005, help="0.0019 ≈ 365-day half-life; 0.0038 ≈ 180-day half-life.")
+    dc_w = st.slider("Dixon–Coles MLE weight", 0.0, 1.0, float(DEFAULT_MODEL_CONFIG["ensemble_dc_weight"]), 0.05)
+    elo_w = st.slider("Cross-season Davidson Elo weight", 0.0, 1.0, float(DEFAULT_MODEL_CONFIG["ensemble_elo_weight"]), 0.05)
+    prior_w = st.slider("League outcome prior weight", 0.0, 0.30, float(DEFAULT_MODEL_CONFIG["ensemble_prior_weight"]), 0.01)
+    apply_live_cal = st.checkbox(
+        "Apply prequential calibration to live match",
+        value=False,
+        help="Runs cached chronological calibration on prior league matches (~2–5s per league). Leave off for instant UI browsing.",
+    )
+
+    st.divider()
+    st.header("📂 Local CSV Import")
+    st.caption("Optionally upload a Football-Data.co.uk style CSV (columns: Date, HomeTeam, AwayTeam, FTHG, FTAG, optional odds) to augment or replace live downloads.")
+    uploaded_csv = st.file_uploader("Upload Historical CSV", type=["csv"], key="custom_csv_upload")
+    use_uploaded_only = st.checkbox("Use uploaded CSV instead of web download", value=False)
+
+# ---------------------------------------------------------------------------
+# Date, League & Fixture Selection
+# ---------------------------------------------------------------------------
+with st.container(border=True):
+    col_date, col_league = st.columns([1, 2])
+    st.session_state.setdefault("match_date_picker", datetime.now(timezone.utc).date())
+    selected_date = col_date.date_input("Match Date", key="match_date_picker")
+    selected_league = col_league.selectbox("Select League (64 Global Competitions)", list(LEAGUES.keys()), index=0)
+
+    next_col, hint_col = st.columns([1, 2])
+    if next_col.button("➡️ Review next match", use_container_width=True):
+        found_date = None
+        found_fx = []
+        with st.spinner("Searching upcoming fixtures..."):
+            for offset in range(1, 31):
+                cand = selected_date + timedelta(days=offset)
+                fx_list = _cached_fixtures(selected_league, cand.strftime("%Y%m%d"), cand.strftime("%Y-%m-%d"))
+                if fx_list:
+                    found_date, found_fx = cand, fx_list
+                    break
+        if found_date is not None:
+            st.session_state["_pending_match_date_picker"] = found_date
+            st.session_state["next_match_notice"] = (
+                f"Next fixture: {found_fx[0]['home']} vs {found_fx[0]['away']} on {found_date:%d %b %Y}."
+            )
+            st.rerun()
+        else:
+            st.session_state["next_match_notice"] = "No fixtures found in the next 30 days. Select teams manually below."
+    if st.session_state.get("next_match_notice"):
+        hint_col.caption(st.session_state.pop("next_match_notice"))
+
+    date_yyyymmdd = selected_date.strftime("%Y%m%d")
+    date_iso = selected_date.strftime("%Y-%m-%d")
+
+    uploaded_rows = []
+    if uploaded_csv is not None:
+        raw_text = uploaded_csv.getvalue().decode("utf-8-sig", errors="replace")
+        uploaded_rows = parse_fduk_csv(raw_text, selected_league, "uploaded")
+        st.info(f"Parsed **{len(uploaded_rows)}** valid match rows from `{uploaded_csv.name}`.")
+
+    if use_uploaded_only and uploaded_rows:
+        league_rows = uploaded_rows
+        day_fixtures = []
+    else:
+        day_fixtures = _cached_fixtures(selected_league, date_yyyymmdd, date_iso)
+        league_rows = _cached_league_history(selected_league)
+        if uploaded_rows:
+            league_rows = merge_h2h_history(league_rows, uploaded_rows)
+
+    _, _, kind, ss_code = LEAGUES[selected_league]
+
+    # Strict as-of-date cutoff: zero same-day or future data allowed!
+    dated_prior_rows = [
+        r for r in league_rows
+        if parse_match_date(r.get("date")) is not None and parse_match_date(r.get("date")) < selected_date
+    ]
+    dated_prior_rows.sort(key=lambda r: (parse_match_date(r.get("date")), norm_name(r.get("home", "")), norm_name(r.get("away", ""))))
+
+    # Cross-season Elo trained strictly on prior matches
+    elo_tracker = CrossSeasonElo(
+        k_factor=DEFAULT_MODEL_CONFIG["elo_k"],
+        season_revert=DEFAULT_MODEL_CONFIG["elo_season_revert"],
+        default_ha=DEFAULT_MODEL_CONFIG["elo_default_ha"],
+        default_nu=DEFAULT_MODEL_CONFIG["elo_default_nu"],
+    )
+    for _, m, hg, ag in sanitize_match_rows(dated_prior_rows):
+        elo_tracker.update(m["home"], m["away"], hg, ag, season=m.get("season"))
+        elo_tracker.maybe_refit_params(refit_every=100)
+    elo_tracker.maybe_refit_params(force=True)
+
+    if dated_prior_rows:
+        cur_matches = current_season_matches(dated_prior_rows, league_name=selected_league, kind=kind)
+        standings = build_standings_from_matches(cur_matches, prior_venue_games=6.0, elo_ratings=elo_tracker.ratings)
+    elif selected_date > datetime.now(timezone.utc).date():
+        standings = _cached_soccerstats(ss_code)
+    else:
+        standings = []
+
+    team_names = {}
+    extra_teams = [] if (use_uploaded_only and uploaded_rows) else _cached_teams(selected_league)
+    for name in (
+        [t for fx in day_fixtures for t in (fx["home"], fx["away"])]
+        + extra_teams
+        + [r["Team"] for r in standings]
+        + [t for r in dated_prior_rows[-200:] for t in (r.get("home", ""), r.get("away", ""))]
+    ):
+        if name:
+            team_names.setdefault(norm_name(name), name)
+    all_league_teams = sorted(team_names.values()) or ["Home Team", "Away Team"]
+
+    fx_options = [fx["label"] for fx in day_fixtures] + ["✍️ Search / Select Any Teams in League"]
+    chosen_label = st.selectbox(
+        f"Available Matches on {selected_date:%d %b %Y} ({len(day_fixtures)} scheduled)",
+        fx_options,
+        index=0,
+    )
+    selected_fx = None if chosen_label == "✍️ Search / Select Any Teams in League" else day_fixtures[fx_options.index(chosen_label)]
+
+    tc1, tc2 = st.columns(2)
+    def_h = all_league_teams.index(selected_fx["home"]) if (selected_fx and selected_fx["home"] in all_league_teams) else 0
+    def_a = all_league_teams.index(selected_fx["away"]) if (selected_fx and selected_fx["away"] in all_league_teams) else min(1, len(all_league_teams) - 1)
+    home_team = tc1.selectbox("Home Team", all_league_teams, index=def_h)
+    away_team = tc2.selectbox("Away Team", all_league_teams, index=def_a)
+
+    if teams_equal(home_team, away_team):
+        st.error("Choose two different teams before generating a prediction.")
+        st.stop()
+
+    if selected_fx and not (teams_equal(home_team, selected_fx["home"]) and teams_equal(away_team, selected_fx["away"])):
+        selected_fx = None
+
+# ---------------------------------------------------------------------------
+# Fit v2 Models on Strictly Prior History
+# ---------------------------------------------------------------------------
+league_priors = compute_league_priors(dated_prior_rows)
+h_row = next((s for s in standings if teams_equal(home_team, s["Team"])), None)
+a_row = next((s for s in standings if teams_equal(away_team, s["Team"])), None)
+
+dc_mle = DixonColesMLE(
+    xi=dc_xi,
+    l2_strength=DEFAULT_MODEL_CONFIG["dc_l2_strength"],
+    l2_venue_split=DEFAULT_MODEL_CONFIG["dc_l2_venue_split"],
+    use_venue_splits=use_venue_splits,
+    max_goals=DEFAULT_MODEL_CONFIG["dc_max_goals"],
+).fit(dated_prior_rows, as_of_date=selected_date)
+
+if dc_mle.fitted:
+    dc_res = dc_mle.predict(home_team, away_team)
+else:
+    dc_res = multiplicative_dixon_coles_fallback(
+        h_row,
+        a_row,
+        league_home_avg=league_priors["home_goals"],
+        league_away_avg=league_priors["away_goals"],
+        rho=-0.05,
+        max_goals=DEFAULT_MODEL_CONFIG["dc_max_goals"],
+    )
+
+elo_probs = elo_tracker.predict(home_team, away_team)
+ensemble = predict_ensemble_1x2(
+    dc_result=dc_res,
+    elo_probs=elo_probs,
+    league_prior_probs=league_priors["outcome_probs"],
+    dc_weight=dc_w,
+    elo_weight=elo_w,
+    prior_weight=prior_w,
+    mode=ensemble_mode,
+)
+raw_probs = ensemble["raw_probs"]
+
+cal_obj = None
+cal_applied = False
+if apply_live_cal and calibration_choice != "none" and len(dated_prior_rows) >= 200:
+    model_id_for_cal = {
+        "bias_temperature": "M6_ensemble_bias_cal",
+        "temperature": "M5_ensemble_temp_cal",
+        "ovr_platt": "M7_ensemble_ovr_platt",
+    }.get(calibration_choice, "M4_ensemble_raw")
+    with st.spinner("Fitting prequential multiclass calibration from earlier matches..."):
+        cal_bt = _cached_calibration_snapshot(
+            selected_league,
+            _rows_to_cache_key(dated_prior_rows),
+            model_id_for_cal,
+            dc_w,
+            elo_w,
+            prior_w,
+            ensemble_mode,
+            dc_xi,
+            use_venue_splits,
+        )
+    if cal_bt:
+        cal_obj = cal_bt.get("calibration_models", {}).get(selected_league)
+        cal_applied = bool(cal_obj and cal_obj.get("calibrated"))
+
+calibrated_probs = apply_calibrator(raw_probs, cal_obj) if cal_applied else raw_probs
+
+# Odds inputs (strictly for market comparison & similar-odds goal table; NEVER 1X2 model inputs)
+exp_total_goals = dc_res["lambda_home"] + dc_res["lambda_away"]
+est_prices = estimate_odds_from_probs(calibrated_probs, exp_goals=exp_total_goals)
+if selected_fx and selected_fx.get("has_live"):
+    def_1, def_x, def_2 = selected_fx["ms1"], selected_fx["ms0"], selected_fx["ms2"]
+    def_u25 = selected_fx.get("u25") or est_prices[3]
+    def_o25 = selected_fx.get("o25") or est_prices[4]
+else:
+    def_1, def_x, def_2, def_u25, def_o25 = est_prices
+
+with st.container(border=True):
+    st.caption("Odds below are for **market disagreement comparison & similar-odds goal summaries only** — they NEVER feed into 1X2 probabilities.")
+    oc1, oc2, oc3, oc4, oc5 = st.columns(5)
+    ms1 = oc1.number_input("1", min_value=1.01, value=float(def_1), step=0.05)
+    ms0 = oc2.number_input("X", min_value=1.01, value=float(def_x), step=0.05)
+    ms2 = oc3.number_input("2", min_value=1.01, value=float(def_2), step=0.05)
+    u25 = oc4.number_input("2.5 UNDER", min_value=1.01, value=float(def_u25), step=0.05)
+    o25 = oc5.number_input("2.5 OVER", min_value=1.01, value=float(def_o25), step=0.05)
+    sample_n = st.slider("Historical Similar-Odds Matches (Goal Summary)", 5, 50, 50, 5)
+
+has_live = False
+if selected_fx and selected_fx.get("has_live"):
+    has_live = all(
+        v is not None and math.isclose(float(a), float(v), abs_tol=0.001)
+        for a, v in zip((ms1, ms0, ms2), (selected_fx["ms1"], selected_fx["ms0"], selected_fx["ms2"]))
+    )
+
+# Optional Match Intelligence & Team News
+now_utc = datetime.now(timezone.utc)
+historical_or_started = selected_date < now_utc.date() or bool(
+    selected_fx and (selected_fx.get("completed") or selected_fx.get("in_progress"))
+)
+with st.expander("🧠 Match Intelligence & Team News (optional)", expanded=False):
+    mi1, mi2 = st.columns(2)
+    home_new_mgr = mi1.checkbox(f"{home_team}: new manager recently appointed")
+    away_new_mgr = mi2.checkbox(f"{away_team}: new manager recently appointed")
+    mi3, mi4 = st.columns(2)
+    home_abs = mi3.number_input(f"{home_team}: key players unavailable", 0, 5, 0, 1)
+    away_abs = mi4.number_input(f"{away_team}: key players unavailable", 0, 5, 0, 1)
+    mi5, mi6 = st.columns(2)
+    home_rest = mi5.number_input(f"{home_team}: days since last match", 0, 14, 5, 1)
+    away_rest = mi6.number_input(f"{away_team}: days since last match", 0, 14, 5, 1)
+    lineup_edge = st.slider("Confirmed line-up strength advantage (home − away)", -3.0, 3.0, 0.0, 0.5)
+    xg1, xg2, xg3, xg4 = st.columns(4)
+    hx_f = xg1.text_input(f"{home_team} xG for", placeholder="e.g. 1.45")
+    hx_a = xg2.text_input(f"{home_team} xG against", placeholder="e.g. 1.10")
+    ax_f = xg3.text_input(f"{away_team} xG for", placeholder="e.g. 1.30")
+    ax_a = xg4.text_input(f"{away_team} xG against", placeholder="e.g. 1.35")
+    if not historical_or_started:
+        team_news = _cached_team_news(date_iso, home_team, away_team)
+        if team_news.get("licence_required"):
+            st.caption("Footy Ferret feed disabled (free licence excludes betting analysis; set `FOOTYFERRET_BETTING_LICENSE=1` if licensed).")
+        elif team_news.get("available"):
+            st.success(f"Team news available: {team_news.get('status')}")
+
+match_context = {
+    "home_new_manager": home_new_mgr,
+    "away_new_manager": away_new_mgr,
+    "home_key_absences": home_abs,
+    "away_key_absences": away_abs,
+    "home_rest_days": home_rest,
+    "away_rest_days": away_rest,
+    "lineup_edge": lineup_edge,
+    "home_xgf": optional_float(hx_f),
+    "home_xga": optional_float(hx_a),
+    "away_xgf": optional_float(ax_f),
+    "away_xga": optional_float(ax_a),
+}
+
+ctx_result = apply_match_intelligence(
+    calibrated_probs,
+    match_context,
+    league_prior_probs=league_priors["outcome_probs"],
+)
+final_p1, final_px, final_p2 = ctx_result["probabilities"]
+
+# Similar-odds goal summary (separate from 1X2 model)
+target_odds = {"ms1": ms1, "ms0": ms0, "ms2": ms2, "u25": u25, "o25": o25}
+similar = find_similar_matches(dated_prior_rows, target_odds, limit=sample_n)
+sim_summary = summarize_similar_matches(similar)
+sim_summary.update({
+    "p1": final_p1,
+    "px": final_px,
+    "p2": final_p2,
+    "lambda_home": dc_res["lambda_home"],
+    "lambda_away": dc_res["lambda_away"],
+    "rho": dc_res["rho"],
+})
+
+breakdown = list(ensemble["breakdown"])
+if cal_applied:
+    cp1, cpx, cp2 = fair_round_100(*(x * 100.0 for x in calibrated_probs))
+    breakdown.append({
+        "Component": f"Calibration ({calibration_choice})",
+        "Weight": f"n={cal_obj.get('n', 0)}",
+        "1": f"{cp1}%", "X": f"{cpx}%", "2": f"{cp2}%",
+    })
+if ctx_result["home_away_logit_shift"] != 0 or ctx_result["manager_uncertainty_applied"] or ctx_result["xg_context_used"]:
+    breakdown.append({
+        "Component": "Verified match-context adjustment",
+        "Weight": "Post-process",
+        "1": f"{final_p1}%", "X": f"{final_px}%", "2": f"{final_p2}%",
+    })
+
+# ---------------------------------------------------------------------------
+# Prediction Card
+# ---------------------------------------------------------------------------
+with st.container(border=True):
+    st.markdown(f"### ⚽ {home_team.upper()} – {away_team.upper()}")
+    is_completed = bool(selected_fx and selected_fx.get("completed"))
+    is_live = bool(selected_fx and selected_fx.get("in_progress") and not is_completed)
+
+    if is_completed:
+        hg, ag = int(selected_fx["home_score"]), int(selected_fx["away_score"])
+        res_lbl, goal_lbl, tot_g = actual_match_summary(hg, ag)
+        st.markdown(f"## {home_team} **{hg} – {ag}** {away_team}")
+        c1, c2 = st.columns(2)
+        c1.metric("Actual 1X2 result", res_lbl)
+        c2.metric("Actual goals result", goal_lbl)
+        primary_pick = f"ACTUAL RESULT: {res_lbl}; {goal_lbl}"
+        secondary_note = f"Final score {hg}-{ag} ({tot_g} total goals)"
+    elif is_live:
+        st.warning("Match is in progress. Pre-match probabilities withheld because no in-play model is configured.")
+        primary_pick = "LIVE MATCH — NO IN-PLAY MODEL"
+        secondary_note = "Pre-match probabilities withheld."
+    else:
+        raw_r1, raw_rx, raw_r2 = fair_round_100(*(x * 100.0 for x in raw_probs))
+        pc1, pc2, pc3 = st.columns(3)
+        pc1.metric(f"{home_team} win (1)", f"{final_p1}%", f"raw {raw_r1}% | exact {ctx_result['probs'][0]*100:.1f}%")
+        pc1.progress(final_p1 / 100.0)
+        pc2.metric("Draw (X)", f"{final_px}%", f"raw {raw_rx}% | exact {ctx_result['probs'][1]*100:.1f}%")
+        pc2.progress(final_px / 100.0)
+        pc3.metric(f"{away_team} win (2)", f"{final_p2}%", f"raw {raw_r2}% | exact {ctx_result['probs'][2]*100:.1f}%")
+        pc3.progress(final_p2 / 100.0)
+
+        st.caption(
+            f"**Dixon–Coles scoreline model:** xG **{dc_res['lambda_home']:.2f} – {dc_res['lambda_away']:.2f}** · "
+            f"ρ = `{dc_res['rho']:+.3f}` · "
+            f"Model O2.5: **{dc_res['p_o25']*100:.1f}%** · BTTS: **{dc_res['p_btts']*100:.1f}%** · "
+            f"Top scores: {', '.join(f'{s} ({p}%)' for s, p in dc_res['top_scores'][:4])} · "
+            f"Draw scores: {', '.join(f'{s} ({p}%)' for s, p in dc_res['draw_scorelines'])}"
+        )
+        if dc_mle.fitted:
+            st.caption(
+                f"League history: **{len(dated_prior_rows)}** prior matches · "
+                f"Home goal ratio `exp(γ)` = **{math.exp(dc_mle.gamma):.3f}** · "
+                f"Elo fitted HA = **{elo_tracker.ha:.1f} pts**, Davidson ν = **{elo_tracker.nu:.3f}** · "
+                f"Historical 1X2 rates: **1: {league_priors['outcome_probs'][0]*100:.1f}% | "
+                f"X: {league_priors['outcome_probs'][1]*100:.1f}% | 2: {league_priors['outcome_probs'][2]*100:.1f}%** · "
+                f"Solver: `{dc_mle.solver_used}`"
+            )
+        else:
+            st.warning("Fewer than 20 prior matches in this league — using shrunk multiplicative Dixon–Coles fallback.")
+
+        if has_live:
+            mp = market_probability_comparison(target_odds)
+            if mp:
+                mc1, mc2, mc3 = st.columns(3)
+                mc1.metric("Market Home (no vig)", f"{mp[0]:.1f}%", f"{ctx_result['probs'][0]*100 - mp[0]:+.1f} pp model")
+                mc2.metric("Market Draw (no vig)", f"{mp[1]:.1f}%", f"{ctx_result['probs'][1]*100 - mp[1]:+.1f} pp model")
+                mc3.metric("Market Away (no vig)", f"{mp[2]:.1f}%", f"{ctx_result['probs'][2]*100 - mp[2]:+.1f} pp model")
+
+        outcomes_1x2 = [(f"{home_team} Win (1)", final_p1), ("Draw (X)", final_px), (f"{away_team} Win (2)", final_p2)]
+        conf = classify_prediction_confidence([final_p1, final_px, final_p2])
+        top_lbl, top_pct = max(outcomes_1x2, key=lambda x: x[1])
+        primary_pick = top_lbl.upper()
+        o25_pct = sim_summary["o25"][1]
+        btts_pct = sim_summary["btts"][1]
+        secondary_note = (
+            f"Most likely: {top_lbl} ({top_pct}%) · {conf['level']} · "
+            f"Similar-odds O2.5: {f'{o25_pct}%' if o25_pct is not None else 'N/A'} · "
+            f"BTTS: {f'{btts_pct}%' if btts_pct is not None else 'N/A'}"
+        )
+        if conf["level"].startswith("Highly competitive"):
+            st.warning(f"⚠️ {conf['level']} — {top_lbl} leads at {top_pct}% (gap {conf['gap']:.0f} pp).")
+        else:
+            st.info(f"**{conf['level']}**: {top_lbl} ({top_pct}%, lead {conf['gap']:.0f} pp).")
+
+# Build display rows for similar-odds goal table & exports
+display_rows = list(sim_summary["table_rows"])
+display_rows.append({
+    "#": len(display_rows) + 1, "Date": date_iso, "Home": home_team, "Away": away_team,
+    "1": f"{ms1:.2f}", "X": f"{ms0:.2f}", "2": f"{ms2:.2f}",
+    "U 2.5": f"{u25:.2f}", "O 2.5": f"{o25:.2f}", "HT": "-",
+    "FT": f"{selected_fx['home_score']}-{selected_fx['away_score']}" if is_completed else "-",
+    "2.5 O/U": "-", "3.5 O/U": "-", "4.5 O/U": "-",
+    "Odds Source": selected_fx.get("odds_source", "Live") if has_live else "Model estimate / manual",
+})
+
+# ---------------------------------------------------------------------------
+# Tabs
+# ---------------------------------------------------------------------------
+tab_diag, tab_model, tab_table, tab_sim, tab_h2h, tab_export = st.tabs([
+    "🧪 Backtest & Bias Diagnostics",
+    "🎯 Model Breakdown",
+    "🏆 Standings & Elo",
+    "📊 Similar-Odds Goals",
+    "⚔️ Head-to-Head",
+    "⬇️ Export CSV / PDF",
+])
+
+with tab_diag:
+    st.markdown("### Chronological Walk-Forward Validation & Bias Diagnostics")
+    st.caption(
+        "Every fixture on a calendar date is predicted strictly before any result from that date updates "
+        "models, Elo, league priors, or calibrators. Zero same-day or future leakage."
+    )
+    bt_col1, bt_col2, bt_col3 = st.columns([1, 1, 1])
+    bt_scope = bt_col1.radio("Evaluation scope", ["Selected league", "All coded leagues"], horizontal=True)
+    dc_refit_days = bt_col2.number_input("DC-MLE refit cadence (days)", 7, 60, 14, 7)
+    min_train = bt_col3.number_input("Warm-up matches per league", 40, 200, 80, 20)
+
+    run_single = st.button("▶ Run Selected Model Backtest", type="primary")
+    run_ablation = st.button("⚖️ Run Full Ablation (M0 Baseline R8 vs M1..M7)")
+
+    if run_single or run_ablation:
+        bt_pool = (
+            league_rows
+            if (bt_scope == "Selected league" or (use_uploaded_only and uploaded_rows))
+            else _cached_global_history()
+        )
+        if not bt_pool:
+            st.error("No historical match data available. Check network connectivity or upload a Football-Data CSV in the sidebar.")
+        elif run_single:
+            target_id = {
+                "bias_temperature": "M6_ensemble_bias_cal",
+                "temperature": "M5_ensemble_temp_cal",
+                "none": "M4_ensemble_raw",
+                "ovr_platt": "M7_ensemble_ovr_platt",
+            }[calibration_choice]
+            with st.spinner(f"Running walk-forward backtest for {target_id}..."):
+                bt = walk_forward_backtest(
+                    bt_pool,
+                    model_id=target_id,
+                    min_train=int(min_train),
+                    dc_refit_days=int(dc_refit_days),
+                    config={
+                        "ensemble_dc_weight": dc_w,
+                        "ensemble_elo_weight": elo_w,
+                        "ensemble_prior_weight": prior_w,
+                        "ensemble_mode": ensemble_mode,
+                        "dc_xi": dc_xi,
+                        "dc_use_venue_splits": use_venue_splits,
+                    },
+                )
+            if not bt:
+                st.warning("Not enough valid dated matches for this warm-up threshold.")
+            else:
+                m1, m2, m3, m4, m5 = st.columns(5)
+                m1.metric("Matches", bt["matches"])
+                m2.metric("Accuracy", f"{bt['accuracy']:.2f}%", f"Macro F1 {bt['macro_f1']:.1f}%")
+                m3.metric("Brier Score", f"{bt['brier']:.4f}", f"{bt['brier'] - bt['train_climatology']['brier']:+.4f} vs clim")
+                m4.metric("Log Loss", f"{bt['log_loss']:.4f}", f"{bt['log_loss'] - bt['train_climatology']['log_loss']:+.4f} vs clim")
+                m5.metric("RPS / ECE", f"{bt['rps']:.4f}", f"ECE {bt['ece']:.4f}")
+
+                if bt.get("raw_metrics"):
+                    rm = bt["raw_metrics"]
+                    st.caption(
+                        f"**Raw (pre-calibration):** Acc {rm['accuracy']:.2f}%, Brier {rm['brier']:.4f}, "
+                        f"Log Loss {rm['log_loss']:.4f}, RPS {rm['rps']:.4f}, ECE {rm['ece']:.4f} · "
+                        f"**Training-only climatology baseline:** Brier {bt['train_climatology']['brier']:.4f}, "
+                        f"Log Loss {bt['train_climatology']['log_loss']:.4f}"
                     )
-                    raw_p = res["raw_probs"]
-                    actual = 0 if hg > ag else (1 if hg == ag else 2)
-                    clim_p = state.league_outcome_rates()
 
-                    examples = cal_history.get(lg, [])
-                    if len(examples) >=
+                st.markdown("#### Automated Home / Draw / Away Bias Diagnostics")
+                flags = bt["bias"]["flags"]
+                if not flags:
+                    st.success("No moderate/severe probability or selection bias flags triggered on this evaluation sample.")
+                else:
+                    for fl in flags:
+                        if fl["severity"] == "SEVERE":
+                            st.error(f"[{fl['code']}] {fl['message']}")
+                        else:
+                            st.warning(f"[{fl['code']}] {fl['message']}")
+                st.dataframe(bt["bias"]["outcomes"], use_container_width=True, hide_index=True)
+
+                cc1, cc2 = st.columns(2)
+                with cc1:
+                    st.markdown("#### Precision / Recall / F1")
+                    st.dataframe(bt["outcomes"], use_container_width=True, hide_index=True)
+                with cc2:
+                    st.markdown("#### 3×3 Confusion Matrix")
+                    st.dataframe(bt["confusion"], use_container_width=True, hide_index=True)
+
+                st.markdown("#### Per-Class Calibration Reliability Bins")
+                cb1, cb2, cb3 = st.columns(3)
+                for col, lbl in zip((cb1, cb2, cb3), ("Home (1)", "Draw (X)", "Away (2)")):
+                    col.markdown(f"**{lbl}**")
+                    col.dataframe(bt["class_bins"][lbl], use_container_width=True, hide_index=True)
+
+                if bt["leagues"]:
+                    st.markdown("#### Per-League Breakdown")
+                    st.dataframe(bt["leagues"], use_container_width=True, hide_index=True)
+
+        elif run_ablation:
+            with st.spinner("Running M0 (R8 Baseline) through M7 on identical unseen matches..."):
+                ab = run_ablation_suite(bt_pool, min_train=int(min_train), dc_refit_days=int(dc_refit_days))
+            v = ab["verdict"]
+            if v.get("beats_baseline_brier_and_ll"):
+                st.success(v["summary"])
+            else:
+                st.error(v["summary"])
+            st.dataframe(ab["table"], use_container_width=True, hide_index=True)
+            best_id = v.get("best_model")
+            if best_id and best_id in ab["results"]:
+                st.markdown(f"#### Detailed Bias & Confusion Matrix — Best by Log Loss: `{best_id}`")
+                best_bt = ab["results"][best_id]
+                st.dataframe(best_bt["bias"]["outcomes"], use_container_width=True, hide_index=True)
+                st.dataframe(best_bt["confusion"], use_container_width=True, hide_index=True)
+
+with tab_model:
+    st.markdown("#### 1X2 Model Component Breakdown (Zero Feature Double-Counting)")
+    st.dataframe(breakdown, use_container_width=True, hide_index=True)
+    if dc_mle.fitted:
+        st.markdown("#### Fitted Dixon–Coles MLE Attack & Defence Ratings")
+        st.caption("Attack > 0 means team scores above league average. Defence > 0 means team concedes below league average. Home/Away splits are hierarchically shrunk toward shared strength.")
+        st.dataframe(dc_mle.team_strength_table(), use_container_width=True, hide_index=True)
+
+with tab_table:
+    if standings:
+        if any("Overall stats proxy" in str(r.get("Venue Split Source", "")) for r in standings):
+            st.warning("Venue-specific statistics unavailable from fallback source.")
+        st.dataframe(standings, use_container_width=True, hide_index=True)
+    else:
+        st.info("No standings table available.")
+
+with tab_sim:
+    if sim_summary["total"]:
+        st.write(
+            f"Over 2.5 goals: **{sim_summary['o25'][0]}/{sim_summary['total']} ({sim_summary['o25'][1]}%)** · "
+            f"Over 3.5: **{sim_summary['o35'][1]}%** · Over 4.5: **{sim_summary['o45'][1]}%** · "
+            f"BTTS: **{sim_summary['btts'][1]}%** · Avg goals: **{sim_summary['avg_goals']:.2f}**"
+        )
+    else:
+        st.info("No same-league historical matches with verified odds matched for similar-odds goal summaries.")
+    st.dataframe(display_rows, use_container_width=True, hide_index=True)
+
+with tab_h2h:
+    h2h_rows = recent_h2h_matches(league_rows, home_team, away_team, before_date=selected_date)
+    h2h_scope = "Selected-league history"
+    if len(h2h_rows) < 5 and " - " in selected_league and not (use_uploaded_only and uploaded_rows):
+        country = selected_league.split(" - ", 1)[0]
+        ext = _cached_h2h_country(country)
+        if ext:
+            h2h_rows = recent_h2h_matches(merge_h2h_history(league_rows, ext), home_team, away_team, before_date=selected_date)
+            h2h_scope = f"{country} multi-division archive (up to 10 seasons)"
+    h2h_rows = h2h_rows[-20:]
+    st.caption(f"Scope: {h2h_scope} (strictly before {selected_date:%d %b %Y}). Informational context only; excluded from double-counting inside 1X2.")
+    if h2h_rows:
+        cols = [c for c in ("date", "league", "home", "ft", "away") if any(c in r for r in h2h_rows)]
+        st.dataframe([{c: r.get(c, "-") for c in cols} for r in reversed(h2h_rows)], use_container_width=True, hide_index=True)
+    else:
+        st.info("No prior meetings found in loaded league archives.")
+
+with tab_export:
+    ec1, ec2 = st.columns(2)
+    ec1.download_button(
+        "⬇️ Download Comparison Table (CSV)",
+        data=convert_to_csv(display_rows),
+        file_name=f"{home_team}_vs_{away_team}_{date_yyyymmdd}.csv",
+        mime="text/csv",
+        use_container_width=True,
+    )
+    pdf_bytes = generate_match_pdf(
+        home_team=home_team,
+        away_team=away_team,
+        league_name=selected_league,
+        match_date_str=selected_date.strftime("%d %b %Y"),
+        display_rows=display_rows,
+        summary=sim_summary,
+        primary_pick=primary_pick,
+        secondary_note=re.sub(r"\*+", "", secondary_note),
+        breakdown=breakdown,
+    )
+    ec2.download_button(
+        "📄 Download Match Report (PDF)",
+        data=pdf_bytes,
+        file_name=f"{home_team}_vs_{away_team}_{date_yyyymmdd}.pdf",
+        mime="application/pdf",
+        use_container_width=True,
+    )
+
