@@ -3495,6 +3495,7 @@ def summarize_similar_matches(weighted_matches: Sequence[Tuple[float, dict]]) ->
             "2.5 O/U": "OVER" if is_o25 else "UNDER",
             "3.5 O/U": "OVER" if is_o35 else "UNDER",
             "4.5 O/U": "OVER" if is_o45 else "UNDER",
+            "Odds Source": r.get("odds_book", "-"),
         })
     valid_n = len(table_rows)
     rate = lambda hits: (hits, round(hits / valid_n * 100)) if valid_n else (0, None)
@@ -4032,12 +4033,12 @@ def walk_forward_backtest(
     match_logs: List[dict] = []
 
     is_r8 = model_id in ("M0_baseline_r8", "M0_baseline_r8_raw")
-    if model_id == "M2_dc_mle_shared":
+    if model_id in ("M2_dc_mle_shared", "M8_dc_sot", "M10_elo_dc_sot_blend"):
         use_venue_splits = False
     elif model_id == "M3_dc_mle_venue":
         use_venue_splits = True
     else:
-        use_venue_splits = bool(cfg.get("dc_use_venue_splits", True))
+        use_venue_splits = bool(cfg.get("dc_use_venue_splits", False))
     cal_method = {
         "M0_baseline_r8": "ovr_platt",
         "M0_baseline_r8_raw": "none",
@@ -4049,6 +4050,8 @@ def walk_forward_backtest(
         "M6_ensemble_bias_cal": "bias_temperature",
         "M7_ensemble_ovr_platt": "ovr_platt",
         "M8_dc_sot": "none",
+        "M9_dc_draw_data": "none",
+        "M10_elo_dc_sot_blend": "none",
     }.get(model_id, cfg["calibration_method"])
 
     idx = 0
@@ -4142,6 +4145,16 @@ def walk_forward_backtest(
 
                     if model_id in ("M2_dc_mle_shared", "M3_dc_mle_venue", "M8_dc_sot"):
                         raw_p = dc_res["probs"]
+                    elif model_id == "M10_elo_dc_sot_blend":
+                        raw_p = predict_ensemble_1x2(
+                            dc_result=dc_res,
+                            elo_probs=elo_p,
+                            league_prior_probs=lp["outcome_probs"],
+                            dc_weight=0.25,
+                            elo_weight=0.70,
+                            prior_weight=0.05,
+                            mode="log_pool",
+                        )["raw_probs"]
                     else:
                         ens = predict_ensemble_1x2(
                             dc_result=dc_res,
@@ -4269,8 +4282,8 @@ def run_ablation_suite(
     """Single-pass chronological walk-forward comparison across all model variants.
 
     Shares one Dixon-Coles MLE (shared), one Dixon-Coles MLE (venue splits),
-    one CrossSeasonElo, and one R8 table across M0..M7 so runtime is ~6x faster
-    than running 8 separate backtests — with identical leakage-safe predictions.
+    one CrossSeasonElo, and one R8 table across M0..M10 so runtime is ~6x faster
+    than running separate backtests — with identical leakage-safe predictions.
     """
     cfg = dict(DEFAULT_MODEL_CONFIG)
     if config:
@@ -5545,12 +5558,30 @@ with st.container(border=True):
             st.warning(f"⚠️ {conf['level']} — {top_lbl} leads at {top_pct}% (gap {conf['gap']:.0f} pp).")
         else:
             st.info(f"**{conf['level']}**: {top_lbl} ({top_pct}%, lead {conf['gap']:.0f} pp).")
+        # Transparent informational caution when recent form diverges from model leader (never alters probs)
+        if h_row and a_row:
+            _pts_map = {"W": 3, "D": 1, "L": 0}
+            _hf = [_pts_map.get(ch, 0) for ch in str(h_row.get("Last 5", "")).split()]
+            _af = [_pts_map.get(ch, 0) for ch in str(a_row.get("Last 5", "")).split()]
+            if len(_hf) >= 3 and len(_af) >= 3:
+                _h_pts, _a_pts = sum(_hf), sum(_af)
+                if final_p1 > final_p2 and (_a_pts - _h_pts) >= 4:
+                    st.caption(
+                        f"ℹ️ Recent-form note (not weighted in 1X2): **{away_team}** has stronger Last 5 form "
+                        f"({_a_pts} pts vs {_h_pts} pts for {home_team})."
+                    )
+                elif final_p2 > final_p1 and (_h_pts - _a_pts) >= 4:
+                    st.caption(
+                        f"ℹ️ Recent-form note (not weighted in 1X2): **{home_team}** has stronger Last 5 form "
+                        f"({_h_pts} pts vs {_a_pts} pts for {away_team})."
+                    )
 
 # Build display rows for similar-odds goal table & exports
 display_rows = list(sim_summary["table_rows"])
 display_rows.append({
     "#": len(display_rows) + 1, "Date": date_iso, "Home": home_team, "Away": away_team,
     "1": f"{ms1:.2f}", "X": f"{ms0:.2f}", "2": f"{ms2:.2f}",
+    "Book": selected_fx.get("odds_source", "Live") if has_live else "Estimate / Manual",
     "U 2.5": f"{u25:.2f}", "O 2.5": f"{o25:.2f}", "HT": "-",
     "FT": f"{selected_fx['home_score']}-{selected_fx['away_score']}" if is_completed else "-",
     "2.5 O/U": "-", "3.5 O/U": "-", "4.5 O/U": "-",
