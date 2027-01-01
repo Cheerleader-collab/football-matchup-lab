@@ -8,6 +8,7 @@ import re
 import random
 import unicodedata
 import urllib.request
+from functools import lru_cache
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, datetime, timedelta, timezone
 from urllib.parse import urlencode, urlunparse
@@ -165,6 +166,7 @@ def _clean_name(name: str) -> str:
 _CLEAN_ALIASES = {_clean_name(k): _clean_name(v) for k, v in TEAM_ALIASES.items()}
 
 
+@lru_cache(maxsize=20000)
 def _norm_name(name: str) -> str:
     if not name:
         return ""
@@ -1733,7 +1735,7 @@ def _recent_h2h_matches(rows, home_team, away_team, before_date=None, limit=None
     return result[-int(limit):] if limit is not None and int(limit) > 0 else result
 
 
-@st.cache_data(ttl=3600, show_spinner=False)
+@st.cache_data(ttl=86400, show_spinner=False, max_entries=20)
 def walk_forward_full_model_backtest(matches, min_train=40):
     """Backtest the full odds-free 1X2 blend with strict chronological updates.
 
@@ -1756,7 +1758,7 @@ def walk_forward_full_model_backtest(matches, min_train=40):
     scored, raw_scored = [], []
     # Calibration samples contain only forecasts made before their results.
     calibration_history, models, fit_sizes = {}, {}, {}
-    played, outcome_counts, totals = {}, {}, {}
+    played, outcome_counts, totals, meetings = {}, {}, {}, {}
     idx = 0
     while idx < len(valid):
         day = valid[idx][0]
@@ -1781,7 +1783,7 @@ def walk_forward_full_model_backtest(matches, min_train=40):
             res = compute_match_metrics(
                 [], {}, h_row=day_tables[league].get(_norm_name(home)),
                 a_row=day_tables[league].get(_norm_name(away)),
-                h2h_list=_recent_h2h_matches(prior, home, away),
+                h2h_list=meetings.get((league, frozenset((_norm_name(home), _norm_name(away)))), []),
                 league_baselines=baselines,
                 league_outcome_counts=outcome_counts[league],
             )
@@ -1801,6 +1803,8 @@ def walk_forward_full_model_backtest(matches, min_train=40):
         for _, row, hg, ag in batch:
             league = str(row.get("league", "Unknown league"))
             played.setdefault(league, []).append(row)
+            pair = frozenset((_norm_name(row["home"]), _norm_name(row["away"])))
+            meetings.setdefault((league, pair), []).append(row)
             counts = outcome_counts.setdefault(league, [1.0, 1.0, 1.0])
             counts[0 if hg > ag else (1 if hg == ag else 2)] += 1.0
             t = totals.setdefault(league, [0, 0, 0, 0])
@@ -2999,92 +3003,93 @@ tab_weights, tab_table, tab_h2h, tab_export = st.tabs([
 ])
 with tab_weights:
     st.dataframe(res["breakdown"], use_container_width=True, hide_index=True)
-    st.markdown("#### Walk-forward historical model backtest")
-    st.caption("Leakage-controlled historical reconstruction: every fixture is predicted before same-day results are added. A league-specific one-vs-rest calibration layer is fitted only on earlier out-of-sample forecasts. Raw and calibrated metrics are both reported. This remains a historical proxy, not an exact replay of live manual inputs, confirmed lineups, xG entries, or user-customized weights.")
-    full_bt_scope = st.checkbox("Include all available leagues in full-model backtest", value=False, key="full_model_bt_all_leagues")
-    full_bt_pool = load_global_historical_pool() if full_bt_scope else league_rows
-    full_bt = walk_forward_full_model_backtest(full_bt_pool)
-    if full_bt:
-        fc1, fc2, fc3, fc4 = st.columns(4)
-        fc1.metric("Matches evaluated", full_bt["matches"])
-        fc2.metric("Full-model 1X2 accuracy", f"{full_bt['accuracy']:.1f}%")
-        fc3.metric("Multiclass Brier", f"{full_bt['brier']:.4f}")
-        fc4.metric("Log loss", f"{full_bt['log_loss']:.4f}")
-        st.caption(
-            f"Raw (uncalibrated) base-model scores: accuracy {full_bt['raw_accuracy']:.1f}%, "
-            f"Brier {full_bt['raw_brier']:.4f}, log loss {full_bt['raw_log_loss']:.4f}. "
-            "Calibrated scores use only earlier out-of-sample predictions."
-        )
-        st.markdown("#### Draw-pick diagnostics")
-        dp1, dp2, dp3, dp4 = st.columns(4)
-        dp1.metric("Predicted as draw", full_bt["draw_predicted_count"])
-        dp2.metric("Actual draws", full_bt["actual_draw_count"])
-        dp3.metric("Draw precision", f"{full_bt['draw_prediction_precision']:.1f}%")
-        dp4.metric("Draw recall", f"{full_bt['draw_prediction_recall']:.1f}%")
-        st.caption("These counts measure how often Draw was the model's single most-likely 1X2 outcome. They are distinct from the draw-probability calibration test below.")
-        if full_bt["draw_predicted_count"] == 0:
-            st.error("No Draw selections occurred in this walk-forward sample. This is a serious class-selection warning, but not by itself proof that every draw probability is wrong. Review Draw recall and the calibrated multiclass Brier/log loss before relying on 1X2 picks.")
-        st.markdown("#### Baseline comparison")
-        bl1, bl2, bl3 = st.columns(3)
-        bl1.metric("Hindsight majority-class reference", f"{full_bt['majority_baseline_accuracy']:.1f}%", full_bt['majority_baseline_label'])
-        bl2.metric("Climatology Brier", f"{full_bt['climatology_brier']:.4f}", f"Model {full_bt['brier']-full_bt['climatology_brier']:+.4f}")
-        bl3.metric("Climatology log loss", f"{full_bt['climatology_log_loss']:.4f}", f"Model {full_bt['log_loss']-full_bt['climatology_log_loss']:+.4f}")
-        st.caption("These majority/climatology values are computed from the evaluation sample itself; they are hindsight reference points, not deployable pre-match forecasts. Compare the model with a training-only walk-forward baseline before claiming predictive lift. Lower Brier and log-loss values are better.")
-        st.markdown("#### Three-way random (coin-flip) benchmark")
-        st.caption("A reproducible random Home / Draw / Away pick is made once per evaluated match. The theoretical chance accuracy is 33.3%; the simulated result varies with the sample.")
-        rb1, rb2, rb3, rb4 = st.columns(4)
-        rb1.metric("Model accuracy", f"{full_bt['accuracy']:.1f}%")
-        rb2.metric("Random pick accuracy", f"{full_bt['random_accuracy']:.1f}%")
-        rb3.metric("Random expected accuracy", f"{full_bt['random_expected_accuracy']:.1f}%")
-        rb4.metric("Accuracy advantage", f"{full_bt['accuracy']-full_bt['random_accuracy']:+.1f} pp")
-        st.caption(f"Random picks — Home: {full_bt['random_counts'][0]}, Draw: {full_bt['random_counts'][1]}, Away: {full_bt['random_counts'][2]}. Uniform-probability reference scores: Brier {full_bt['random_brier']:.4f}, log loss {full_bt['random_log_loss']:.4f}. Lower scores are better.")
-        st.markdown("**Outcome performance**")
-        st.dataframe(full_bt["outcomes"], use_container_width=True, hide_index=True)
-        st.caption("Precision = share of predictions for an outcome that were correct. Recall = share of actual outcomes the model identified.")
-        st.markdown("**Three-way confusion matrix**")
-        st.dataframe(full_bt["confusion"], use_container_width=True, hide_index=True)
-        st.caption("Rows are actual results; columns are the model's most-likely predictions. Diagonal cells are correct classifications.")
-        st.markdown("**Confidence calibration**")
-        if full_bt["confidence_bins"]:
-            st.dataframe(full_bt["confidence_bins"], use_container_width=True, hide_index=True)
-        if full_bt["leagues"]:
-            st.markdown("**League performance (minimum 20 matches)**")
-            st.dataframe(full_bt["leagues"], use_container_width=True, hide_index=True)
-        st.caption("These are historical out-of-sample estimates, not guarantees. Use sample sizes and calibration alongside accuracy; do not tune weights against the same evaluation period.")
-    else:
-        st.info("Not enough valid dated history for the full-model backtest. At least 41 results in one competition are required; each competition is evaluated separately.")
-    bt = walk_forward_elo_backtest(league_rows)
-    st.markdown("#### Historical Elo baseline backtest")
-    if bt:
-        bc1, bc2, bc3 = st.columns(3)
-        bc1.metric("Matches evaluated", bt["matches"])
-        bc2.metric("1X2 accuracy", f"{bt['accuracy']:.1f}%")
-        bc3.metric("Brier score", f"{bt['brier']:.3f}")
-        st.caption("Walk-forward Elo baseline: each match is predicted before its result updates ratings. This evaluates the Elo component, not the full blended model. Lower Brier scores are better.")
-    else:
-        st.info("Not enough dated historical matches for a meaningful walk-forward Elo backtest.")
+    if st.checkbox("Run historical backtests (slow)", value=False, key="run_backtests"):
+        st.markdown("#### Walk-forward historical model backtest")
+        st.caption("Leakage-controlled historical reconstruction: every fixture is predicted before same-day results are added. A league-specific one-vs-rest calibration layer is fitted only on earlier out-of-sample forecasts. Raw and calibrated metrics are both reported. This remains a historical proxy, not an exact replay of live manual inputs, confirmed lineups, xG entries, or user-customized weights.")
+        full_bt_scope = st.checkbox("Include all available leagues in full-model backtest", value=False, key="full_model_bt_all_leagues")
+        full_bt_pool = load_global_historical_pool() if full_bt_scope else league_rows
+        full_bt = walk_forward_full_model_backtest(full_bt_pool)
+        if full_bt:
+            fc1, fc2, fc3, fc4 = st.columns(4)
+            fc1.metric("Matches evaluated", full_bt["matches"])
+            fc2.metric("Full-model 1X2 accuracy", f"{full_bt['accuracy']:.1f}%")
+            fc3.metric("Multiclass Brier", f"{full_bt['brier']:.4f}")
+            fc4.metric("Log loss", f"{full_bt['log_loss']:.4f}")
+            st.caption(
+                f"Raw (uncalibrated) base-model scores: accuracy {full_bt['raw_accuracy']:.1f}%, "
+                f"Brier {full_bt['raw_brier']:.4f}, log loss {full_bt['raw_log_loss']:.4f}. "
+                "Calibrated scores use only earlier out-of-sample predictions."
+            )
+            st.markdown("#### Draw-pick diagnostics")
+            dp1, dp2, dp3, dp4 = st.columns(4)
+            dp1.metric("Predicted as draw", full_bt["draw_predicted_count"])
+            dp2.metric("Actual draws", full_bt["actual_draw_count"])
+            dp3.metric("Draw precision", f"{full_bt['draw_prediction_precision']:.1f}%")
+            dp4.metric("Draw recall", f"{full_bt['draw_prediction_recall']:.1f}%")
+            st.caption("These counts measure how often Draw was the model's single most-likely 1X2 outcome. They are distinct from the draw-probability calibration test below.")
+            if full_bt["draw_predicted_count"] == 0:
+                st.error("No Draw selections occurred in this walk-forward sample. This is a serious class-selection warning, but not by itself proof that every draw probability is wrong. Review Draw recall and the calibrated multiclass Brier/log loss before relying on 1X2 picks.")
+            st.markdown("#### Baseline comparison")
+            bl1, bl2, bl3 = st.columns(3)
+            bl1.metric("Hindsight majority-class reference", f"{full_bt['majority_baseline_accuracy']:.1f}%", full_bt['majority_baseline_label'])
+            bl2.metric("Climatology Brier", f"{full_bt['climatology_brier']:.4f}", f"Model {full_bt['brier']-full_bt['climatology_brier']:+.4f}")
+            bl3.metric("Climatology log loss", f"{full_bt['climatology_log_loss']:.4f}", f"Model {full_bt['log_loss']-full_bt['climatology_log_loss']:+.4f}")
+            st.caption("These majority/climatology values are computed from the evaluation sample itself; they are hindsight reference points, not deployable pre-match forecasts. Compare the model with a training-only walk-forward baseline before claiming predictive lift. Lower Brier and log-loss values are better.")
+            st.markdown("#### Three-way random (coin-flip) benchmark")
+            st.caption("A reproducible random Home / Draw / Away pick is made once per evaluated match. The theoretical chance accuracy is 33.3%; the simulated result varies with the sample.")
+            rb1, rb2, rb3, rb4 = st.columns(4)
+            rb1.metric("Model accuracy", f"{full_bt['accuracy']:.1f}%")
+            rb2.metric("Random pick accuracy", f"{full_bt['random_accuracy']:.1f}%")
+            rb3.metric("Random expected accuracy", f"{full_bt['random_expected_accuracy']:.1f}%")
+            rb4.metric("Accuracy advantage", f"{full_bt['accuracy']-full_bt['random_accuracy']:+.1f} pp")
+            st.caption(f"Random picks — Home: {full_bt['random_counts'][0]}, Draw: {full_bt['random_counts'][1]}, Away: {full_bt['random_counts'][2]}. Uniform-probability reference scores: Brier {full_bt['random_brier']:.4f}, log loss {full_bt['random_log_loss']:.4f}. Lower scores are better.")
+            st.markdown("**Outcome performance**")
+            st.dataframe(full_bt["outcomes"], use_container_width=True, hide_index=True)
+            st.caption("Precision = share of predictions for an outcome that were correct. Recall = share of actual outcomes the model identified.")
+            st.markdown("**Three-way confusion matrix**")
+            st.dataframe(full_bt["confusion"], use_container_width=True, hide_index=True)
+            st.caption("Rows are actual results; columns are the model's most-likely predictions. Diagonal cells are correct classifications.")
+            st.markdown("**Confidence calibration**")
+            if full_bt["confidence_bins"]:
+                st.dataframe(full_bt["confidence_bins"], use_container_width=True, hide_index=True)
+            if full_bt["leagues"]:
+                st.markdown("**League performance (minimum 20 matches)**")
+                st.dataframe(full_bt["leagues"], use_container_width=True, hide_index=True)
+            st.caption("These are historical out-of-sample estimates, not guarantees. Use sample sizes and calibration alongside accuracy; do not tune weights against the same evaluation period.")
+        else:
+            st.info("Not enough valid dated history for the full-model backtest. At least 41 results in one competition are required; each competition is evaluated separately.")
+        bt = walk_forward_elo_backtest(league_rows)
+        st.markdown("#### Historical Elo baseline backtest")
+        if bt:
+            bc1, bc2, bc3 = st.columns(3)
+            bc1.metric("Matches evaluated", bt["matches"])
+            bc2.metric("1X2 accuracy", f"{bt['accuracy']:.1f}%")
+            bc3.metric("Brier score", f"{bt['brier']:.3f}")
+            st.caption("Walk-forward Elo baseline: each match is predicted before its result updates ratings. This evaluates the Elo component, not the full blended model. Lower Brier scores are better.")
+        else:
+            st.info("Not enough dated historical matches for a meaningful walk-forward Elo backtest.")
 
-    st.markdown("#### Raw Dixon–Coles draw-probability diagnostic")
-    st.caption("This is the standalone, uncalibrated Dixon–Coles draw component, not the final calibrated 1X2 draw probability. Predictions use only matches dated earlier than each fixture; same-day results are withheld. For final 1X2 evaluation, use the full-model raw-versus-calibrated Brier score and log loss above. Bookmaker odds are not used.")
-    all_leagues_scope = st.checkbox("Include all available leagues (may take longer)", value=False, key="draw_bt_all_leagues")
-    draw_bt_pool = load_global_historical_pool() if all_leagues_scope else league_rows
-    draw_bt = walk_forward_draw_backtest(draw_bt_pool)
-    if draw_bt:
-        dc1, dc2, dc3, dc4 = st.columns(4)
-        dc1.metric("Matches evaluated", draw_bt["matches"])
-        dc2.metric("Predicted draw rate", f"{draw_bt['predicted_draw_pct']:.1f}%")
-        dc3.metric("Actual draw rate", f"{draw_bt['observed_draw_pct']:.1f}%")
-        dc4.metric("Draw Brier score", f"{draw_bt['brier']:.4f}")
-        st.metric("Draw log loss", f"{draw_bt['log_loss']:.4f}")
-        st.markdown("**Probability calibration bands**")
-        if draw_bt["bins"]:
-            st.dataframe(draw_bt["bins"], use_container_width=True, hide_index=True)
-        if draw_bt["leagues"]:
-            st.markdown("**League-by-league results (minimum five evaluated matches)**")
-            st.dataframe(draw_bt["leagues"], use_container_width=True, hide_index=True)
-        st.caption("Lower Brier and log-loss scores are better. Compare predicted draw rate with actual draw rate; calibration bands show whether matches assigned a given draw probability actually draw at a similar frequency. Small samples are noisy and should not be used to tune weights.")
-    else:
-        st.info("Not enough dated history for draw backtesting. At least 41 results in one competition are required; each competition is evaluated separately.")
+        st.markdown("#### Raw Dixon–Coles draw-probability diagnostic")
+        st.caption("This is the standalone, uncalibrated Dixon–Coles draw component, not the final calibrated 1X2 draw probability. Predictions use only matches dated earlier than each fixture; same-day results are withheld. For final 1X2 evaluation, use the full-model raw-versus-calibrated Brier score and log loss above. Bookmaker odds are not used.")
+        all_leagues_scope = st.checkbox("Include all available leagues (may take longer)", value=False, key="draw_bt_all_leagues")
+        draw_bt_pool = load_global_historical_pool() if all_leagues_scope else league_rows
+        draw_bt = walk_forward_draw_backtest(draw_bt_pool)
+        if draw_bt:
+            dc1, dc2, dc3, dc4 = st.columns(4)
+            dc1.metric("Matches evaluated", draw_bt["matches"])
+            dc2.metric("Predicted draw rate", f"{draw_bt['predicted_draw_pct']:.1f}%")
+            dc3.metric("Actual draw rate", f"{draw_bt['observed_draw_pct']:.1f}%")
+            dc4.metric("Draw Brier score", f"{draw_bt['brier']:.4f}")
+            st.metric("Draw log loss", f"{draw_bt['log_loss']:.4f}")
+            st.markdown("**Probability calibration bands**")
+            if draw_bt["bins"]:
+                st.dataframe(draw_bt["bins"], use_container_width=True, hide_index=True)
+            if draw_bt["leagues"]:
+                st.markdown("**League-by-league results (minimum five evaluated matches)**")
+                st.dataframe(draw_bt["leagues"], use_container_width=True, hide_index=True)
+            st.caption("Lower Brier and log-loss scores are better. Compare predicted draw rate with actual draw rate; calibration bands show whether matches assigned a given draw probability actually draw at a similar frequency. Small samples are noisy and should not be used to tune weights.")
+        else:
+            st.info("Not enough dated history for draw backtesting. At least 41 results in one competition are required; each competition is evaluated separately.")
 with tab_table:
     if standings:
         if any("Overall stats proxy" in str(row.get("Venue Split Source", "")) for row in standings):
