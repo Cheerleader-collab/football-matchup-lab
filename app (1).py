@@ -1,6 +1,8 @@
-# ============================================================================
-# MODULE: src\config.py
-# ============================================================================
+from __future__ import annotations
+
+__version__ = "2.0.0"
+APP_BUILD_ID = "MODEL-V2-DC-MLE-20270101"
+
 """Configuration: endpoints, global leagues, seasons, aliases, and model defaults."""
 
 import os
@@ -166,9 +168,6 @@ DEFAULT_MODEL_CONFIG = {
 }
 
 
-# ============================================================================
-# MODULE: src\utils.py
-# ============================================================================
 """Pure-Python utilities: team normalization, date/score parsing, math helpers."""
 
 
@@ -494,9 +493,6 @@ def optional_float(value) -> Optional[float]:
         return None
 
 
-# ============================================================================
-# MODULE: src\data_sources.py
-# ============================================================================
 """Data fetchers, CSV parser, multi-division H2H archive, and optional team news.
 
 Framework-agnostic (no Streamlit dependency inside this module) so both the
@@ -1101,9 +1097,6 @@ def fetch_automated_team_intelligence(match_date_iso: str, home_team: str, away_
     return result
 
 
-# ============================================================================
-# MODULE: src\standings.py
-# ============================================================================
 """Chronological standings, league baselines, and cross-season Davidson Elo."""
 
 
@@ -1481,9 +1474,6 @@ def build_standings_from_matches(
     return out
 
 
-# ============================================================================
-# MODULE: src\baseline_r8.py
-# ============================================================================
 """Faithful reproduction of original MODEL-CAL-20270101-R8 baseline (M0).
 
 Used SOLELY as an immutable historical benchmark inside the ablation suite so
@@ -1783,9 +1773,6 @@ def apply_r8_ovr_platt(probs: Tuple[float, float, float], cal: Optional[dict]) -
     return (trans[0] / z, trans[1] / z, trans[2] / z)
 
 
-# ============================================================================
-# MODULE: src\models.py
-# ============================================================================
 """Mathematically sound 1X2 modeling engine:
   1. True Bivariate Dixon-Coles MLE (shared OR hierarchically shrunk venue splits)
      with exponential time decay, exact analytic gradients, pure-Python L-BFGS
@@ -2429,9 +2416,6 @@ def predict_ensemble_1x2(
     }
 
 
-# ============================================================================
-# MODULE: src\calibration.py
-# ============================================================================
 """Proper multiclass probability calibration (strictly prequential).
 
 Supported methods (all directly compared in the ablation suite):
@@ -2660,9 +2644,6 @@ def apply_calibrator(probs: Sequence[float], cal: Optional[dict]) -> Tuple[float
     return p
 
 
-# ============================================================================
-# MODULE: src\context.py
-# ============================================================================
 """Pre-match context adjustments, confidence classification, and odds comparison."""
 
 
@@ -2877,9 +2858,6 @@ def summarize_similar_matches(weighted_matches: Sequence[Tuple[float, dict]]) ->
     }
 
 
-# ============================================================================
-# MODULE: src\evaluation.py
-# ============================================================================
 """Chronological walk-forward validation, proper scoring rules, bias diagnostics,
 and head-to-head ablation suite (M0_baseline_r8 vs M1..M7).
 """
@@ -3584,9 +3562,6 @@ def run_ablation_suite(
     return {"table": table, "results": results, "verdict": verdict}
 
 
-# ============================================================================
-# MODULE: src\exports.py
-# ============================================================================
 """CSV and landscape A4 PDF export helpers (preserving & upgrading R8 exports)."""
 
 
@@ -3736,9 +3711,6 @@ def generate_match_pdf(
     return buf.getvalue()
 
 
-# ============================================================================
-# MODULE: app.py
-# ============================================================================
 """Analysis Room v2 — Calibrated Football 1X2 Prediction Application (Streamlit).
 
 Preserves all original features (64 global leagues, multi-source fixtures/odds,
@@ -3757,7 +3729,6 @@ import re
 from datetime import datetime, timedelta, timezone
 
 import streamlit as st
-
 
 
 st.set_page_config(
@@ -4468,4 +4439,5 @@ with tab_export:
         mime="application/pdf",
         use_container_width=True,
     )
+
 
