@@ -17,7 +17,7 @@ from reportlab.lib.pagesizes import A4, landscape
 from reportlab.lib.styles import getSampleStyleSheet
 from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 
-APP_BUILD_ID = "MODEL-CAL-20270101-R6"
+APP_BUILD_ID = "MODEL-CAL-20270101-R7-H2H"
 
 st.set_page_config(page_title="Analysis Room | Global Match Analytics", page_icon="⚽", layout="centered")
 
@@ -34,6 +34,9 @@ SOFASCORE_BASE = "https://www.sofascore.com/api/v1"
 TRANSFERMARKT_BASE = "https://www.transfermarkt.com"
 
 SEASONS = ["2627", "2526", "2425", "2324", "2223"]
+# Older seasons are fetched only when recent head-to-head history is insufficient.
+# Keeping this separate avoids silently expanding the live-form/backtest training window.
+H2H_ARCHIVE_SEASONS = ["2122", "2021", "1920", "1819", "1718"]
 
 # Format: "Display Name": ("espn_slug", "fduk_code_or_None", "source_type", "soccerstats_code_or_None")
 LEAGUES = {
@@ -117,6 +120,11 @@ TEAM_ALIASES = {
     "newcastle utd": "newcastle united", "norwich": "norwich city", "ipswich": "ipswich town",
     "cardiff": "cardiff city", "stoke": "stoke city", "swansea": "swansea city",
     "blackburn": "blackburn rovers", "bolton": "bolton wanderers", "peterboro": "peterborough united",
+    "derby": "derby county", "luton": "luton town", "hull": "hull city",
+    "coventry": "coventry city", "charlton": "charlton athletic", "wycombe": "wycombe wanderers",
+    "burton": "burton albion", "wigan": "wigan athletic", "crewe": "crewe alexandra",
+    "shrewsbury": "shrewsbury town", "doncaster": "doncaster rovers", "exeter": "exeter city",
+    "fleetwood": "fleetwood town", "carlisle": "carlisle united", "bristol city": "bristol city",
     "mk dons": "milton keynes dons", "afc wimbledon": "wimbledon", "bristol rvs": "bristol rovers",
     "hearts": "heart of midlothian", "hibs": "hibernian", "dundee utd": "dundee united",
     "ath madrid": "atletico madrid", "atletico de madrid": "atletico madrid",
@@ -745,6 +753,71 @@ def fetch_historical_odds_for_league(league_name: str):
         except Exception:
             pass
     return rows
+
+
+def _merge_h2h_history(*row_sets):
+    """Merge H2H rows from multiple league/season archives without duplicates."""
+    merged = {}
+    for rows in row_sets:
+        for row in rows or []:
+            if not isinstance(row, dict):
+                continue
+            match_date = _parse_match_date(row.get("date"))
+            home, away = str(row.get("home") or "").strip(), str(row.get("away") or "").strip()
+            score = str(row.get("ft") or "").strip()
+            if not match_date or not home or not away or not re.fullmatch(r"\d+\s*-\s*\d+", score):
+                continue
+            key = (match_date.isoformat(), _norm_name(home), _norm_name(away), re.sub(r"\s+", "", score))
+            if key not in merged:
+                cleaned = dict(row)
+                cleaned["date"] = match_date.isoformat()
+                merged[key] = cleaned
+    return sorted(merged.values(), key=lambda row: _parse_match_date(row.get("date")))
+
+
+@st.cache_data(ttl=86400, show_spinner=False)
+def fetch_h2h_archive_for_country(country: str):
+    """Load recent plus older Football-Data league records across a country.
+
+    This is an H2H-only archive. It is deliberately not fed into current-form,
+    standings, or model-training pools. It helps find meetings from seasons in
+    which a club may have been promoted/relegated into another division.
+    """
+    country_key = str(country or "").strip().casefold()
+    competitions = [
+        (name, details[1], details[2])
+        for name, details in LEAGUES.items()
+        if name.split(" - ", 1)[0].strip().casefold() == country_key
+        and details[1] and details[2] == "euro"
+    ]
+    if not competitions:
+        return []
+
+    rows = []
+    # Reuse the existing cached five-season feeds for each division in this country.
+    for league_name, _, _ in competitions:
+        try:
+            rows.extend(fetch_historical_odds_for_league(league_name))
+        except Exception:
+            continue
+
+    # Fetch five older seasons in parallel for every coded division.
+    jobs = []
+    for league_name, code, _ in competitions:
+        for season in H2H_ARCHIVE_SEASONS:
+            url = f"{FDUK_BASE}/mmz4281/{season}/{code}.csv"
+            jobs.append((league_name, season, url))
+    if jobs:
+        with ThreadPoolExecutor(max_workers=8) as executor:
+            futures = {executor.submit(fetch_url_content, url, 4): (league_name, season)
+                       for league_name, season, url in jobs}
+            for future in as_completed(futures):
+                league_name, season = futures[future]
+                try:
+                    rows.extend(_parse_fduk_csv(future.result(), league_name, season))
+                except Exception:
+                    continue
+    return _merge_h2h_history(rows)
 
 
 @st.cache_data(ttl=3600)
@@ -2413,7 +2486,7 @@ def generate_match_pdf(home_team, away_team, league_name, match_date_str, displa
 
 
 st.title("⚽ Analysis Room")
-st.caption(f"Model build: {APP_BUILD_ID} · Dixon–Coles draw probability propagated without an artificial 30% floor · League-outcome shrinkage capped at 10%")
+st.caption(f"Model build: {APP_BUILD_ID} · Extended multi-division H2H archive · Dixon–Coles draw probability propagated without an artificial 30% floor · League-outcome shrinkage capped at 10%")
 refresh_col, _ = st.columns([1, 5])
 if refresh_col.button("↻ Refresh provider data", key="refresh_provider_data"):
     st.cache_data.clear()
@@ -2725,9 +2798,31 @@ with st.spinner("Calculating odds-independent 1X2 probabilities and separate goa
         if _parse_match_date(r.get("date")) is not None
         and _parse_match_date(r.get("date")) < selected_date
     ]
+    # Start with the selected competition's loaded history. If fewer than five
+    # meetings are available, broaden to all Football-Data divisions in the same
+    # country and an older H2H-only archive. This archive is never used for form,
+    # standings, or calibration training.
+    h2h_lookup_rows = league_rows
+    h2h_archive_status = "Selected-competition history"
     h2h_matches = _recent_h2h_matches(
-        league_rows, home_team, away_team, before_date=selected_date
+        h2h_lookup_rows, home_team, away_team, before_date=selected_date
     )
+    if len(h2h_matches) < 5 and " - " in selected_league:
+        h2h_country = selected_league.split(" - ", 1)[0]
+        try:
+            extended_h2h_rows = fetch_h2h_archive_for_country(h2h_country)
+            if extended_h2h_rows:
+                h2h_lookup_rows = _merge_h2h_history(league_rows, extended_h2h_rows)
+                h2h_matches = _recent_h2h_matches(
+                    h2h_lookup_rows, home_team, away_team, before_date=selected_date
+                )
+                h2h_archive_status = f"{h2h_country} league archive (multiple divisions; up to 10 seasons)"
+            else:
+                h2h_archive_status = "Extended historical archive returned no usable match rows"
+        except Exception as exc:
+            h2h_archive_status = f"Extended H2H archive unavailable ({type(exc).__name__})"
+    # Keep the user-facing table focused on the most recent 20 prior meetings.
+    h2h_matches = h2h_matches[-20:]
     target_odds = {"ms1": ms1, "ms0": ms0, "ms2": ms2, "u25": u25, "o25": o25}
     similar = find_similar_matches(pool, target_odds, limit=sample_n)
     # Estimate competition venue baselines from results strictly before the
@@ -3044,10 +3139,21 @@ with tab_table:
     else:
         st.info("No standings table available for this competition.")
 with tab_h2h:
+    st.caption(f"H2H search scope: {h2h_archive_status}. Only matches dated before {selected_date.strftime('%d %b %Y')} are included.")
     if h2h_matches:
-        st.dataframe(h2h_matches, use_container_width=True, hide_index=True)
+        first_date = _parse_match_date(h2h_matches[0].get("date"))
+        last_date = _parse_match_date(h2h_matches[-1].get("date"))
+        st.success(f"Found {len(h2h_matches)} prior meeting(s) in the available archive.")
+        if first_date and last_date:
+            st.caption(f"Meetings shown: {first_date:%d %b %Y} to {last_date:%d %b %Y}. H2H is supporting context, not a standalone prediction signal.")
+        preferred_cols = ["date", "league", "home", "ft", "away"]
+        visible_cols = [col for col in preferred_cols if any(col in row for row in h2h_matches)]
+        st.dataframe([{col: row.get(col, "-") for col in visible_cols} for row in reversed(h2h_matches)],
+                     use_container_width=True, hide_index=True)
+    elif h2h_lookup_rows:
+        st.info("No prior meetings between these teams were found in the available league archives. This does not rule out cup or friendly meetings, which may not be covered by the data provider.")
     else:
-        st.info("No past head-to-head meetings found in the loaded dataset.")
+        st.warning("Head-to-head history is unavailable because no usable historical match rows were loaded. This is not evidence that the teams have never met.")
 with tab_export:
     exp_c1, exp_c2 = st.columns(2)
     exp_c1.download_button(
