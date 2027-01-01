@@ -5889,21 +5889,51 @@ with tab_sim:
     st.dataframe(display_rows, use_container_width=True, hide_index=True)
 
 with tab_h2h:
-    h2h_rows = recent_h2h_matches(h2h_all_rows, home_team, away_team, before_date=selected_date)
-    h2h_scope = "League history + uploaded H2H archive"
-    if len(h2h_rows) < 5 and " - " in selected_league and not (use_uploaded_only and uploaded_rows):
-        country = selected_league.split(" - ", 1)[0]
-        ext = _cached_h2h_country(country)
-        if ext:
-            h2h_rows = recent_h2h_matches(merge_h2h_history(h2h_all_rows, ext), home_team, away_team, before_date=selected_date)
-            h2h_scope = f"{country} multi-division archive (up to 10 seasons)"
-    h2h_rows = h2h_rows[-20:]
-    st.caption(f"Scope: {h2h_scope} (strictly before {selected_date:%d %b %Y}). H2H enters 1X2 only through a capped, recency-weighted adjustment shrunk toward the calibrated model.")
+    h2h_base_rows = recent_h2h_matches(
+        h2h_all_rows, home_team, away_team, before_date=selected_date
+    )
+    h2h_scope = "Loaded league history + separate H2H upload"
+    ext = []
+    country = selected_league.split(" - ", 1)[0].strip() if " - " in selected_league else ""
+    if country and not (use_uploaded_only and uploaded_rows):
+        refresh_h2h = st.button("↻ Refresh cross-division H2H archive", key="refresh_h2h_archive")
+        if refresh_h2h:
+            try:
+                _cached_h2h_country.clear()
+            except Exception:
+                pass
+        try:
+            # Always attempt the archive lookup, not only when fewer than five
+            # meetings exist in the selected league. Cross-division history can
+            # contain useful older meetings even when current-league rows exist.
+            ext = _cached_h2h_country(country) or []
+            h2h_scope = f"{country} multi-division archive + uploaded H2H (up to 10 seasons)"
+        except Exception as exc:
+            st.warning(f"Automatic H2H archive lookup failed for {country}: {exc}")
+            ext = []
+
+    all_h2h_sources = merge_h2h_history(h2h_all_rows, ext)
+    h2h_rows = recent_h2h_matches(
+        all_h2h_sources, home_team, away_team, before_date=selected_date
+    )[-20:]
+    st.caption(
+        f"Scope: {h2h_scope} (strictly before {selected_date:%d %b %Y}). "
+        f"Loaded {len(h2h_base_rows)} selected-league/upload meetings; "
+        f"archive returned {len(ext)} rows; {len(h2h_rows)} matching meetings shown. "
+        "H2H enters 1X2 only through a capped, recency-weighted adjustment shrunk toward the calibrated model."
+    )
     if h2h_rows:
         cols = [c for c in ("date", "league", "home", "ft", "away") if any(c in r for r in h2h_rows)]
-        st.dataframe([{c: r.get(c, "-") for c in cols} for r in reversed(h2h_rows)], use_container_width=True, hide_index=True)
+        st.dataframe(
+            [{c: r.get(c, "-") for c in cols} for r in reversed(h2h_rows)],
+            use_container_width=True,
+            hide_index=True,
+        )
     else:
-        st.info("No prior meetings found in loaded league archives.")
+        st.info(
+            "No matching prior meetings were found. Check the team-name mapping, selected date, "
+            "archive connectivity, or upload an H2H CSV using date, home, away and ft columns."
+        )
 
 with tab_export:
     ec1, ec2 = st.columns(2)
