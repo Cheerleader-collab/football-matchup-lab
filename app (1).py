@@ -835,6 +835,7 @@ def filter_historical_matches(
     match_role: bool = True,
     use_ou_dist: bool = True,
     same_venue_h2h: bool = False,
+    sort_h2h_by_date: bool = True,
     bounds: dict | None = None,
 ) -> list[dict]:
     if not pool:
@@ -850,6 +851,7 @@ def filter_historical_matches(
 
     candidates = []
     for r in pool:
+        is_h2h_rev = False
         if mode == "Same Home Team + Similar Odds":
             if not teams_equal(r["home"], target["home"]):
                 continue
@@ -863,6 +865,7 @@ def filter_historical_matches(
                 continue
             if not (direct or reverse):
                 continue
+            is_h2h_rev = bool(reverse and not direct)
         elif mode == "Custom Min-Max Odds Box" and bounds:
             checks = (
                 ("ms1", r["ms1"]), ("ms0", r["ms0"]), ("ms2", r["ms2"]),
@@ -886,8 +889,14 @@ def filter_historical_matches(
             if fav_role(r["ms1"], r["ms2"]) != t_role:
                 continue
 
-        if has_target_1x2 and t_1x2 is not None:
-            r_1x2 = fair_probs_1x2(r["ms1"], r["ms0"], r["ms2"])
+        if mode == "Head-to-Head Only" and sort_h2h_by_date:
+            dist = 0.0
+        elif has_target_1x2 and t_1x2 is not None:
+            r_1x2 = (
+                fair_probs_1x2(r["ms2"], r["ms0"], r["ms1"])
+                if is_h2h_rev
+                else fair_probs_1x2(r["ms1"], r["ms0"], r["ms2"])
+            )
             d_1x2 = sum((a - b) ** 2 for a, b in zip(r_1x2, t_1x2)) / 3.0
             if t_ov is not None:
                 r_ov = fair_prob_over(r.get("u25"), r.get("o25"))
@@ -903,7 +912,8 @@ def filter_historical_matches(
         else:
             # No odds entered: sort strictly most-recent first with zero fake-odds bias
             dist = 0.0
-        candidates.append((dist, r))
+        row_out = {**r, "_h2h_rev": is_h2h_rev} if mode == "Head-to-Head Only" else r
+        candidates.append((dist, row_out))
 
     candidates.sort(key=lambda item: (item[0], -item[1]["date"].toordinal()))
     if mode == "Custom Min-Max Odds Box" and sample_n <= 0:
@@ -964,9 +974,11 @@ def summarize_sample(
     o45_cnt = sum(1 for m in matches if m["o45_hit"])
     btts_cnt = sum(1 for m in matches if m["btts_hit"])
     tot_goals = sum(m["goals"] for m in matches)
-    h_cnt = sum(1 for m in matches if m["result"] == 0)
-    d_cnt = sum(1 for m in matches if m["result"] == 1)
-    a_cnt = sum(1 for m in matches if m["result"] == 2)
+    aligned_res = [(2 - int(m["result"])) if m.get("_h2h_rev") else int(m["result"]) for m in matches]
+    h_cnt = sum(1 for res in aligned_res if res == 0)
+    d_cnt = sum(1 for res in aligned_res if res == 1)
+    a_cnt = sum(1 for res in aligned_res if res == 2)
+    h2h_rev_cnt = sum(1 for m in matches if m.get("_h2h_rev"))
     o25_rate = o25_cnt / n
 
     # Dirichlet-smoothed 1X2 prediction (prevents 0% / 100% swings on small N, sums to 100%)
@@ -1012,6 +1024,7 @@ def summarize_sample(
         "btts_cnt": btts_cnt, "btts_pct": round(btts_cnt / n * 100.0, 1),
         "avg_goals": round(tot_goals / n, 2),
         "h_cnt": h_cnt, "d_cnt": d_cnt, "a_cnt": a_cnt,
+        "h2h_rev_cnt": h2h_rev_cnt,
         "h_pct": round(h_cnt / n * 100.0, 1),
         "d_pct": round(d_cnt / n * 100.0, 1),
         "a_pct": round(a_cnt / n * 100.0, 1),
@@ -1266,6 +1279,8 @@ def run_filter_backtest(
     match_role: bool,
     use_ou_dist: bool,
     signal_threshold: float,
+    same_venue_h2h: bool = False,
+    sort_h2h_by_date: bool = True,
     eval_matches: int = 380,
     min_prior: int = 200,
 ) -> dict | None:
@@ -1301,6 +1316,8 @@ def run_filter_backtest(
                 sample_n=sample_n,
                 match_role=match_role,
                 use_ou_dist=use_ou_dist,
+                same_venue_h2h=same_venue_h2h,
+                sort_h2h_by_date=sort_h2h_by_date,
             )
             if len(matched) < min(5, sample_n):
                 continue
@@ -1380,6 +1397,11 @@ with st.sidebar:
     )
     use_ou_dist = st.checkbox("Include U/O 2.5 odds in similarity", value=True)
     same_venue_h2h = st.checkbox("H2H: same home/away venue only", value=False)
+    sort_h2h_by_date = st.checkbox(
+        "H2H: sort by most recent date",
+        value=True,
+        help="In Head-to-Head Only mode, shows the latest meetings first instead of reordering by odds similarity.",
+    )
     signal_thresh = st.slider("Primary signal threshold (%)", 60, 90, 70, 5) / 100.0
 
     st.divider()
@@ -1534,6 +1556,7 @@ matched = filter_historical_matches(
     match_role=match_role,
     use_ou_dist=use_ou_dist,
     same_venue_h2h=same_venue_h2h,
+    sort_h2h_by_date=sort_h2h_by_date,
     bounds=bounds,
 )
 target_odds_triple = (ms1, ms0, ms2) if (ms1 is not None and ms0 is not None and ms2 is not None) else None
@@ -1593,6 +1616,12 @@ with st.container(border=True):
             f"**{summary['pick_1x2_confidence']}** · Smoothed with league prior "
             f"(`{lg_1x2[0]*100:.1f}% / {lg_1x2[1]*100:.1f}% / {lg_1x2[2]*100:.1f}%`, α=8) to avoid 0%/100% swings on small samples."
         )
+        if filter_mode == "Head-to-Head Only" and summary.get("h2h_rev_cnt", 0) > 0:
+            st.caption(
+                f"🔁 **{summary['h2h_rev_cnt']}** reversed H2H meeting(s) had `1 ↔ 2` flipped internally so "
+                f"1X2 counts track **{home_team}** vs **{away_team}** accurately. "
+                "The comparison table above keeps each match's original venue, odds, and score."
+            )
         if summary["expectation_kind"] == "over":
             st.success(f"**Primary Goal Expectation: {summary['primary_expectation']}**")
         elif summary["expectation_kind"] == "under":
@@ -1639,7 +1668,10 @@ with tab_bt:
             bt = run_filter_backtest(
                 all_rows, mode=bt_mode, sample_n=sample_n,
                 match_role=match_role, use_ou_dist=use_ou_dist,
-                signal_threshold=signal_thresh, eval_matches=eval_n,
+                signal_threshold=signal_thresh,
+                same_venue_h2h=same_venue_h2h,
+                sort_h2h_by_date=sort_h2h_by_date,
+                eval_matches=eval_n,
             )
         if not bt:
             st.info("Not enough dated historical matches for backtesting.")
@@ -1681,7 +1713,21 @@ with tab_bt:
 
 with tab_prov:
     if matched:
-        prov = [{"No": i, "Date": m["date_str"], "Season": m["season"], "Home": m["home"], "Away": m["away"], "FT": m["ft"], "Odds Book": m["book"]} for i, m in enumerate(matched, start=1)]
+        prov = [
+            {
+                "No": i,
+                "Date": m["date_str"],
+                "Season": m["season"],
+                "Home": m["home"],
+                "Away": m["away"],
+                "FT": m["ft"],
+                "Odds Book": m["book"],
+                "H2H Orientation": (
+                    "Reversed (1↔2 aligned)" if m.get("_h2h_rev") else "Same venue"
+                ) if filter_mode == "Head-to-Head Only" else "—",
+            }
+            for i, m in enumerate(matched, start=1)
+        ]
         st.dataframe(prov, use_container_width=True, hide_index=True)
     else:
         st.info("No matched rows.")
