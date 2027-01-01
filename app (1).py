@@ -154,6 +154,9 @@ DEFAULT_MODEL_CONFIG = {
     "dc_l2_venue_split": 0.50, # L2 ridge tying home/away deltas toward shared strength
     "dc_max_goals": 10,        # Poisson scoreline truncation ceiling
     "dc_use_venue_splits": True,
+    "dc_promoted_prior": -0.10, # Negative log-strength prior for unseen newly promoted teams
+    "dc_sot_blend": 0.35,      # Blend weight on Shots-on-Target xG proxy (used by M8_dc_sot)
+    "prior_xi": 0.0019,        # Exponential time decay for league scoring/1X2 baselines
     "elo_k": 20.0,             # Base Elo update step
     "elo_season_revert": 0.75, # Carryover fraction toward 1500 between seasons
     "elo_default_ha": 55.0,    # Initial prior only; updated per league from history
@@ -165,6 +168,8 @@ DEFAULT_MODEL_CONFIG = {
     "calibration_method": "bias_temperature",  # none | temperature | bias_temperature | ovr_platt
     "calibration_min_samples": 120,
     "calibration_refit_every": 25,
+    "calibration_xi": 0.0010,  # Recency decay on calibration examples (~693d half-life)
+    "calibration_burn_in": 40, # Drop earliest noisy forecasts once sufficient history exists
 }
 
 
@@ -577,12 +582,41 @@ def parse_fduk_csv(text: str, league_name: str, season_tag: str = "uploaded") ->
             ):
                 continue
 
-            raw_h = r.get("PSH") or r.get("PH") or r.get("B365H") or r.get("AvgH") or r.get("MaxH") or r.get("B365CH") or r.get("AvgCH") or r.get("PSCH")
-            raw_d = r.get("PSD") or r.get("PD") or r.get("B365D") or r.get("AvgD") or r.get("MaxD") or r.get("B365CD") or r.get("AvgCD") or r.get("PSCD")
-            raw_a = r.get("PSA") or r.get("PA") or r.get("B365A") or r.get("AvgA") or r.get("MaxA") or r.get("B365CA") or r.get("AvgCA") or r.get("PSCA")
-            ms1, ms0, ms2 = parse_price(raw_h), parse_price(raw_d), parse_price(raw_a)
-            if not (ms1 and ms0 and ms2):
-                ms1 = ms0 = ms2 = None
+            def first_valid_triple(candidates):
+                for label, cols in candidates:
+                    p1, px, p2 = parse_price(r.get(cols[0])), parse_price(r.get(cols[1])), parse_price(r.get(cols[2]))
+                    if p1 and px and p2:
+                        return (p1, px, p2, label)
+                return (None, None, None, None)
+
+            ms1, ms0, ms2, odds_book = first_valid_triple([
+                ("Pinnacle", ("PSH", "PSD", "PSA")),
+                ("Pinnacle", ("PH", "PD", "PA")),
+                ("Bet365", ("B365H", "B365D", "B365A")),
+                ("Market Avg", ("AvgH", "AvgD", "AvgA")),
+                ("Market Max", ("MaxH", "MaxD", "MaxA")),
+                ("Bet365 Close", ("B365CH", "B365CD", "B365CA")),
+                ("Avg Close", ("AvgCH", "AvgCD", "AvgCA")),
+                ("Pinnacle Close", ("PSCH", "PSCD", "PSCA")),
+            ])
+
+            # Read-only closing line for sharp market benchmarking (NEVER enters 1X2 model)
+            c1, cx, c2, closing_book = first_valid_triple([
+                ("Pinnacle Close", ("PSCH", "PSCD", "PSCA")),
+                ("Avg Close", ("AvgCH", "AvgCD", "AvgCA")),
+                ("Bet365 Close", ("B365CH", "B365CD", "B365CA")),
+                ("Pinnacle", ("PSH", "PSD", "PSA")),
+                ("Market Avg", ("AvgH", "AvgD", "AvgA")),
+            ])
+
+            def parse_stat(raw) -> Optional[float]:
+                try:
+                    if raw in (None, ""):
+                        return None
+                    v = float(str(raw).strip())
+                    return v if math.isfinite(v) and v >= 0.0 else None
+                except (TypeError, ValueError):
+                    return None
 
             ht_h, ht_a = r.get("HTHG"), r.get("HTAG")
             try:
@@ -599,6 +633,15 @@ def parse_fduk_csv(text: str, league_name: str, season_tag: str = "uploaded") ->
                 "ms1": ms1,
                 "ms0": ms0,
                 "ms2": ms2,
+                "odds_book": odds_book or "-",
+                "close_1": c1,
+                "close_x": cx,
+                "close_2": c2,
+                "closing_book": closing_book or "-",
+                "hs": parse_stat(r.get("HS")),
+                "as_": parse_stat(r.get("AS")),
+                "hst": parse_stat(r.get("HST")),
+                "ast": parse_stat(r.get("AST")),
                 "u25": parse_price(r.get("B365<2.5") or r.get("Avg<2.5") or r.get("P<2.5")),
                 "o25": parse_price(r.get("B365>2.5") or r.get("Avg>2.5") or r.get("P>2.5")),
                 "ht": ht_str,
@@ -609,14 +652,19 @@ def parse_fduk_csv(text: str, league_name: str, season_tag: str = "uploaded") ->
     return rows
 
 
-def fetch_historical_odds_for_league(league_name: str, seasons: Optional[List[str]] = None) -> List[dict]:
+def fetch_historical_odds_for_league_with_status(
+    league_name: str,
+    seasons: Optional[List[str]] = None,
+) -> Tuple[List[dict], List[str]]:
+    """Return (rows, failed_seasons) so the UI can warn transparently on fetch gaps."""
     if league_name not in LEAGUES:
-        return []
+        return [], []
     _, code, kind, _ = LEAGUES[league_name]
     if not code:
-        return []
+        return [], []
     target_seasons = seasons or SEASONS
     rows: List[dict] = []
+    failed: List[str] = []
     if kind == "euro":
         urls = [(s, f"{FDUK_BASE}/mmz4281/{s}/{code}.csv") for s in target_seasons]
         with ThreadPoolExecutor(max_workers=5) as ex:
@@ -626,16 +674,28 @@ def fetch_historical_odds_for_league(league_name: str, seasons: Optional[List[st
                 s = futs[fut]
                 try:
                     by_season[s] = parse_fduk_csv(fut.result(), league_name, s)
+                    if not by_season[s]:
+                        failed.append(s)
                 except Exception:
                     logger.warning("Failed to fetch %s season %s", league_name, s, exc_info=True)
                     by_season[s] = []
+                    failed.append(s)
             for s in target_seasons:
                 rows.extend(by_season.get(s, []))
     elif kind == "extra":
         try:
-            rows.extend(parse_fduk_csv(fetch_url_content(f"{FDUK_BASE}/new/{code}.csv", 8), league_name, "latest"))
+            parsed = parse_fduk_csv(fetch_url_content(f"{FDUK_BASE}/new/{code}.csv", 8), league_name, "latest")
+            rows.extend(parsed)
+            if not parsed:
+                failed.append("latest")
         except Exception:
             logger.warning("Failed to fetch extra league %s", league_name, exc_info=True)
+            failed.append("latest")
+    return rows, sorted(failed)
+
+
+def fetch_historical_odds_for_league(league_name: str, seasons: Optional[List[str]] = None) -> List[dict]:
+    rows, _ = fetch_historical_odds_for_league_with_status(league_name, seasons=seasons)
     return rows
 
 
@@ -1101,8 +1161,16 @@ def fetch_automated_team_intelligence(match_date_iso: str, home_team: str, away_
 
 
 import math
+from datetime import date
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
+
+try:
+    import numpy as np  # type: ignore
+    _HAS_NUMPY = True
+except Exception:
+    np = None
+    _HAS_NUMPY = False
 
 
 def current_season_matches(dated_rows: Sequence[dict], league_name: str = "", kind: str = "euro") -> List[dict]:
@@ -1124,33 +1192,28 @@ def current_season_matches(dated_rows: Sequence[dict], league_name: str = "", ki
     return list(dated_rows[-window:])
 
 
-def compute_league_priors(matches: Iterable[dict]) -> dict:
-    """Compute strictly past league-specific scoring rates and Dirichlet-smoothed 1X2 rates."""
-    n = 0
-    hg_sum = ag_sum = 0.0
-    counts = [1.0, 1.0, 1.0]  # symmetric Dirichlet(1,1,1) smoothing
-    hppg_sum = appg_sum = 0.0
+def compute_league_priors(
+    matches: Iterable[dict],
+    as_of_date: Optional[date] = None,
+    xi: float = 0.0,
+) -> dict:
+    """Compute strictly past league-specific scoring rates and Dirichlet-smoothed 1X2 rates.
 
+    When `xi > 0`, applies exponential time decay exp(-xi * days_ago) so league
+    home advantage and draw rates adapt smoothly across seasons.
+    """
+    rows = []
+    max_d = None
     for m in matches or []:
         score = parse_ft(m.get("ft"))
         if score is None:
             continue
-        hg, ag = score
-        n += 1
-        hg_sum += hg
-        ag_sum += ag
-        if hg > ag:
-            counts[0] += 1.0
-            hppg_sum += 3.0
-        elif hg == ag:
-            counts[1] += 1.0
-            hppg_sum += 1.0
-            appg_sum += 1.0
-        else:
-            counts[2] += 1.0
-            appg_sum += 3.0
+        md = parse_match_date(m.get("date"))
+        if md is not None and (max_d is None or md > max_d):
+            max_d = md
+        rows.append((md, score[0], score[1]))
 
-    if n == 0:
+    if not rows:
         return {
             "n": 0,
             "home_goals": 1.35,
@@ -1162,14 +1225,42 @@ def compute_league_priors(matches: Iterable[dict]) -> dict:
             "outcome_probs": (1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0),
         }
 
+    ref_d = as_of_date if as_of_date is not None else max_d
+    decay = max(0.0, float(xi))
+    w_sum = 0.0
+    hg_sum = ag_sum = 0.0
+    counts = [1.0, 1.0, 1.0]  # symmetric Dirichlet(1,1,1) smoothing
+    hppg_sum = appg_sum = 0.0
+
+    for md, hg, ag in rows:
+        if decay > 0.0 and ref_d is not None and md is not None:
+            w = math.exp(-decay * max(0.0, float((ref_d - md).days)))
+        else:
+            w = 1.0
+        w_sum += w
+        hg_sum += w * hg
+        ag_sum += w * ag
+        if hg > ag:
+            counts[0] += w
+            hppg_sum += 3.0 * w
+        elif hg == ag:
+            counts[1] += w
+            hppg_sum += w
+            appg_sum += w
+        else:
+            counts[2] += w
+            appg_sum += 3.0 * w
+
+    denom = max(w_sum, 1e-9)
     total_c = sum(counts)
     return {
-        "n": n,
-        "home_goals": hg_sum / n,
-        "away_goals": ag_sum / n,
-        "total_goals": (hg_sum + ag_sum) / n,
-        "home_ppg": hppg_sum / n,
-        "away_ppg": appg_sum / n,
+        "n": len(rows),
+        "effective_n": round(w_sum, 1),
+        "home_goals": hg_sum / denom,
+        "away_goals": ag_sum / denom,
+        "total_goals": (hg_sum + ag_sum) / denom,
+        "home_ppg": hppg_sum / denom,
+        "away_ppg": appg_sum / denom,
         "outcome_counts": counts,
         "outcome_probs": (counts[0] / total_c, counts[1] / total_c, counts[2] / total_c),
     }
@@ -1194,7 +1285,8 @@ def davidson_1x2_probs(
       - Naturally decays P(X) -> 0 as strength gap grows.
       - Symmetric when home_advantage == 0 and rating_home == rating_away.
     """
-    diff = max(-1600.0, min(1600.0, (float(rating_home) + float(home_advantage) - float(rating_away)) / 400.0))
+    # Fix: clamp in Elo-ratio units (+/-4.0 => +/-1600 Elo points), not +/-1600 after dividing!
+    diff = max(-4.0, min(4.0, (float(rating_home) + float(home_advantage) - float(rating_away)) / 400.0))
     # Work in log space for full numerical stability
     log_r = diff * math.log(10.0)
     nu_safe = max(0.01, min(2.0, float(nu)))
@@ -1224,19 +1316,43 @@ def fit_davidson_params(
     nu = float(default_nu)
     log_nu = math.log(max(0.05, nu))
     n = float(len(elo_history))
+    ln10 = math.log(10.0)
+    default_lnu = math.log(max(0.05, default_nu))
 
-    def loss(ha_val: float, log_nu_val: float) -> float:
-        nu_val = math.exp(max(-3.0, min(0.7, log_nu_val)))
-        total = 0.0
-        for rh, ra, y in elo_history:
-            p = davidson_1x2_probs(rh, ra, home_advantage=ha_val, nu=nu_val)
-            total -= math.log(max(1e-12, p[y]))
-        # Gentle shrinkage toward neutral prior for stability on small leagues
-        reg = (
-            prior_strength * ((ha_val - default_ha) / 100.0) ** 2
-            + prior_strength * (log_nu_val - math.log(max(0.05, default_nu))) ** 2
-        )
-        return (total + reg) / n
+    if _HAS_NUMPY and np is not None:
+        rd_arr = np.asarray([rh - ra for rh, ra, _ in elo_history], dtype=np.float64)
+        y_arr = np.asarray([y for _, _, y in elo_history], dtype=np.intp)
+        idx_arr = np.arange(len(elo_history), dtype=np.intp)
+
+        def loss(ha_val: float, log_nu_val: float) -> float:
+            diff_v = np.clip((rd_arr + ha_val) / 400.0, -4.0, 4.0)
+            log_r = diff_v * ln10
+            nu_val = math.exp(max(-3.0, min(0.7, log_nu_val)))
+            lh = log_r
+            ld = math.log(2.0 * max(0.01, min(2.0, nu_val))) + 0.5 * log_r
+            la = np.zeros_like(log_r)
+            logits = np.stack((lh, ld, la), axis=1)
+            logits -= np.max(logits, axis=1, keepdims=True)
+            exps = np.exp(logits)
+            probs = exps / np.sum(exps, axis=1, keepdims=True)
+            nll = -float(np.sum(np.log(np.maximum(1e-12, probs[idx_arr, y_arr]))))
+            reg = (
+                prior_strength * ((ha_val - default_ha) / 100.0) ** 2
+                + prior_strength * (log_nu_val - default_lnu) ** 2
+            )
+            return (nll + reg) / n
+    else:
+        def loss(ha_val: float, log_nu_val: float) -> float:
+            nu_val = math.exp(max(-3.0, min(0.7, log_nu_val)))
+            total = 0.0
+            for rh, ra, y in elo_history:
+                p = davidson_1x2_probs(rh, ra, home_advantage=ha_val, nu=nu_val)
+                total -= math.log(max(1e-12, p[y]))
+            reg = (
+                prior_strength * ((ha_val - default_ha) / 100.0) ** 2
+                + prior_strength * (log_nu_val - default_lnu) ** 2
+            )
+            return (total + reg) / n
 
     # Fast deterministic coordinate grid refinement (globally reliable, 2D only)
     ha_step, lnu_step = 20.0, 0.25
@@ -2020,6 +2136,8 @@ class DixonColesMLE:
     l2_venue_split: float = DEFAULT_MODEL_CONFIG["dc_l2_venue_split"]
     use_venue_splits: bool = True
     max_goals: int = DEFAULT_MODEL_CONFIG["dc_max_goals"]
+    promoted_prior: float = DEFAULT_MODEL_CONFIG["dc_promoted_prior"]
+    sot_blend: float = 0.0
 
     teams: List[str] = field(default_factory=list)
     team_idx: Dict[str, int] = field(default_factory=dict)
@@ -2031,6 +2149,7 @@ class DixonColesMLE:
     d_alpha: List[float] = field(default_factory=list)
     d_beta: List[float] = field(default_factory=list)
     n_matches: int = 0
+    sot_matches_used: int = 0
     fitted: bool = False
     solver_used: str = "unfitted"
 
@@ -2060,11 +2179,15 @@ class DixonColesMLE:
         hgs: List[int] = []
         ags: List[int] = []
         weights: List[float] = []
+        sot_pairs: List[Tuple[Optional[float], Optional[float]]] = []
 
         xi = max(0.0, float(self.xi))
         sum_w = 0.0
         sum_wh = 0.0
         sum_wa = 0.0
+        w_goals_sot = 0.0
+        w_sot_total = 0.0
+        sot_count = 0
         for d, r, hg, ag in rows:
             days = max(0.0, float((ref_date - d).days))
             w = math.exp(-xi * days)
@@ -2076,10 +2199,35 @@ class DixonColesMLE:
             sum_w += w
             sum_wh += w * hg
             sum_wa += w * ag
+            hst = r.get("hst")
+            ast = r.get("ast")
+            if hst is not None and ast is not None and hst >= 0 and ast >= 0:
+                sot_pairs.append((float(hst), float(ast)))
+                w_goals_sot += w * (hg + ag)
+                w_sot_total += w * (float(hst) + float(ast))
+                sot_count += 1
+            else:
+                sot_pairs.append((None, None))
 
         if sum_w <= 0.0:
             self.fitted = False
             return self
+
+        # Leakage-safe Shots-on-Target xG proxy blended into Poisson rate targets
+        sb = max(0.0, min(0.75, float(self.sot_blend)))
+        gps = (w_goals_sot / w_sot_total) if (sb > 0.0 and w_sot_total > 10.0) else 0.0
+        y_hs: List[float] = []
+        y_as: List[float] = []
+        used_sot = 0
+        for hg, ag, (hst, ast) in zip(hgs, ags, sot_pairs):
+            if sb > 0.0 and gps > 0.0 and hst is not None and ast is not None:
+                y_hs.append((1.0 - sb) * hg + sb * (hst * gps))
+                y_as.append((1.0 - sb) * ag + sb * (ast * gps))
+                used_sot += 1
+            else:
+                y_hs.append(float(hg))
+                y_as.append(float(ag))
+        self.sot_matches_used = used_sot
 
         # Normalize effective weight scale so ridge regularization is invariant to decay/sample size
         # Wait: keeping raw effective sample weight makes ridge naturally stronger when data is scarce!
@@ -2149,10 +2297,12 @@ class DixonColesMLE:
                 lam = math.exp(eta_h)
                 eta = math.exp(eta_a)
 
-                # Core Poisson negative log-likelihood (dropping constant log(k!))
-                nll += w * ((lam - hg * eta_h) + (eta - ag * eta_a))
-                g_lam = w * (lam - hg)
-                g_eta = w * (eta - ag)
+                # Core Poisson negative log-likelihood (uses SoT-blended target when enabled)
+                yh = y_hs[m]
+                ya = y_as[m]
+                nll += w * ((lam - yh * eta_h) + (eta - ya * eta_a))
+                g_lam = w * (lam - yh)
+                g_eta = w * (eta - ya)
 
                 # Exact Dixon-Coles low-score tau adjustment + exact derivatives
                 if hg == 0 and ag == 0:
@@ -2245,6 +2395,8 @@ class DixonColesMLE:
                 ai_arr = np.asarray(a_ids, dtype=np.intp)
                 hg_arr = np.asarray(hgs, dtype=np.float64)
                 ag_arr = np.asarray(ags, dtype=np.float64)
+                yh_arr = np.asarray(y_hs, dtype=np.float64)
+                ya_arr = np.asarray(y_as, dtype=np.float64)
                 w_arr = np.asarray(weights, dtype=np.float64)
                 m00 = (hg_arr == 0) & (ag_arr == 0)
                 m01 = (hg_arr == 0) & (ag_arr == 1)
@@ -2278,9 +2430,9 @@ class DixonColesMLE:
                     lam_v = np.exp(eta_h)
                     eta_v = np.exp(eta_a)
 
-                    nll_v = float(np.sum(w_arr * ((lam_v - hg_arr * eta_h) + (eta_v - ag_arr * eta_a))))
-                    gl = w_arr * (lam_v - hg_arr)
-                    ge = w_arr * (eta_v - ag_arr)
+                    nll_v = float(np.sum(w_arr * ((lam_v - yh_arr * eta_h) + (eta_v - ya_arr * eta_a))))
+                    gl = w_arr * (lam_v - yh_arr)
+                    ge = w_arr * (eta_v - ya_arr)
                     grho = 0.0
                     infeas = False
 
@@ -2451,11 +2603,13 @@ class DixonColesMLE:
         hi = self.team_idx.get(hk)
         ai = self.team_idx.get(ak)
 
-        # Unseen / newly promoted team defaults cleanly to 0 (league average)
-        ah = (self.alpha[hi] + self.d_alpha[hi]) if hi is not None else 0.0
-        aa = (self.alpha[ai] - self.d_alpha[ai]) if ai is not None else 0.0
-        bh = (self.beta[hi] + self.d_beta[hi]) if hi is not None else 0.0
-        ba = (self.beta[ai] - self.d_beta[ai]) if ai is not None else 0.0
+        # Unseen / newly promoted team receives a configurable negative prior
+        # instead of 0.0 (mid-table average), reducing systematic over-rating.
+        pp = float(self.promoted_prior)
+        ah = (self.alpha[hi] + self.d_alpha[hi]) if hi is not None else pp
+        aa = (self.alpha[ai] - self.d_alpha[ai]) if ai is not None else pp
+        bh = (self.beta[hi] + self.d_beta[hi]) if hi is not None else pp
+        ba = (self.beta[ai] - self.d_beta[ai]) if ai is not None else pp
 
         lam_h = math.exp(max(-2.5, min(2.0, self.mu + self.gamma + ah - ba)))
         lam_a = math.exp(max(-2.5, min(2.0, self.mu + aa - bh)))
@@ -2583,16 +2737,24 @@ from typing import Iterable, List, Optional, Sequence, Tuple
 
 
 
-def _clean_examples(examples: Iterable[Tuple[Sequence[float], int]]) -> List[Tuple[Tuple[float, float, float], int]]:
+def _clean_examples(
+    examples: Iterable[Tuple[Sequence[float], int]],
+    sample_weights: Optional[Sequence[float]] = None,
+) -> List[Tuple[Tuple[float, float, float], int, float]]:
     clean = []
-    for item in examples or []:
+    for idx, item in enumerate(examples or []):
         try:
             probs, actual = item
             a = int(actual)
             if a not in (0, 1, 2):
                 continue
+            w = 1.0
+            if sample_weights is not None and idx < len(sample_weights):
+                w = max(0.0, float(sample_weights[idx]))
+                if not math.isfinite(w) or w <= 0.0:
+                    continue
             p = normalize_probs(probs, eps=1e-6)
-            clean.append((p, a))
+            clean.append((p, a, w))
         except Exception:
             continue
     return clean
@@ -2602,24 +2764,26 @@ def fit_temperature_scaler(
     examples: Iterable[Tuple[Sequence[float], int]],
     min_samples: int = 120,
     ridge: float = 0.02,
+    sample_weights: Optional[Sequence[float]] = None,
 ) -> dict:
-    """Fit q = softmax(log(p) / T) minimizing regularized multiclass NLL."""
-    clean = _clean_examples(examples)
+    """Fit q = softmax(log(p) / T) minimizing weighted regularized multiclass NLL."""
+    clean = _clean_examples(examples, sample_weights=sample_weights)
     n = len(clean)
     if n < min_samples:
         return {"method": "temperature", "calibrated": False, "temperature": 1.0, "n": n}
 
-    log_ps = [[math.log(p[i]) for i in range(3)] for p, _ in clean]
-    ys = [y for _, y in clean]
+    log_ps = [[math.log(p[i]) for i in range(3)] for p, _, _ in clean]
+    ys = [y for _, y, _ in clean]
+    ws = [w for _, _, w in clean]
+    w_sum = sum(ws) or float(n)
 
-    # Optimize s = 1 / T (inverse temperature) via 1D Newton / golden search
     def loss(inv_t: float) -> float:
         total = 0.0
-        for lp, y in zip(log_ps, ys):
+        for lp, y, w in zip(log_ps, ys, ws):
             q = softmax([inv_t * x for x in lp])
-            total -= math.log(max(1e-12, q[y]))
-        reg = ridge * n * (inv_t - 1.0) ** 2
-        return (total + reg) / n
+            total -= w * math.log(max(1e-12, q[y]))
+        reg = ridge * w_sum * (inv_t - 1.0) ** 2
+        return (total + reg) / w_sum
 
     lo, hi = 0.35, 2.5
     phi = (math.sqrt(5.0) - 1.0) / 2.0
@@ -2646,14 +2810,15 @@ def fit_bias_temperature_scaler(
     ridge_bias: float = 0.03,
     ridge_inv_t: float = 0.04,
     max_iter: int = 40,
+    sample_weights: Optional[Sequence[float]] = None,
 ) -> dict:
-    """Fit q = softmax(inv_t * log(p) + b) with sum(b)=0 via exact Newton updates.
+    """Fit q = softmax(inv_t * log(p) + b) with sum(b)=0 via weighted Newton updates.
 
     Directly minimizes regularized multiclass cross-entropy on the probability
     simplex, fixing both confidence miscalibration (inv_t) AND outcome-level
     Home/Draw/Away bias (b) coherently — unlike one-vs-rest Platt scaling.
     """
-    clean = _clean_examples(examples)
+    clean = _clean_examples(examples, sample_weights=sample_weights)
     n = len(clean)
     if n < min_samples:
         return {
@@ -2665,31 +2830,28 @@ def fit_bias_temperature_scaler(
             "n": n,
         }
 
-    log_ps = [[math.log(p[i]) for i in range(3)] for p, _ in clean]
-    ys = [y for _, y in clean]
+    log_ps = [[math.log(p[i]) for i in range(3)] for p, _, _ in clean]
+    ys = [y for _, y, _ in clean]
+    ws = [w for _, _, w in clean]
+    w_sum = sum(ws) or float(n)
 
-    # Parameter vector theta = [b0, b1, inv_t], with b2 = -(b0 + b1)
     b0 = b1 = 0.0
     inv_t = 1.0
 
     for _ in range(max_iter):
         g = [0.0, 0.0, 0.0]
         H = [[0.0, 0.0, 0.0] for _ in range(3)]
-        for lp, y in zip(log_ps, ys):
+        for lp, y, w in zip(log_ps, ys, ws):
             b2 = -(b0 + b1)
             q = softmax([inv_t * lp[0] + b0, inv_t * lp[1] + b1, inv_t * lp[2] + b2])
-            e0 = q[0] - (1.0 if y == 0 else 0.0)
-            e1 = q[1] - (1.0 if y == 1 else 0.0)
-            e2 = q[2] - (1.0 if y == 2 else 0.0)
+            e0 = w * (q[0] - (1.0 if y == 0 else 0.0))
+            e1 = w * (q[1] - (1.0 if y == 1 else 0.0))
+            e2 = w * (q[2] - (1.0 if y == 2 else 0.0))
 
-            # Chain rule for b0, b1 given b2 = -b0 - b1
             g[0] += e0 - e2
             g[1] += e1 - e2
             g[2] += e0 * lp[0] + e1 * lp[1] + e2 * lp[2]
 
-            # Exact multinomial Hessian contributions
-            # Cov matrix Sigma_ij = q_i*(delta_ij - q_j), projected by J
-            # J rows: j0 = [1, 0, -1], j1 = [0, 1, -1], j2 = [lp0, lp1, lp2]
             j_vecs = (
                 (1.0, 0.0, -1.0),
                 (0.0, 1.0, -1.0),
@@ -2698,7 +2860,7 @@ def fit_bias_temperature_scaler(
             j_means = [sum(q[k] * jv[k] for k in range(3)) for jv in j_vecs]
             for r in range(3):
                 for c in range(r, 3):
-                    val = sum(
+                    val = w * sum(
                         q[k] * (j_vecs[r][k] - j_means[r]) * (j_vecs[c][k] - j_means[c])
                         for k in range(3)
                     )
@@ -2707,14 +2869,13 @@ def fit_bias_temperature_scaler(
                         H[c][r] += val
 
         b2 = -(b0 + b1)
-        # Regularize average and centered bias symmetrically across all 3 classes
-        g[0] = g[0] / n + 2.0 * ridge_bias * (b0 - b2)
-        g[1] = g[1] / n + 2.0 * ridge_bias * (b1 - b2)
-        g[2] = g[2] / n + 2.0 * ridge_inv_t * (inv_t - 1.0)
+        g[0] = g[0] / w_sum + 2.0 * ridge_bias * (b0 - b2)
+        g[1] = g[1] / w_sum + 2.0 * ridge_bias * (b1 - b2)
+        g[2] = g[2] / w_sum + 2.0 * ridge_inv_t * (inv_t - 1.0)
 
         for r in range(3):
             for c in range(3):
-                H[r][c] /= n
+                H[r][c] /= w_sum
         H[0][0] += 4.0 * ridge_bias
         H[1][1] += 4.0 * ridge_bias
         H[0][1] += 2.0 * ridge_bias
@@ -2763,14 +2924,15 @@ def fit_calibrator(
     examples: Iterable[Tuple[Sequence[float], int]],
     method: str = "bias_temperature",
     min_samples: int = 120,
+    sample_weights: Optional[Sequence[float]] = None,
 ) -> dict:
     method = str(method or "none").lower().strip()
     if method == "none":
-        return {"method": "none", "calibrated": False, "n": len(_clean_examples(examples))}
+        return {"method": "none", "calibrated": False, "n": len(_clean_examples(examples, sample_weights=sample_weights))}
     if method == "temperature":
-        return fit_temperature_scaler(examples, min_samples=min_samples)
+        return fit_temperature_scaler(examples, min_samples=min_samples, sample_weights=sample_weights)
     if method == "bias_temperature":
-        return fit_bias_temperature_scaler(examples, min_samples=min_samples)
+        return fit_bias_temperature_scaler(examples, min_samples=min_samples, sample_weights=sample_weights)
     if method == "ovr_platt":
         return fit_r8_ovr_platt(examples, min_samples=min_samples)
     raise ValueError(f"Unknown calibration method: {method!r}")
@@ -2985,6 +3147,7 @@ def summarize_similar_matches(weighted_matches: Sequence[Tuple[float, dict]]) ->
             "1": disp(r.get("ms1")),
             "X": disp(r.get("ms0")),
             "2": disp(r.get("ms2")),
+            "Book": r.get("odds_book", "-"),
             "U 2.5": disp(r.get("u25")),
             "O 2.5": disp(r.get("o25")),
             "HT": r.get("ht", "-"),
@@ -3033,6 +3196,97 @@ def compute_log_loss(records: Sequence[Tuple[Tuple[float, float, float], int]], 
     if not records:
         return 0.0
     return -sum(math.log(max(eps, p[y])) for p, y in records) / len(records)
+
+
+def paired_bootstrap_diff(
+    cand_records: Sequence[Tuple[Tuple[float, float, float], int]],
+    base_records: Sequence[Tuple[Tuple[float, float, float], int]],
+    metric: str = "log_loss",
+    n_boot: int = 500,
+    seed: int = 20270101,
+) -> dict:
+    """Paired bootstrap 95% CI for (candidate_score - baseline_score).
+
+    Negative values indicate candidate is BETTER (lower Log Loss / Brier / RPS).
+    """
+    n = min(len(cand_records), len(base_records))
+    if n < 20:
+        return {"mean_diff": 0.0, "ci_low": 0.0, "ci_high": 0.0, "p_better": 0.5, "significant": False, "n": n}
+
+    def per_match(p: Tuple[float, float, float], y: int) -> float:
+        if metric == "brier":
+            return sum((p[i] - (1.0 if i == y else 0.0)) ** 2 for i in range(3))
+        if metric == "rps":
+            cp0 = p[0]
+            cp1 = p[0] + p[1]
+            cy0 = 1.0 if y == 0 else 0.0
+            cy1 = 1.0 if y <= 1 else 0.0
+            return 0.5 * ((cp0 - cy0) ** 2 + (cp1 - cy1) ** 2)
+        return -math.log(max(1e-12, p[y]))
+
+    diffs = [per_match(cand_records[i][0], cand_records[i][1]) - per_match(base_records[i][0], base_records[i][1]) for i in range(n)]
+    mean_d = sum(diffs) / n
+    rng = random.Random(seed)
+    boot_means = []
+    for _ in range(max(100, int(n_boot))):
+        s = 0.0
+        for _ in range(n):
+            s += diffs[rng.randrange(n)]
+        boot_means.append(s / n)
+    boot_means.sort()
+    lo_idx = max(0, int(0.025 * len(boot_means)))
+    hi_idx = min(len(boot_means) - 1, int(0.975 * len(boot_means)))
+    ci_lo, ci_hi = boot_means[lo_idx], boot_means[hi_idx]
+    p_better = sum(1 for bm in boot_means if bm < 0.0) / len(boot_means)
+    return {
+        "metric": metric,
+        "mean_diff": round(mean_d, 5),
+        "ci_low": round(ci_lo, 5),
+        "ci_high": round(ci_hi, 5),
+        "p_better": round(p_better, 3),
+        "significant": (ci_hi < 0.0) or (ci_lo > 0.0),
+        "significantly_better": ci_hi < 0.0,
+        "n": n,
+    }
+
+
+def _closing_odds_probs(row: dict) -> Optional[Tuple[float, float, float]]:
+    """De-vigged closing 1X2 probabilities for READ-ONLY market benchmarking."""
+    try:
+        vals = [row.get("close_1"), row.get("close_x"), row.get("close_2")]
+        if any(v is None for v in vals):
+            return None
+        inv = [1.0 / float(v) for v in vals]
+        if not all(math.isfinite(x) and x > 0.0 for x in inv):
+            return None
+        s = sum(inv)
+        return (inv[0] / s, inv[1] / s, inv[2] / s) if s > 0 else None
+    except (TypeError, ValueError, ZeroDivisionError):
+        return None
+
+
+def _fit_weighted_calibrator(
+    dated_examples: Sequence[Tuple[object, Tuple[float, float, float], int]],
+    as_of_date,
+    method: str,
+    min_samples: int,
+    burn_in: int = 0,
+    cal_xi: float = 0.0,
+) -> dict:
+    """Apply optional burn-in drop + exponential recency weights to prequential calibration."""
+    if not dated_examples:
+        return {"method": method, "calibrated": False, "n": 0}
+    sliced = dated_examples
+    if burn_in > 0 and len(dated_examples) >= min_samples + burn_in:
+        sliced = dated_examples[burn_in:]
+    examples = [(p, y) for _, p, y in sliced]
+    weights = None
+    if cal_xi > 0.0 and as_of_date is not None:
+        weights = [
+            math.exp(-cal_xi * max(0.0, float((as_of_date - d).days)))
+            for d, _, _ in sliced
+        ]
+    return fit_calibrator(examples, method=method, min_samples=min_samples, sample_weights=weights)
 
 
 def compute_rps(records: Sequence[Tuple[Tuple[float, float, float], int]]) -> float:
@@ -3426,6 +3680,7 @@ def walk_forward_backtest(
         "M5_ensemble_temp_cal": "temperature",
         "M6_ensemble_bias_cal": "bias_temperature",
         "M7_ensemble_ovr_platt": "ovr_platt",
+        "M8_dc_sot": "none",
     }.get(model_id, cfg["calibration_method"])
 
     idx = 0
@@ -3448,7 +3703,12 @@ def walk_forward_backtest(
                 continue
 
             if league not in day_priors:
-                day_priors[league] = compute_league_priors(prior_rows)
+                if is_r8:
+                    day_priors[league] = compute_league_priors(prior_rows)
+                else:
+                    day_priors[league] = compute_league_priors(
+                        prior_rows, as_of_date=day, xi=cfg.get("prior_xi", 0.0)
+                    )
             lp = day_priors[league]
             actual = 0 if hg > ag else (1 if hg == ag else 2)
             home, away = row["home"], row["away"]
@@ -3500,12 +3760,14 @@ def walk_forward_backtest(
                             l2_venue_split=cfg["dc_l2_venue_split"],
                             use_venue_splits=use_venue_splits,
                             max_goals=cfg["dc_max_goals"],
+                            promoted_prior=cfg.get("dc_promoted_prior", -0.10),
+                            sot_blend=cfg.get("dc_sot_blend", 0.35) if model_id == "M8_dc_sot" else 0.0,
                         ).fit(prior_rows, as_of_date=day, warm_start=dc_models.get(league))
                         dc_models[league] = dc
                         dc_last_fit_date[league] = day
                     dc_res = dc_models[league].predict(home, away)
 
-                    if model_id in ("M2_dc_mle_shared", "M3_dc_mle_venue"):
+                    if model_id in ("M2_dc_mle_shared", "M3_dc_mle_venue", "M8_dc_sot"):
                         raw_p = dc_res["probs"]
                     else:
                         ens = predict_ensemble_1x2(
@@ -3615,6 +3877,7 @@ DEFAULT_ABLATION_MODELS = [
     ("M5_ensemble_temp_cal", "Ensemble + Temperature Scaling"),
     ("M6_ensemble_bias_cal", "Ensemble + Bias & Temperature Softmax"),
     ("M7_ensemble_ovr_platt", "Ensemble + R8 OvR Platt (A/B test)"),
+    ("M8_dc_sot", "Dixon-Coles MLE + Shots-on-Target blend"),
 ]
 
 
@@ -3661,6 +3924,8 @@ def run_ablation_suite(
     need_elo = bool(requested_ids & {"M1_davidson_elo", "M4_ensemble_raw", "M5_ensemble_temp_cal", "M6_ensemble_bias_cal", "M7_ensemble_ovr_platt"})
     need_dc_shared = "M2_dc_mle_shared" in requested_ids
     need_dc_venue = bool(requested_ids & {"M3_dc_mle_venue", "M4_ensemble_raw", "M5_ensemble_temp_cal", "M6_ensemble_bias_cal", "M7_ensemble_ovr_platt"})
+    has_sot_data = any(r.get("hst") is not None and r.get("ast") is not None for _, r, _, _ in valid)
+    need_dc_sot = ("M8_dc_sot" in requested_ids) and has_sot_data
     need_ens = bool(requested_ids & {"M4_ensemble_raw", "M5_ensemble_temp_cal", "M6_ensemble_bias_cal", "M7_ensemble_ovr_platt"})
 
     played: Dict[str, List[dict]] = {}
@@ -3671,13 +3936,18 @@ def run_ablation_suite(
     dc_shared_last_fit: Dict[str, object] = {}
     dc_venue_models: Dict[str, DixonColesMLE] = {}
     dc_venue_last_fit: Dict[str, object] = {}
+    dc_sot_models: Dict[str, DixonColesMLE] = {}
+    dc_sot_last_fit: Dict[str, object] = {}
 
-    cal_history: Dict[str, Dict[str, List[Tuple[Tuple[float, float, float], int]]]] = {mid: {} for mid in requested_ids}
+    cal_history: Dict[str, Dict[str, List[Tuple[object, Tuple[float, float, float], int]]]] = {mid: {} for mid in requested_ids}
     cal_models: Dict[str, Dict[str, dict]] = {mid: {} for mid in requested_ids}
     cal_fit_sizes: Dict[str, Dict[str, int]] = {mid: {} for mid in requested_ids}
     scored_by_model: Dict[str, List[Tuple[Tuple[float, float, float], int, str]]] = {mid: [] for mid in requested_ids}
     raw_by_model: Dict[str, List[Tuple[Tuple[float, float, float], int, str]]] = {mid: [] for mid in requested_ids}
     rolling_prior_scored: List[Tuple[Tuple[float, float, float], int, str]] = []
+    closing_market_scored: List[Tuple[Tuple[float, float, float], int, str]] = []
+    closing_market_indices: List[int] = []
+    eval_counter = 0
 
     cal_method_map = {
         "M0_baseline_r8": "ovr_platt",
@@ -3689,6 +3959,7 @@ def run_ablation_suite(
         "M5_ensemble_temp_cal": "temperature",
         "M6_ensemble_bias_cal": "bias_temperature",
         "M7_ensemble_ovr_platt": "ovr_platt",
+        "M8_dc_sot": "none",
     }
 
     idx = 0
@@ -3702,6 +3973,7 @@ def run_ablation_suite(
 
         day_r8_tables: Dict[str, Dict[str, dict]] = {}
         day_priors: Dict[str, dict] = {}
+        day_r8_priors: Dict[str, dict] = {}
         pending_cal: List[Tuple[str, str, Tuple[float, float, float], int]] = []
 
         # 1. PREDICT ALL MATCHES ON `day` FOR ALL REQUESTED MODELS
@@ -3712,11 +3984,23 @@ def run_ablation_suite(
                 continue
 
             if league not in day_priors:
-                day_priors[league] = compute_league_priors(prior_rows)
+                day_priors[league] = compute_league_priors(
+                    prior_rows, as_of_date=day, xi=cfg.get("prior_xi", 0.0)
+                )
+            if need_r8 and league not in day_r8_priors:
+                day_r8_priors[league] = compute_league_priors(prior_rows)
             lp = day_priors[league]
+            lp_r8 = day_r8_priors.get(league, lp)
             actual = 0 if hg > ag else (1 if hg == ag else 2)
             home, away = row["home"], row["away"]
             rolling_prior_scored.append((lp["outcome_probs"], actual, league))
+
+            # Read-only closing market benchmark (NEVER enters any model)
+            mkt_p = _closing_odds_probs(row)
+            if mkt_p is not None:
+                closing_market_scored.append((normalize_probs(mkt_p, eps=1e-6), actual, league))
+                closing_market_indices.append(eval_counter)
+            eval_counter += 1
 
             # Shared raw computations (each model family runs at most ONCE per match)
             r8_raw = None
@@ -3726,10 +4010,10 @@ def run_ablation_suite(
                     tbl = _r8_build_standings(_r8_current_season_matches(prior_rows, kind))
                     day_r8_tables[league] = {norm_name(r["Team"]): r for r in tbl}
                 baselines = {
-                    "home_goals": lp["home_goals"],
-                    "away_goals": lp["away_goals"],
-                    "home_ppg": lp["home_ppg"],
-                    "away_ppg": lp["away_ppg"],
+                    "home_goals": lp_r8["home_goals"],
+                    "away_goals": lp_r8["away_goals"],
+                    "home_ppg": lp_r8["home_ppg"],
+                    "away_ppg": lp_r8["away_ppg"],
                 }
                 pair_key = (league, frozenset((norm_name(home), norm_name(away))))
                 r8_raw = normalize_probs(
@@ -3766,6 +4050,7 @@ def run_ablation_suite(
                         l2_venue_split=cfg["dc_l2_venue_split"],
                         use_venue_splits=False,
                         max_goals=cfg["dc_max_goals"],
+                        promoted_prior=cfg.get("dc_promoted_prior", -0.10),
                     ).fit(prior_rows, as_of_date=day, warm_start=dc_shared_models.get(league))
                     dc_shared_last_fit[league] = day
                 dc_shared_res = dc_shared_models[league].predict(home, away)
@@ -3780,9 +4065,26 @@ def run_ablation_suite(
                         l2_venue_split=cfg["dc_l2_venue_split"],
                         use_venue_splits=True,
                         max_goals=cfg["dc_max_goals"],
+                        promoted_prior=cfg.get("dc_promoted_prior", -0.10),
                     ).fit(prior_rows, as_of_date=day, warm_start=dc_venue_models.get(league))
                     dc_venue_last_fit[league] = day
                 dc_venue_res = dc_venue_models[league].predict(home, away)
+
+            dc_sot_res = None
+            if need_dc_sot:
+                lf = dc_sot_last_fit.get(league)
+                if league not in dc_sot_models or lf is None or (day - lf).days >= dc_refit_days:
+                    dc_sot_models[league] = DixonColesMLE(
+                        xi=cfg["dc_xi"],
+                        l2_strength=cfg["dc_l2_strength"],
+                        l2_venue_split=cfg["dc_l2_venue_split"],
+                        use_venue_splits=True,
+                        max_goals=cfg["dc_max_goals"],
+                        promoted_prior=cfg.get("dc_promoted_prior", -0.10),
+                        sot_blend=cfg.get("dc_sot_blend", 0.35),
+                    ).fit(prior_rows, as_of_date=day, warm_start=dc_sot_models.get(league))
+                    dc_sot_last_fit[league] = day
+                dc_sot_res = dc_sot_models[league].predict(home, away)
 
             ens_raw = None
             if need_ens and dc_venue_res is not None and elo_p is not None:
@@ -3809,6 +4111,7 @@ def run_ablation_suite(
                 "M5_ensemble_temp_cal": ens_raw,
                 "M6_ensemble_bias_cal": ens_raw,
                 "M7_ensemble_ovr_platt": ens_raw,
+                "M8_dc_sot": normalize_probs(dc_sot_res["probs"], eps=1e-6) if dc_sot_res else None,
             }
 
             for mid, _ in model_list:
@@ -3816,17 +4119,30 @@ def run_ablation_suite(
                 if raw_p is None:
                     continue
                 cmethod = cal_method_map.get(mid, "none")
-                examples = cal_history[mid].get(league, [])
+                dated_ex = cal_history[mid].get(league, [])
                 if (
                     cmethod != "none"
-                    and len(examples) >= calibration_min_samples
-                    and len(examples) - cal_fit_sizes[mid].get(league, 0) >= calibration_refit_every
+                    and len(dated_ex) >= calibration_min_samples
+                    and len(dated_ex) - cal_fit_sizes[mid].get(league, 0) >= calibration_refit_every
                 ):
                     if mid == "M0_baseline_r8":
-                        cal_models[mid][league] = fit_r8_ovr_platt(examples, min_samples=calibration_min_samples)
+                        cal_models[mid][league] = fit_r8_ovr_platt(
+                            [(p, y) for _, p, y in dated_ex], min_samples=calibration_min_samples
+                        )
+                    elif mid == "M7_ensemble_ovr_platt":
+                        cal_models[mid][league] = fit_calibrator(
+                            [(p, y) for _, p, y in dated_ex], method=cmethod, min_samples=calibration_min_samples
+                        )
                     else:
-                        cal_models[mid][league] = fit_calibrator(examples, method=cmethod, min_samples=calibration_min_samples)
-                    cal_fit_sizes[mid][league] = len(examples)
+                        cal_models[mid][league] = _fit_weighted_calibrator(
+                            dated_ex,
+                            as_of_date=day,
+                            method=cmethod,
+                            min_samples=calibration_min_samples,
+                            burn_in=int(cfg.get("calibration_burn_in", 40)),
+                            cal_xi=float(cfg.get("calibration_xi", 0.0010)),
+                        )
+                    cal_fit_sizes[mid][league] = len(dated_ex)
 
                 if cmethod == "none":
                     final_p = raw_p
@@ -3861,7 +4177,7 @@ def run_ablation_suite(
                 elo.maybe_refit_params(refit_every=120)
 
         for mid, league, raw_p, actual in pending_cal:
-            cal_history[mid].setdefault(league, []).append((raw_p, actual))
+            cal_history[mid].setdefault(league, []).append((day, raw_p, actual))
 
         if progress_callback is not None:
             pct = int(idx * 100 / max(1, total_matches))
@@ -3901,14 +4217,45 @@ def run_ablation_suite(
             "Draw Recall %": bt["draw_prediction_recall"],
         })
 
+    # Read-only market closing odds benchmark (evaluated on exact subset with closing odds)
+    market_benchmark = None
+    if closing_market_scored:
+        mkt_bt = summarize_predictions(
+            scored=closing_market_scored,
+            model_name="MARKET_CLOSING_BENCHMARK",
+            extra_meta={"calibration_method": "de-vigged market closing"},
+        )
+        if mkt_bt:
+            market_benchmark = mkt_bt
+            mb = mkt_bt["bias"]
+            table.append({
+                "Model": "MARKET_CLOSING_BENCHMARK",
+                "Description": "Read-only sharp closing odds (de-vigged)",
+                "Matches": mkt_bt["matches"],
+                "Accuracy %": round(mkt_bt["accuracy"], 2),
+                "Macro F1 %": round(mkt_bt["macro_f1"], 2),
+                "Brier": round(mkt_bt["brier"], 5),
+                "Log Loss": round(mkt_bt["log_loss"], 5),
+                "RPS": round(mkt_bt["rps"], 5),
+                "ECE": round(mkt_bt["ece"], 5),
+                "Home Bias (pp)": mb["home_prob_bias_pp"],
+                "Draw Bias (pp)": mb["draw_prob_bias_pp"],
+                "Away Bias (pp)": mb["away_prob_bias_pp"],
+                "Home Argmax %": mb["home_argmax_pct"],
+                "Draw Argmax %": mb["draw_argmax_pct"],
+                "Draw Recall %": mkt_bt["draw_prediction_recall"],
+            })
+
     baseline = results.get("M0_baseline_r8")
     verdict = {
         "has_baseline": baseline is not None,
         "best_model": None,
         "beats_baseline_brier_and_ll": False,
         "beats_train_climatology": False,
+        "sot_available": has_sot_data,
         "summary": "Insufficient historical matches to run ablation.",
     }
+    league_comparison = []
     if results:
         best_id = min(results.keys(), key=lambda mid: results[mid]["log_loss"])
         best = results[best_id]
@@ -3919,22 +4266,67 @@ def run_ablation_suite(
         verdict["beats_train_climatology"] = (
             best["log_loss"] < clim["log_loss"] and best["brier"] < clim["brier"]
         )
+        # Subset comparison vs closing odds when available
+        if market_benchmark and closing_market_indices and len(scored_by_model[best_id]) >= max(closing_market_indices) + 1:
+            sub_best = [(scored_by_model[best_id][i][0], scored_by_model[best_id][i][1]) for i in closing_market_indices]
+            verdict["best_on_market_subset"] = {
+                "matches": len(sub_best),
+                "model_log_loss": round(compute_log_loss(sub_best), 5),
+                "market_log_loss": round(market_benchmark["log_loss"], 5),
+                "model_brier": round(compute_brier(sub_best), 5),
+                "market_brier": round(market_benchmark["brier"], 5),
+            }
+
         if baseline and best_id not in ("M0_baseline_r8", "M0_baseline_r8_raw"):
             d_brier = best["brier"] - baseline["brier"]
             d_ll = best["log_loss"] - baseline["log_loss"]
             d_rps = best["rps"] - baseline["rps"]
             d_hbias = abs(best["bias"]["home_prob_bias_pp"]) - abs(baseline["bias"]["home_prob_bias_pp"])
             passed = d_brier < 0.0 and d_ll < 0.0
+
+            # Paired bootstrap 95% CI on identical matches
+            best_pairs = [(p, y) for p, y, _ in scored_by_model[best_id]]
+            base_pairs = [(p, y) for p, y, _ in scored_by_model["M0_baseline_r8"]]
+            boot_ll = paired_bootstrap_diff(best_pairs, base_pairs, metric="log_loss", n_boot=400)
+            boot_brier = paired_bootstrap_diff(best_pairs, base_pairs, metric="brier", n_boot=400)
+
+            # Per-league PASS / FAIL summary
+            base_by_lg = {r["League"]: r for r in baseline["leagues"]}
+            best_by_lg = {r["League"]: r for r in best["leagues"]}
+            beat_cnt = lose_cnt = 0
+            for lg in sorted(set(base_by_lg) & set(best_by_lg)):
+                lg_d_ll = best_by_lg[lg]["Log Loss"] - base_by_lg[lg]["Log Loss"]
+                lg_d_br = best_by_lg[lg]["Brier"] - base_by_lg[lg]["Brier"]
+                ok = lg_d_ll < 0.0 and lg_d_br < 0.0
+                if ok:
+                    beat_cnt += 1
+                else:
+                    lose_cnt += 1
+                league_comparison.append({
+                    "League": lg,
+                    "Matches": best_by_lg[lg]["Matches"],
+                    "M0 Log Loss": base_by_lg[lg]["Log Loss"],
+                    f"{best_id} Log Loss": best_by_lg[lg]["Log Loss"],
+                    "Delta Log Loss": round(lg_d_ll, 4),
+                    "Delta Brier": round(lg_d_br, 4),
+                    "Result": "PASS" if ok else "FAIL",
+                })
+
+            sig_tag = "95% CI < 0 (SIGNIFICANT)" if boot_ll["significantly_better"] else "95% CI overlaps 0 (NOT SIGNIFICANT)"
             verdict.update({
                 "beats_baseline_brier_and_ll": passed,
                 "delta_brier_vs_m0": round(d_brier, 5),
                 "delta_log_loss_vs_m0": round(d_ll, 5),
                 "delta_rps_vs_m0": round(d_rps, 5),
                 "delta_abs_home_bias_pp": round(d_hbias, 2),
+                "bootstrap_log_loss": boot_ll,
+                "bootstrap_brier": boot_brier,
+                "leagues_beating_m0": beat_cnt,
+                "leagues_losing_to_m0": lose_cnt,
                 "summary": (
                     f"PASS: {best_id} outperforms M0_baseline_r8 on unseen matches "
                     f"(Brier {d_brier:+.5f}, Log Loss {d_ll:+.5f}, RPS {d_rps:+.5f}, "
-                    f"|Home Bias| {d_hbias:+.2f} pp)."
+                    f"|Home Bias| {d_hbias:+.2f} pp; {sig_tag}; leagues {beat_cnt}/{beat_cnt + lose_cnt} PASS)."
                     if passed
                     else f"NOT PROVEN: {best_id} did not beat M0_baseline_r8 on BOTH Brier and Log Loss "
                     f"(Brier {d_brier:+.5f}, Log Loss {d_ll:+.5f}). Do not claim bias is fixed yet."
@@ -3947,7 +4339,48 @@ def run_ablation_suite(
                 "Inspect per-league bias diagnostics and tune regularization/weights on a separate validation split."
             )
 
-    return {"table": table, "results": results, "verdict": verdict}
+    return {
+        "table": table,
+        "results": results,
+        "verdict": verdict,
+        "market_benchmark": market_benchmark,
+        "league_comparison": league_comparison,
+    }
+
+
+def tune_dc_hyperparams(
+    matches: Iterable[dict],
+    min_train: int = 80,
+    dc_refit_days: int = 28,
+    xi_grid: Sequence[float] = (0.0010, 0.0019, 0.0032),
+    l2_grid: Sequence[float] = (0.04, 0.08, 0.16),
+) -> dict:
+    """Chronological grid search over (dc_xi, dc_l2_strength) minimizing Log Loss."""
+    best = None
+    rows = []
+    for xi in xi_grid:
+        for l2 in l2_grid:
+            bt = walk_forward_backtest(
+                matches,
+                model_id="M3_dc_mle_venue",
+                min_train=min_train,
+                dc_refit_days=dc_refit_days,
+                config={"dc_xi": xi, "dc_l2_strength": l2},
+            )
+            if not bt:
+                continue
+            entry = {
+                "dc_xi": xi,
+                "dc_l2_strength": l2,
+                "matches": bt["matches"],
+                "log_loss": round(bt["log_loss"], 5),
+                "brier": round(bt["brier"], 5),
+                "rps": round(bt["rps"], 5),
+            }
+            rows.append(entry)
+            if best is None or entry["log_loss"] < best["log_loss"]:
+                best = entry
+    return {"best": best, "grid": sorted(rows, key=lambda r: r["log_loss"])}
 
 
 """CSV and landscape A4 PDF export helpers (preserving & upgrading R8 exports)."""
@@ -4140,8 +4573,13 @@ def _cached_fixtures(league_name: str, date_yyyymmdd: str, date_iso: str):
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def _cached_league_history(league_name: str):
-    return fetch_historical_odds_for_league(league_name)
+def _cached_league_history_with_status(league_name: str):
+    return fetch_historical_odds_for_league_with_status(league_name)
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def _cached_parse_uploaded_csv(raw_bytes: bytes, league_name: str):
+    return parse_fduk_csv(raw_bytes.decode("utf-8-sig", errors="replace"), league_name, "uploaded")
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
@@ -4232,11 +4670,7 @@ pending_date = st.session_state.pop("_pending_match_date_picker", None)
 if pending_date is not None:
     st.session_state["match_date_picker"] = pending_date
 
-src_status = _cached_source_check()
-if src_status.get("Sofascore"):
-    hdr_c2.caption("🟢 SofaScore connectivity check passed. League history & odds verified per fixture.")
-else:
-    hdr_c2.caption("🟡 SofaScore unreachable (offline or blocked). ESPN, Football-Data.co.uk, Mackolik, or uploaded CSVs remain supported.")
+hdr_c2.caption("Sources: Football-Data.co.uk (history), ESPN/SofaScore/Mackolik (fixtures & live odds), or local CSV upload.")
 
 # Sidebar: Model Configuration & CSV Import
 with st.sidebar:
@@ -4265,8 +4699,16 @@ with st.sidebar:
     )
 
     st.divider()
+    if st.button("Check SofaScore connectivity", key="check_sofa_btn"):
+        ok = _cached_source_check().get("Sofascore", False)
+        if ok:
+            st.success("SofaScore endpoint reachable.")
+        else:
+            st.warning("SofaScore unreachable (offline or blocked). Football-Data / CSV upload still work.")
+
+    st.divider()
     st.header("📂 Local CSV Import")
-    st.caption("Optionally upload a Football-Data.co.uk style CSV (columns: Date, HomeTeam, AwayTeam, FTHG, FTAG, optional odds) to augment or replace live downloads.")
+    st.caption("Optionally upload a Football-Data.co.uk style CSV (columns: Date, HomeTeam, AwayTeam, FTHG, FTAG, optional odds/shots) to augment or replace live downloads.")
     uploaded_csv = st.file_uploader("Upload Historical CSV", type=["csv"], key="custom_csv_upload")
     use_uploaded_only = st.checkbox("Use uploaded CSV instead of web download", value=False)
 
@@ -4306,16 +4748,18 @@ with st.container(border=True):
 
     uploaded_rows = []
     if uploaded_csv is not None:
-        raw_text = uploaded_csv.getvalue().decode("utf-8-sig", errors="replace")
-        uploaded_rows = parse_fduk_csv(raw_text, selected_league, "uploaded")
+        uploaded_rows = _cached_parse_uploaded_csv(uploaded_csv.getvalue(), selected_league)
         st.info(f"Parsed **{len(uploaded_rows)}** valid match rows from `{uploaded_csv.name}`.")
 
+    failed_seasons = []
     if use_uploaded_only and uploaded_rows:
         league_rows = uploaded_rows
         day_fixtures = []
     else:
         day_fixtures = _cached_fixtures(selected_league, date_yyyymmdd, date_iso)
-        league_rows = _cached_league_history(selected_league)
+        league_rows, failed_seasons = _cached_league_history_with_status(selected_league)
+        if failed_seasons:
+            st.warning(f"Failed or empty Football-Data seasons for **{selected_league}**: `{', '.join(failed_seasons)}`. Predictions use the remaining loaded seasons.")
         if uploaded_rows:
             league_rows = merge_h2h_history(league_rows, uploaded_rows)
 
@@ -4384,7 +4828,11 @@ with st.container(border=True):
 # ---------------------------------------------------------------------------
 # Fit v2 Models on Strictly Prior History
 # ---------------------------------------------------------------------------
-league_priors = compute_league_priors(dated_prior_rows)
+league_priors = compute_league_priors(
+    dated_prior_rows,
+    as_of_date=selected_date,
+    xi=DEFAULT_MODEL_CONFIG["prior_xi"],
+)
 h_row = next((s for s in standings if teams_equal(home_team, s["Team"])), None)
 a_row = next((s for s in standings if teams_equal(away_team, s["Team"])), None)
 
@@ -4394,6 +4842,7 @@ dc_mle = DixonColesMLE(
     l2_venue_split=DEFAULT_MODEL_CONFIG["dc_l2_venue_split"],
     use_venue_splits=use_venue_splits,
     max_goals=DEFAULT_MODEL_CONFIG["dc_max_goals"],
+    promoted_prior=DEFAULT_MODEL_CONFIG["dc_promoted_prior"],
 ).fit(dated_prior_rows, as_of_date=selected_date)
 
 if dc_mle.fitted:
@@ -4572,6 +5021,12 @@ with st.container(border=True):
         primary_pick = "LIVE MATCH — NO IN-PLAY MODEL"
         secondary_note = "Pre-match probabilities withheld."
     else:
+        cal_badge = (
+            f"🟢 CALIBRATED (`{calibration_choice}`, n={cal_obj.get('n', 0)})"
+            if cal_applied
+            else "🟡 RAW PROBABILITIES (calibration off — enable in sidebar to match M5/M6 backtest)"
+        )
+        st.caption(cal_badge)
         raw_r1, raw_rx, raw_r2 = fair_round_100(*(x * 100.0 for x in raw_probs))
         pc1, pc2, pc3 = st.columns(3)
         pc1.metric(f"{home_team} win (1)", f"{final_p1}%", f"raw {raw_r1}% | exact {ctx_result['probs'][0]*100:.1f}%")
@@ -4764,13 +5219,55 @@ with tab_diag:
                 st.success(v["summary"])
             else:
                 st.error(v["summary"])
+            if v.get("sot_available"):
+                st.caption("Shots-on-Target data detected (`HST/AST`): **`M8_dc_sot`** included in ablation.")
+            else:
+                st.caption("No Shots-on-Target columns (`HST/AST`) in loaded data: **`M8_dc_sot`** skipped.")
+            if v.get("bootstrap_log_loss"):
+                b_ll = v["bootstrap_log_loss"]
+                b_br = v["bootstrap_brier"]
+                st.caption(
+                    f"**Paired bootstrap 95% CI vs M0_baseline_r8 (n={b_ll['n']}):** "
+                    f"Δ Log Loss `{b_ll['mean_diff']:+.5f}` [`{b_ll['ci_low']:+.5f}`, `{b_ll['ci_high']:+.5f}`] · "
+                    f"Δ Brier `{b_br['mean_diff']:+.5f}` [`{b_br['ci_low']:+.5f}`, `{b_br['ci_high']:+.5f}`]"
+                )
+            if v.get("best_on_market_subset"):
+                ms = v["best_on_market_subset"]
+                st.info(
+                    f"**Sharp Closing Market Subset ({ms['matches']} matches):** "
+                    f"`{v['best_model']}` Log Loss `{ms['model_log_loss']:.5f}` vs Market `{ms['market_log_loss']:.5f}` · "
+                    f"Brier `{ms['model_brier']:.5f}` vs Market `{ms['market_brier']:.5f}`"
+                )
             st.dataframe(ab["table"], use_container_width=True, hide_index=True)
+            if ab.get("league_comparison"):
+                st.markdown(
+                    f"#### Per-League PASS / FAIL vs `M0_baseline_r8` "
+                    f"({v.get('leagues_beating_m0', 0)} PASS / {v.get('leagues_losing_to_m0', 0)} FAIL)"
+                )
+                st.dataframe(ab["league_comparison"], use_container_width=True, hide_index=True)
             best_id = v.get("best_model")
             if best_id and best_id in ab["results"]:
                 st.markdown(f"#### Detailed Bias & Confusion Matrix — Best by Log Loss: `{best_id}`")
                 best_bt = ab["results"][best_id]
                 st.dataframe(best_bt["bias"]["outcomes"], use_container_width=True, hide_index=True)
                 st.dataframe(best_bt["confusion"], use_container_width=True, hide_index=True)
+
+    with st.expander("🔬 Hyperparameter Grid Search (DC-MLE `ξ` & `L2`, Selected League Only)", expanded=False):
+        st.caption("Evaluates chronological Log Loss across a 3×3 grid. Run only on a dedicated validation split to avoid overfitting.")
+        if st.button("Run DC-MLE Grid Search", key="run_dc_tune"):
+            if not league_rows:
+                st.error("No league matches loaded.")
+            else:
+                with st.spinner("Running 3×3 chronological grid search..."):
+                    tuned = tune_dc_hyperparams(league_rows, min_train=int(min_train), dc_refit_days=int(dc_refit_days))
+                if tuned["best"]:
+                    st.success(
+                        f"Best: `dc_xi={tuned['best']['dc_xi']}`, `dc_l2_strength={tuned['best']['dc_l2_strength']}` "
+                        f"(Log Loss `{tuned['best']['log_loss']:.5f}`, Brier `{tuned['best']['brier']:.5f}`)"
+                    )
+                    st.dataframe(tuned["grid"], use_container_width=True, hide_index=True)
+                else:
+                    st.warning("Not enough matches for tuning.")
 
 with tab_model:
     st.markdown("#### 1X2 Model Component Breakdown (Zero Feature Double-Counting)")
