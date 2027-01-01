@@ -154,6 +154,10 @@ DEFAULT_MODEL_CONFIG = {
     "dc_use_venue_splits": True,
     "dc_promoted_prior": -0.10, # Negative log-strength prior for unseen newly promoted teams
     "dc_sot_blend": 0.35,      # Blend weight on Shots-on-Target xG proxy (used by M8_dc_sot)
+    "dc_diagonal_inflation": True, # Fit Karlis-Ntzoufras excess diagonal p_d strictly from data
+    "draw_model_min_samples": 120, # Min prior out-of-sample matches before fitting draw layer
+    "draw_residual_shrink": 30.0,  # Empirical-Bayes shrinkage games for team draw propensity
+    "draw_ht_shrink": 20.0,        # Shrinkage games for team 0-0 half-time tempo rate
     "prior_xi": 0.0019,        # Exponential time decay for league scoring/1X2 baselines
     "elo_k": 20.0,             # Base Elo update step
     "elo_season_revert": 0.75, # Carryover fraction toward 1500 between seasons
@@ -2021,29 +2025,59 @@ def scoreline_matrix_to_outputs(
     lam_away: float,
     rho: float,
     max_goals: int = 10,
+    diagonal_inflation: float = 0.0,
 ) -> dict:
-    """Compute exact 1X2, O/U, BTTS, and top scorelines from bivariate DC distribution."""
+    """Compute exact 1X2, O/U, BTTS, and top scorelines from bivariate DC distribution.
+
+    When `diagonal_inflation > 0`, applies Karlis & Ntzoufras (2003) diagonal
+    inflation `p_d` across draw scorelines proportionally to the DC diagonal,
+    preserving the exact P(Home) / P(Away) ratio and total probability 1.0.
+    """
     lam_h = max(0.05, min(6.0, float(lam_home)))
     lam_a = max(0.05, min(6.0, float(lam_away)))
     # Enforce exact theoretical feasibility of tau >= 0 for low scores
     rho_lo = max(-0.30, -0.95 / max(lam_h, lam_a, 1.0))
     rho_hi = min(0.30, 0.95 / max(lam_h * lam_a, 1.0))
     rho_safe = max(rho_lo, min(rho_hi, float(rho)))
+    pd = max(0.0, min(0.15, float(diagonal_inflation)))
 
     ph = [poisson_pmf(i, lam_h) for i in range(max_goals + 1)]
     pa = [poisson_pmf(j, lam_a) for j in range(max_goals + 1)]
 
+    # First compute exact DC matrix total and diagonal total
+    raw_mat = []
+    total = 0.0
+    diag_total = 0.0
+    for hg in range(max_goals + 1):
+        row = []
+        for ag in range(max_goals + 1):
+            tau = _dc_tau(lam_h, lam_a, hg, ag, rho_safe)
+            prob = ph[hg] * pa[ag] * max(0.0, tau)
+            row.append(prob)
+            total += prob
+            if hg == ag:
+                diag_total += prob
+        raw_mat.append(row)
+
+    if total <= 0.0:
+        total = 1.0
+
     p_home = p_draw = p_away = 0.0
     p_o25 = p_o35 = p_o45 = p_btts = 0.0
-    total = 0.0
     all_scores: List[Tuple[float, int, int]] = []
     draw_scores: List[Tuple[float, int, int]] = []
 
     for hg in range(max_goals + 1):
         for ag in range(max_goals + 1):
-            tau = _dc_tau(lam_h, lam_a, hg, ag, rho_safe)
-            prob = ph[hg] * pa[ag] * max(0.0, tau)
-            total += prob
+            base_p = raw_mat[hg][ag] / total
+            if pd > 0.0 and diag_total > 1e-12:
+                if hg == ag:
+                    prob = (1.0 - pd) * base_p + pd * (raw_mat[hg][ag] / diag_total)
+                else:
+                    prob = (1.0 - pd) * base_p
+            else:
+                prob = base_p
+
             if hg > ag:
                 p_home += prob
             elif hg == ag:
@@ -2063,9 +2097,7 @@ def scoreline_matrix_to_outputs(
             if hg <= 5 and ag <= 5:
                 all_scores.append((prob, hg, ag))
 
-    if total <= 0.0:
-        total = 1.0
-    probs = normalize_probs((p_home / total, p_draw / total, p_away / total))
+    probs = normalize_probs((p_home, p_draw, p_away))
     all_scores.sort(reverse=True)
     draw_scores.sort(reverse=True)
 
@@ -2077,13 +2109,14 @@ def scoreline_matrix_to_outputs(
         "lambda_home": lam_h,
         "lambda_away": lam_a,
         "rho": rho_safe,
+        "diagonal_inflation": pd,
         "tail_mass_captured": min(1.0, total),
-        "p_o25": p_o25 / total,
-        "p_o35": p_o35 / total,
-        "p_o45": p_o45 / total,
-        "p_btts": p_btts / total,
-        "top_scores": [(f"{h}-{a}", round(p / total * 100.0, 1)) for p, h, a in all_scores[:5]],
-        "draw_scorelines": [(f"{h}-{a}", round(p / total * 100.0, 1)) for p, h, a in draw_scores[:3]],
+        "p_o25": p_o25,
+        "p_o35": p_o35,
+        "p_o45": p_o45,
+        "p_btts": p_btts,
+        "top_scores": [(f"{h}-{a}", round(p * 100.0, 1)) for p, h, a in all_scores[:5]],
+        "draw_scorelines": [(f"{h}-{a}", round(p * 100.0, 1)) for p, h, a in draw_scores[:3]],
     }
 
 
@@ -2110,12 +2143,14 @@ class DixonColesMLE:
     max_goals: int = DEFAULT_MODEL_CONFIG["dc_max_goals"]
     promoted_prior: float = DEFAULT_MODEL_CONFIG["dc_promoted_prior"]
     sot_blend: float = 0.0
+    use_diagonal_inflation: bool = DEFAULT_MODEL_CONFIG["dc_diagonal_inflation"]
 
     teams: List[str] = field(default_factory=list)
     team_idx: Dict[str, int] = field(default_factory=dict)
     mu: float = 0.14  # ~1.15 away goals default
     gamma: float = 0.22  # ~1.25x home/away goal ratio default
-    rho: float = -0.05
+    rho: float = 0.0
+    diagonal_inflation: float = 0.0
     alpha: List[float] = field(default_factory=list)
     beta: List[float] = field(default_factory=list)
     d_alpha: List[float] = field(default_factory=list)
@@ -2206,7 +2241,8 @@ class DixonColesMLE:
         mu0 = math.log(max(0.4, sum_wa / sum_w))
         ha_ratio = max(0.5, sum_wh / max(sum_wa, 1e-6))
         gamma0 = max(-0.5, min(1.0, math.log(ha_ratio)))
-        rho0 = -0.05
+        # Unbiased zero prior: lets each league's real historical low-score data decide rho!
+        rho0 = 0.0
 
         use_vs = bool(self.use_venue_splits)
         # Parameter layout:
@@ -2216,7 +2252,7 @@ class DixonColesMLE:
         if warm_start is not None and warm_start.fitted:
             x0[0] = max(-1.5, min(1.5, float(warm_start.mu)))
             x0[1] = max(-0.8, min(1.2, float(warm_start.gamma)))
-            x0[2] = max(-0.25, min(0.25, float(warm_start.rho)))
+            x0[2] = max(-0.30, min(0.30, float(warm_start.rho)))
             for i, tname in enumerate(team_set):
                 prev_i = warm_start.team_idx.get(tname)
                 if prev_i is not None:
@@ -2229,12 +2265,12 @@ class DixonColesMLE:
         bounds: List[Tuple[Optional[float], Optional[float]]] = [
             (-1.5, 1.5),   # mu
             (-0.8, 1.2),   # gamma (home advantage in log-goals)
-            (-0.25, 0.25), # rho (low-score dependence)
+            (-0.30, 0.30), # rho (low-score dependence, matches grid bounds)
         ] + [(-2.5, 2.5)] * (n_params - 3)
 
         l2_s = max(1e-4, float(self.l2_strength)) * 10.0  # scaled for sum-of-log-lik magnitude
         l2_d = max(1e-4, float(self.l2_venue_split)) * 10.0
-        l2_rho = 4.0  # gentle prior keeping rho well-behaved on small samples
+        l2_rho = 1.5  # gentle zero-centered prior so data dominates on full leagues
         l2_gamma = 0.2
 
         def obj_and_grad(params):
@@ -2543,6 +2579,66 @@ class DixonColesMLE:
         self.d_beta = d_beta
         self.n_matches = len(rows)
         self.fitted = True
+
+        # Optional Karlis-Ntzoufras (2003) diagonal inflation p_d in [0, 0.12]
+        # Estimated strictly by MLE on training matches; defaults cleanly to 0.0
+        # whenever the data shows NO excess draws beyond Dixon-Coles.
+        self.diagonal_inflation = 0.0
+        if self.use_diagonal_inflation and len(rows) >= 60:
+            draw_terms: List[Tuple[float, float, float]] = []
+            non_draw_w = 0.0
+            for m in range(len(h_ids)):
+                hi_m, ai_m = h_ids[m], a_ids[m]
+                hg_m, ag_m = hgs[m], ags[m]
+                w_m = weights[m]
+                if hg_m != ag_m:
+                    non_draw_w += w_m
+                    continue
+                ah_m = alpha[hi_m] + d_alpha[hi_m]
+                aa_m = alpha[ai_m] - d_alpha[ai_m]
+                bh_m = beta[hi_m] + d_beta[hi_m]
+                ba_m = beta[ai_m] - d_beta[ai_m]
+                lam_m = math.exp(max(-2.5, min(2.0, mu + gamma + ah_m - ba_m)))
+                eta_m = math.exp(max(-2.5, min(2.0, mu + aa_m - bh_m)))
+                rho_lo = max(-0.30, -0.95 / max(lam_m, eta_m, 1.0))
+                rho_hi = min(0.30, 0.95 / max(lam_m * eta_m, 1.0))
+                rs = max(rho_lo, min(rho_hi, rho))
+                # Compute P_DC(draw) using compact diagonal up to 6-6
+                p_diag = 0.0
+                for g_k in range(7):
+                    p_diag += poisson_pmf(g_k, lam_m) * poisson_pmf(g_k, eta_m) * max(0.0, _dc_tau(lam_m, eta_m, g_k, g_k, rs))
+                p_diag = max(1e-6, min(0.95, p_diag))
+                draw_terms.append((w_m, p_diag, 1.0))
+
+            if draw_terms:
+                def di_nll(pd_val: float) -> float:
+                    # Exact binary draw-vs-non-draw log-likelihood under diagonal inflation:
+                    # P_new(draw) = (1 - pd) * p_diag + pd; P_new(non-draw) = (1 - pd) * (1 - p_diag)
+                    total_l = -non_draw_w * math.log(max(1e-9, 1.0 - pd_val))
+                    for w_m, p_diag, _ in draw_terms:
+                        p_d_new = (1.0 - pd_val) * p_diag + pd_val
+                        total_l -= w_m * math.log(max(1e-9, p_d_new))
+                    # Gentle prior toward 0.0 so noise never inflates draws artificially
+                    return total_l + 60.0 * (pd_val * pd_val)
+
+                lo, hi = 0.0, 0.12
+                phi = (math.sqrt(5.0) - 1.0) / 2.0
+                c = hi - phi * (hi - lo)
+                d = lo + phi * (hi - lo)
+                fc, fd = di_nll(c), di_nll(d)
+                for _ in range(22):
+                    if fc < fd:
+                        hi, d, fd = d, c, fc
+                        c = hi - phi * (hi - lo)
+                        fc = di_nll(c)
+                    else:
+                        lo, c, fc = c, d, fd
+                        d = lo + phi * (hi - lo)
+                        fd = di_nll(d)
+                best_pd = 0.5 * (lo + hi)
+                # Keep 0.0 if improvement is negligible (< 0.25 log-lik points)
+                if di_nll(0.0) - di_nll(best_pd) > 0.25:
+                    self.diagonal_inflation = round(best_pd, 5)
         return self
 
     def team_strength_table(self) -> List[dict]:
@@ -2585,7 +2681,13 @@ class DixonColesMLE:
 
         lam_h = math.exp(max(-2.5, min(2.0, self.mu + self.gamma + ah - ba)))
         lam_a = math.exp(max(-2.5, min(2.0, self.mu + aa - bh)))
-        out = scoreline_matrix_to_outputs(lam_h, lam_a, self.rho, max_goals=self.max_goals)
+        out = scoreline_matrix_to_outputs(
+            lam_h,
+            lam_a,
+            self.rho,
+            max_goals=self.max_goals,
+            diagonal_inflation=self.diagonal_inflation,
+        )
         out["model_name"] = "Dixon-Coles MLE (venue splits)" if self.use_venue_splits else "Dixon-Coles MLE (shared)"
         out["home_advantage_log_goals"] = round(self.gamma, 4)
         out["home_goal_ratio"] = round(math.exp(self.gamma), 3)
@@ -2689,6 +2791,263 @@ def predict_ensemble_1x2(
         "weights": {"dc": norm_w[0], "elo": norm_w[1], "prior": norm_w[2]},
         "mode": mode,
     }
+
+
+def _solve_linear_system(A: List[List[float]], b: List[float]) -> Optional[List[float]]:
+    """Small dense Gaussian elimination with partial pivoting (pure Python)."""
+    n = len(b)
+    aug = [list(A[i]) + [b[i]] for i in range(n)]
+    for col in range(n):
+        piv = max(range(col, n), key=lambda r: abs(aug[r][col]))
+        if abs(aug[piv][col]) < 1e-12:
+            return None
+        aug[col], aug[piv] = aug[piv], aug[col]
+        pv = aug[col][col]
+        for j in range(col, n + 1):
+            aug[col][j] /= pv
+        for r in range(n):
+            if r == col:
+                continue
+            fac = aug[r][col]
+            for j in range(col, n + 1):
+                aug[r][j] -= fac * aug[col][j]
+    return [aug[i][n] for i in range(n)]
+
+
+class DrawPropensityModel:
+    """Strictly unbiased, data-driven draw-probability refinement layer.
+
+    Uses ONLY zero-centered signals derived from strictly prior matches:
+      x[0] = 1.0                               (intercept, prior = 0.0)
+      x[1] = logit(base_draw_prob)             (slope, prior = 1.0 -> identity!)
+      x[2] = home_res + away_res               (shrunk actual - expected draw residuals)
+      x[3] = (lam_h + lam_a) - lg_total_xg     (centered match tempo)
+      x[4] = |lam_h - lam_a| - lg_abs_diff_xg  (centered strength gap)
+      x[5] = home_ht00_dev + away_ht00_dev     (shrunk 0-0 half-time tempo deviation)
+
+    When historical data exhibits no extra signal beyond the base model,
+    L2 regularization pulls weights directly to [0, 1, 0, 0, 0, 0] — exact
+    identity with ZERO artificial draw boost or bias.
+
+    When applied to 1X2 probabilities, P(Home) and P(Away) are rescaled
+    proportionally so P(Home) / P(Away) is strictly preserved and sum == 1.0.
+    """
+
+    def __init__(
+        self,
+        residual_shrink: float = DEFAULT_MODEL_CONFIG["draw_residual_shrink"],
+        ht_shrink: float = DEFAULT_MODEL_CONFIG["draw_ht_shrink"],
+        min_samples: int = DEFAULT_MODEL_CONFIG["draw_model_min_samples"],
+        ridge_intercept: float = 0.05,
+        ridge_slope: float = 0.08,
+        ridge_features: float = 0.25,
+    ):
+        self.residual_shrink = max(5.0, float(residual_shrink))
+        self.ht_shrink = max(5.0, float(ht_shrink))
+        self.min_samples = max(40, int(min_samples))
+        self.ridge_intercept = float(ridge_intercept)
+        self.ridge_slope = float(ridge_slope)
+        self.ridge_features = float(ridge_features)
+
+        # Online per-team zero-mean trackers
+        self.res_sum: Dict[str, float] = {}
+        self.res_n: Dict[str, float] = {}
+        self.ht00_sum: Dict[str, float] = {}
+        self.ht_n: Dict[str, float] = {}
+        self.lg_ht00_sum: float = 0.0
+        self.lg_ht_n: float = 0.0
+        self.lg_tot_xg_sum: float = 0.0
+        self.lg_diff_xg_sum: float = 0.0
+        self.lg_xg_n: float = 0.0
+
+        # Chronological training snapshots (features, actual_is_draw)
+        self.history: List[Tuple[List[float], int]] = []
+        self._since_fit: int = 0
+        self.weights: List[float] = [0.0, 1.0, 0.0, 0.0, 0.0, 0.0]
+        self.fitted: bool = False
+
+    def team_draw_residual(self, team: str) -> float:
+        k = norm_name(team)
+        n = self.res_n.get(k, 0.0)
+        if n <= 0.0:
+            return 0.0
+        return self.res_sum.get(k, 0.0) / (n + self.residual_shrink)
+
+    def team_ht00_deviation(self, team: str) -> float:
+        if self.lg_ht_n < 10.0:
+            return 0.0
+        lg_rate = self.lg_ht00_sum / self.lg_ht_n
+        k = norm_name(team)
+        n = self.ht_n.get(k, 0.0)
+        if n <= 0.0:
+            return 0.0
+        shrunk = (self.ht00_sum.get(k, 0.0) + self.ht_shrink * lg_rate) / (n + self.ht_shrink)
+        return shrunk - lg_rate
+
+    def build_features(
+        self,
+        home_team: str,
+        away_team: str,
+        base_draw_prob: float,
+        lam_home: float,
+        lam_away: float,
+    ) -> List[float]:
+        lg_tot = (self.lg_tot_xg_sum / self.lg_xg_n) if self.lg_xg_n > 0.0 else 2.50
+        lg_diff = (self.lg_diff_xg_sum / self.lg_xg_n) if self.lg_xg_n > 0.0 else 0.45
+        p_d = max(1e-4, min(1.0 - 1e-4, float(base_draw_prob)))
+        f_res = self.team_draw_residual(home_team) + self.team_draw_residual(away_team)
+        f_tot = max(-2.0, min(2.0, (float(lam_home) + float(lam_away)) - lg_tot))
+        f_diff = max(-2.0, min(2.0, abs(float(lam_home) - float(lam_away)) - lg_diff))
+        f_ht00 = self.team_ht00_deviation(home_team) + self.team_ht00_deviation(away_team)
+        return [1.0, logit(p_d), f_res, f_tot, f_diff, f_ht00]
+
+    def predict_draw_prob(
+        self,
+        home_team: str,
+        away_team: str,
+        base_draw_prob: float,
+        lam_home: float,
+        lam_away: float,
+    ) -> float:
+        p_base = max(1e-4, min(1.0 - 1e-4, float(base_draw_prob)))
+        if not self.fitted:
+            return p_base
+        feats = self.build_features(home_team, away_team, p_base, lam_home, lam_away)
+        z = sum(w * x for w, x in zip(self.weights, feats))
+        return max(0.02, min(0.60, sigmoid(z)))
+
+    def apply_to_1x2(
+        self,
+        base_probs: Sequence[float],
+        home_team: str,
+        away_team: str,
+        lam_home: float,
+        lam_away: float,
+    ) -> Tuple[float, float, float]:
+        """Update P(Draw) while strictly preserving P(Home) / P(Away) odds ratio."""
+        p = normalize_probs(base_probs, eps=1e-6)
+        if not self.fitted:
+            return p
+        new_dx = self.predict_draw_prob(home_team, away_team, p[1], lam_home, lam_away)
+        non_draw_old = p[0] + p[2]
+        if non_draw_old <= 1e-9:
+            return normalize_probs((0.5 * (1.0 - new_dx), new_dx, 0.5 * (1.0 - new_dx)))
+        scale = (1.0 - new_dx) / non_draw_old
+        return normalize_probs((p[0] * scale, new_dx, p[2] * scale))
+
+    def record_and_update(
+        self,
+        home_team: str,
+        away_team: str,
+        hg: int,
+        ag: int,
+        base_draw_prob: float,
+        lam_home: float,
+        lam_away: float,
+        ht_str: Optional[str] = None,
+    ) -> None:
+        is_draw = 1 if hg == ag else 0
+        # Build snapshot from strictly PRE-MATCH team trackers
+        feats = self.build_features(home_team, away_team, base_draw_prob, lam_home, lam_away)
+        self.history.append((feats, is_draw))
+        self._since_fit += 1
+
+        # Update team excess draw residuals (actual - expected)
+        p_d = max(1e-4, min(1.0 - 1e-4, float(base_draw_prob)))
+        resid = float(is_draw) - p_d
+        for tm in (home_team, away_team):
+            k = norm_name(tm)
+            self.res_sum[k] = self.res_sum.get(k, 0.0) + resid
+            self.res_n[k] = self.res_n.get(k, 0.0) + 1.0
+
+        # Update league tempo expectations
+        self.lg_tot_xg_sum += float(lam_home) + float(lam_away)
+        self.lg_diff_xg_sum += abs(float(lam_home) - float(lam_away))
+        self.lg_xg_n += 1.0
+
+        # Update 0-0 half-time tempo rates when HT score exists
+        if ht_str and "-" in str(ht_str):
+            try:
+                hh, ha = map(int, str(ht_str).strip().split("-", 1))
+                is_00 = 1.0 if (hh == 0 and ha == 0) else 0.0
+                self.lg_ht00_sum += is_00
+                self.lg_ht_n += 1.0
+                for tm in (home_team, away_team):
+                    k = norm_name(tm)
+                    self.ht00_sum[k] = self.ht00_sum.get(k, 0.0) + is_00
+                    self.ht_n[k] = self.ht_n.get(k, 0.0) + 1.0
+            except (TypeError, ValueError):
+                pass
+
+    def maybe_fit(self, refit_every: int = 30, force: bool = False) -> None:
+        if len(self.history) < self.min_samples:
+            return
+        if not force and self._since_fit < refit_every:
+            return
+        self._since_fit = 0
+        # Cap window to recent 1500 matches for modern-era draw calibration
+        data = self.history[-1500:]
+        n = float(len(data))
+        d = 6
+        prior = [0.0, 1.0, 0.0, 0.0, 0.0, 0.0]
+        ridges = [self.ridge_intercept, self.ridge_slope] + [self.ridge_features] * (d - 2)
+        w = list(self.weights)
+
+        for _ in range(25):
+            g = [0.0] * d
+            H = [[0.0] * d for _ in range(d)]
+            for x, y in data:
+                q = sigmoid(sum(w[j] * x[j] for j in range(d)))
+                err = q - float(y)
+                wt = max(1e-6, q * (1.0 - q))
+                for j in range(d):
+                    g[j] += err * x[j]
+                    xj_wt = wt * x[j]
+                    for c in range(j, d):
+                        val = xj_wt * x[c]
+                        H[j][c] += val
+                        if c != j:
+                            H[c][j] += val
+            for j in range(d):
+                g[j] = g[j] / n + 2.0 * ridges[j] * (w[j] - prior[j])
+                for c in range(d):
+                    H[j][c] /= n
+                H[j][j] += 2.0 * ridges[j]
+            step = _solve_linear_system(H, g)
+            if step is None:
+                break
+            max_move = 0.0
+            for j in range(d):
+                s_c = max(-0.25, min(0.25, step[j]))
+                w[j] -= s_c
+                max_move = max(max_move, abs(s_c))
+            # Safe bounds preventing extreme extrapolation
+            w[0] = max(-0.8, min(0.8, w[0]))
+            w[1] = max(0.3, min(2.0, w[1]))
+            for j in range(2, d):
+                w[j] = max(-2.5, min(2.5, w[j]))
+            if max_move < 1e-5:
+                break
+        self.weights = w
+        self.fitted = True
+
+    def diagnostics(self, home_team: str, away_team: str) -> dict:
+        return {
+            "fitted": self.fitted,
+            "n_samples": len(self.history),
+            "home_draw_residual_pp": round(self.team_draw_residual(home_team) * 100.0, 2),
+            "away_draw_residual_pp": round(self.team_draw_residual(away_team) * 100.0, 2),
+            "home_ht00_dev_pp": round(self.team_ht00_deviation(home_team) * 100.0, 2),
+            "away_ht00_dev_pp": round(self.team_ht00_deviation(away_team) * 100.0, 2),
+            "weights": {
+                "intercept": round(self.weights[0], 4),
+                "logit_base_draw_slope": round(self.weights[1], 4),
+                "draw_residual_coef": round(self.weights[2], 4),
+                "tempo_xg_coef": round(self.weights[3], 4),
+                "mismatch_xg_coef": round(self.weights[4], 4),
+                "ht00_coef": round(self.weights[5], 4),
+            },
+        }
 
 
 
@@ -3243,6 +3602,22 @@ def _fit_weighted_calibrator(
     return fit_calibrator(examples, method=method, min_samples=min_samples, sample_weights=weights)
 
 
+def compute_draw_brier(records: Sequence[Tuple[Tuple[float, float, float], int]]) -> float:
+    if not records:
+        return 0.0
+    return sum((p[1] - (1.0 if y == 1 else 0.0)) ** 2 for p, y in records) / len(records)
+
+
+def compute_draw_log_loss(records: Sequence[Tuple[Tuple[float, float, float], int]], eps: float = 1e-12) -> float:
+    if not records:
+        return 0.0
+    total = 0.0
+    for p, y in records:
+        pd = max(eps, min(1.0 - eps, p[1]))
+        total -= math.log(pd) if y == 1 else math.log(1.0 - pd)
+    return total / len(records)
+
+
 def compute_rps(records: Sequence[Tuple[Tuple[float, float, float], int]]) -> float:
     """Ranked Probability Score for ordinal 1X2 (Home > Draw > Away). Lower is better."""
     if not records:
@@ -3516,6 +3891,8 @@ def summarize_predictions(
         "macro_f1": sum(f1_vals) / 3.0,
         "brier": brier,
         "log_loss": log_loss,
+        "draw_brier": compute_draw_brier(pairs),
+        "draw_log_loss": compute_draw_log_loss(pairs),
         "rps": rps,
         "ece": ece,
         "bias": bias,
@@ -3832,6 +4209,7 @@ DEFAULT_ABLATION_MODELS = [
     ("M6_ensemble_bias_cal", "Ensemble + Bias & Temperature Softmax"),
     ("M7_ensemble_ovr_platt", "Ensemble + R8 OvR Platt (A/B test)"),
     ("M8_dc_sot", "Dixon-Coles MLE + Shots-on-Target blend"),
+    ("M9_dc_draw_data", "Ensemble + Data-driven Draw layer (DI-DC + residuals + HT 0-0)"),
 ]
 
 
@@ -3875,17 +4253,19 @@ def run_ablation_suite(
     # Pre-group by calendar day for clean progress reporting & batching
     total_matches = len(valid)
     need_r8 = bool(requested_ids & {"M0_baseline_r8_raw", "M0_baseline_r8"})
-    need_elo = bool(requested_ids & {"M1_davidson_elo", "M4_ensemble_raw", "M5_ensemble_temp_cal", "M6_ensemble_bias_cal", "M7_ensemble_ovr_platt"})
+    need_elo = bool(requested_ids & {"M1_davidson_elo", "M4_ensemble_raw", "M5_ensemble_temp_cal", "M6_ensemble_bias_cal", "M7_ensemble_ovr_platt", "M9_dc_draw_data"})
     need_dc_shared = "M2_dc_mle_shared" in requested_ids
-    need_dc_venue = bool(requested_ids & {"M3_dc_mle_venue", "M4_ensemble_raw", "M5_ensemble_temp_cal", "M6_ensemble_bias_cal", "M7_ensemble_ovr_platt"})
+    need_dc_venue = bool(requested_ids & {"M3_dc_mle_venue", "M4_ensemble_raw", "M5_ensemble_temp_cal", "M6_ensemble_bias_cal", "M7_ensemble_ovr_platt", "M9_dc_draw_data"})
     has_sot_data = any(r.get("hst") is not None and r.get("ast") is not None for _, r, _, _ in valid)
     need_dc_sot = ("M8_dc_sot" in requested_ids) and has_sot_data
-    need_ens = bool(requested_ids & {"M4_ensemble_raw", "M5_ensemble_temp_cal", "M6_ensemble_bias_cal", "M7_ensemble_ovr_platt"})
+    need_ens = bool(requested_ids & {"M4_ensemble_raw", "M5_ensemble_temp_cal", "M6_ensemble_bias_cal", "M7_ensemble_ovr_platt", "M9_dc_draw_data"})
+    need_draw_layer = "M9_dc_draw_data" in requested_ids
 
     played: Dict[str, List[dict]] = {}
     meetings: Dict[Tuple[str, frozenset], List[dict]] = {}
     outcome_counts: Dict[str, List[float]] = {}
     elo_trackers: Dict[str, CrossSeasonElo] = {}
+    draw_models: Dict[str, DrawPropensityModel] = {}
     dc_shared_models: Dict[str, DixonColesMLE] = {}
     dc_shared_last_fit: Dict[str, object] = {}
     dc_venue_models: Dict[str, DixonColesMLE] = {}
@@ -3914,6 +4294,7 @@ def run_ablation_suite(
         "M6_ensemble_bias_cal": "bias_temperature",
         "M7_ensemble_ovr_platt": "ovr_platt",
         "M8_dc_sot": "none",
+        "M9_dc_draw_data": "none",
     }
 
     idx = 0
@@ -3929,6 +4310,7 @@ def run_ablation_suite(
         day_priors: Dict[str, dict] = {}
         day_r8_priors: Dict[str, dict] = {}
         pending_cal: List[Tuple[str, str, Tuple[float, float, float], int]] = []
+        pending_draw: List[Tuple[str, str, str, int, int, float, float, float, Optional[str]]] = []
 
         # 1. PREDICT ALL MATCHES ON `day` FOR ALL REQUESTED MODELS
         for _, row, hg, ag in batch:
@@ -4055,6 +4437,32 @@ def run_ablation_suite(
                     eps=1e-6,
                 )
 
+            m9_p = None
+            if need_draw_layer and ens_raw is not None and dc_venue_res is not None:
+                dm = draw_models.setdefault(
+                    league,
+                    DrawPropensityModel(
+                        residual_shrink=cfg.get("draw_residual_shrink", 30.0),
+                        ht_shrink=cfg.get("draw_ht_shrink", 20.0),
+                        min_samples=cfg.get("draw_model_min_samples", 120),
+                    ),
+                )
+                m9_p = normalize_probs(
+                    dm.apply_to_1x2(
+                        ens_raw,
+                        home_team=home,
+                        away_team=away,
+                        lam_home=dc_venue_res["lambda_home"],
+                        lam_away=dc_venue_res["lambda_away"],
+                    ),
+                    eps=1e-6,
+                )
+                pending_draw.append((
+                    league, home, away, hg, ag,
+                    ens_raw[1], dc_venue_res["lambda_home"], dc_venue_res["lambda_away"],
+                    row.get("ht"),
+                ))
+
             raw_lookup = {
                 "M0_baseline_r8_raw": r8_raw,
                 "M0_baseline_r8": r8_raw,
@@ -4066,6 +4474,7 @@ def run_ablation_suite(
                 "M6_ensemble_bias_cal": ens_raw,
                 "M7_ensemble_ovr_platt": ens_raw,
                 "M8_dc_sot": normalize_probs(dc_sot_res["probs"], eps=1e-6) if dc_sot_res else None,
+                "M9_dc_draw_data": m9_p,
             }
 
             for mid, _ in model_list:
@@ -4133,6 +4542,13 @@ def run_ablation_suite(
         for mid, league, raw_p, actual in pending_cal:
             cal_history[mid].setdefault(league, []).append((day, raw_p, actual))
 
+        touched_draw_leagues = set()
+        for lg_d, hm_d, aw_d, hg_d, ag_d, pd_base, lh_d, la_d, ht_d in pending_draw:
+            draw_models[lg_d].record_and_update(hm_d, aw_d, hg_d, ag_d, pd_base, lh_d, la_d, ht_str=ht_d)
+            touched_draw_leagues.add(lg_d)
+        for lg_d in touched_draw_leagues:
+            draw_models[lg_d].maybe_fit(refit_every=30)
+
         if progress_callback is not None:
             pct = int(idx * 100 / max(1, total_matches))
             if pct >= last_reported + 2 or idx >= total_matches:
@@ -4161,6 +4577,8 @@ def run_ablation_suite(
             "Macro F1 %": round(bt["macro_f1"], 2),
             "Brier": round(bt["brier"], 5),
             "Log Loss": round(bt["log_loss"], 5),
+            "Draw Brier": round(bt["draw_brier"], 5),
+            "Draw LL": round(bt["draw_log_loss"], 5),
             "RPS": round(bt["rps"], 5),
             "ECE": round(bt["ece"], 5),
             "Home Bias (pp)": b["home_prob_bias_pp"],
@@ -4190,6 +4608,8 @@ def run_ablation_suite(
                 "Macro F1 %": round(mkt_bt["macro_f1"], 2),
                 "Brier": round(mkt_bt["brier"], 5),
                 "Log Loss": round(mkt_bt["log_loss"], 5),
+                "Draw Brier": round(mkt_bt["draw_brier"], 5),
+                "Draw LL": round(mkt_bt["draw_log_loss"], 5),
                 "RPS": round(mkt_bt["rps"], 5),
                 "ECE": round(mkt_bt["ece"], 5),
                 "Home Bias (pp)": mb["home_prob_bias_pp"],
@@ -4783,6 +5203,7 @@ dc_mle = DixonColesMLE(
     use_venue_splits=use_venue_splits,
     max_goals=DEFAULT_MODEL_CONFIG["dc_max_goals"],
     promoted_prior=DEFAULT_MODEL_CONFIG["dc_promoted_prior"],
+    use_diagonal_inflation=DEFAULT_MODEL_CONFIG["dc_diagonal_inflation"],
 ).fit(dated_prior_rows, as_of_date=selected_date)
 
 if dc_mle.fitted:
@@ -4979,6 +5400,7 @@ with st.container(border=True):
         st.caption(
             f"**Dixon–Coles scoreline model:** xG **{dc_res['lambda_home']:.2f} – {dc_res['lambda_away']:.2f}** · "
             f"ρ = `{dc_res['rho']:+.3f}` · "
+            f"diag. inflation `p_d` = `{dc_res.get('diagonal_inflation', 0.0):.3f}` · "
             f"Model O2.5: **{dc_res['p_o25']*100:.1f}%** · BTTS: **{dc_res['p_btts']*100:.1f}%** · "
             f"Top scores: {', '.join(f'{s} ({p}%)' for s, p in dc_res['top_scores'][:4])} · "
             f"Draw scores: {', '.join(f'{s} ({p}%)' for s, p in dc_res['draw_scorelines'])}"
