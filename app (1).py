@@ -164,8 +164,8 @@ DEFAULT_MODEL_CONFIG = {
     "elo_promoted_rating": 1440.0, # Starting Elo for newly promoted clubs entering in Season 2+
     "elo_default_ha": 55.0,    # Initial prior only; updated per league from history
     "elo_default_nu": 0.35,    # Davidson draw prior; updated per league from history
-    "ensemble_dc_weight": 0.25,    # Rebalanced toward Elo champion after real ablation
-    "ensemble_elo_weight": 0.70,   # Cross-season Davidson Elo (best single model: 1.06384 LL)
+    "ensemble_dc_weight": 0.60,    # Balanced DC-SoT + Elo across both high-parity & top-heavy leagues
+    "ensemble_elo_weight": 0.35,   # Cross-season Davidson Elo (strong in high-turnover leagues)
     "ensemble_prior_weight": 0.05,
     "ensemble_mode": "log_pool",  # "log_pool" or "linear_pool"
     "calibration_method": "bias_temperature",  # none | temperature | bias_temperature | ovr_platt
@@ -4129,7 +4129,12 @@ def walk_forward_backtest(
                             use_venue_splits=use_venue_splits,
                             max_goals=cfg["dc_max_goals"],
                             promoted_prior=cfg.get("dc_promoted_prior", -0.10),
-                            sot_blend=cfg.get("dc_sot_blend", 0.35) if model_id == "M8_dc_sot" else 0.0,
+                            sot_blend=(
+                                0.0
+                                if model_id in ("M2_dc_mle_shared", "M3_dc_mle_venue")
+                                else float(cfg.get("dc_sot_blend", 0.0))
+                            ),
+                            use_diagonal_inflation=cfg.get("dc_diagonal_inflation", True),
                         ).fit(prior_rows, as_of_date=day, warm_start=dc_models.get(league))
                         dc_models[league] = dc
                         dc_last_fit_date[league] = day
@@ -5035,13 +5040,22 @@ def _cached_calibration_snapshot(
     prior_weight: float,
     ensemble_mode: str,
     dc_xi: float,
+    sot_blend: float,
     use_venue_splits: bool,
 ):
     """Fit prequential calibration strictly on rows strictly before selected_date."""
-    # Rebuild minimal row dicts from compact immutable key
     rows = [
-        {"date": d, "season": s, "league": league_name, "home": h, "away": a, "ft": ft}
-        for d, s, h, a, ft in rows_key
+        {
+            "date": d,
+            "season": s,
+            "league": league_name,
+            "home": h,
+            "away": a,
+            "ft": ft,
+            "hst": hst,
+            "ast": ast,
+        }
+        for d, s, h, a, ft, hst, ast in rows_key
     ]
     cfg = dict(DEFAULT_MODEL_CONFIG)
     cfg.update({
@@ -5050,13 +5064,14 @@ def _cached_calibration_snapshot(
         "ensemble_prior_weight": prior_weight,
         "ensemble_mode": ensemble_mode,
         "dc_xi": dc_xi,
+        "dc_sot_blend": sot_blend,
         "dc_use_venue_splits": use_venue_splits,
     })
     return walk_forward_backtest(
         rows,
         model_id=model_id,
         min_train=80,
-        dc_refit_days=14,
+        dc_refit_days=28,
         calibration_min_samples=120,
         calibration_refit_every=25,
         config=cfg,
@@ -5065,7 +5080,15 @@ def _cached_calibration_snapshot(
 
 def _rows_to_cache_key(rows: list) -> tuple:
     return tuple(
-        (str(r.get("date", "")), str(r.get("season", "")), str(r.get("home", "")), str(r.get("away", "")), str(r.get("ft", "")))
+        (
+            str(r.get("date", "")),
+            str(r.get("season", "")),
+            str(r.get("home", "")),
+            str(r.get("away", "")),
+            str(r.get("ft", "")),
+            r.get("hst"),
+            r.get("ast"),
+        )
         for r in rows
     )
 
@@ -5111,6 +5134,14 @@ with st.sidebar:
     )
     ensemble_mode = st.selectbox("Pooling Method", ["log_pool", "linear_pool"], index=0)
     dc_xi = st.slider("Time-decay rate (ξ per day)", 0.0, 0.006, float(DEFAULT_MODEL_CONFIG["dc_xi"]), 0.0005, help="0.0019 ≈ 365-day half-life; 0.0038 ≈ 180-day half-life.")
+    sot_blend = st.slider(
+        "Shots-on-Target xG blend (M8_dc_sot)",
+        0.0,
+        0.65,
+        float(DEFAULT_MODEL_CONFIG["dc_sot_blend"]),
+        0.05,
+        help="Uses HST/AST when present in Football-Data CSVs (gracefully 0.0 when absent). M8_dc_sot won Scottish Premiership at 0.95815 LL.",
+    )
     dc_w = st.slider("Dixon–Coles MLE weight", 0.0, 1.0, float(DEFAULT_MODEL_CONFIG["ensemble_dc_weight"]), 0.05)
     elo_w = st.slider("Cross-season Davidson Elo weight", 0.0, 1.0, float(DEFAULT_MODEL_CONFIG["ensemble_elo_weight"]), 0.05)
     prior_w = st.slider("League outcome prior weight", 0.0, 0.30, float(DEFAULT_MODEL_CONFIG["ensemble_prior_weight"]), 0.01)
@@ -5265,6 +5296,7 @@ dc_mle = DixonColesMLE(
     use_venue_splits=use_venue_splits,
     max_goals=DEFAULT_MODEL_CONFIG["dc_max_goals"],
     promoted_prior=DEFAULT_MODEL_CONFIG["dc_promoted_prior"],
+    sot_blend=sot_blend,
     use_diagonal_inflation=DEFAULT_MODEL_CONFIG["dc_diagonal_inflation"],
 ).fit(dated_prior_rows, as_of_date=selected_date)
 
@@ -5310,6 +5342,7 @@ if apply_live_cal and calibration_choice != "none" and len(dated_prior_rows) >= 
             prior_w,
             ensemble_mode,
             dc_xi,
+            sot_blend,
             use_venue_splits,
         )
     if cal_bt:
@@ -5450,7 +5483,6 @@ with st.container(border=True):
             else "🟡 RAW PROBABILITIES (calibration off — enable in sidebar to match M5/M6 backtest)"
         )
         st.caption(cal_badge)
-        raw_r1, raw_rx, raw_r2 = fair_round_100(*(x * 100.0 for x in raw_probs))
         pc1, pc2, pc3 = st.columns(3)
         lg_p = league_priors["outcome_probs"]
         d1_pp = (ctx_result["probs"][0] - lg_p[0]) * 100.0
@@ -5482,6 +5514,7 @@ with st.container(border=True):
             )
             st.caption(
                 f"League history: **{len(dated_prior_rows)}** prior matches · "
+                f"SoT used: **{dc_mle.sot_matches_used}** (`blend={sot_blend:.2f}`) · "
                 f"Home goal ratio `exp(γ)` = **{math.exp(dc_mle.gamma):.3f}** · "
                 f"Elo fitted HA = **{elo_tracker.ha:.1f} pts**, Davidson ν = **{elo_tracker.nu:.3f}** · "
                 f"Solver: `{dc_mle.solver_used}`"
@@ -5579,6 +5612,7 @@ with tab_diag:
                         "ensemble_prior_weight": prior_w,
                         "ensemble_mode": ensemble_mode,
                         "dc_xi": dc_xi,
+                        "dc_sot_blend": sot_blend,
                         "dc_use_venue_splits": use_venue_splits,
                     },
                 )
@@ -5633,12 +5667,25 @@ with tab_diag:
                     st.dataframe(bt["leagues"], use_container_width=True, hide_index=True)
 
         elif run_ablation:
-            ab_key = (bt_scope, selected_league if bt_scope == "Selected league" else "ALL", len(bt_pool), int(min_train), int(dc_refit_days))
+            ab_key = (
+                bt_scope,
+                selected_league if bt_scope == "Selected league" else "ALL",
+                len(bt_pool),
+                int(min_train),
+                int(dc_refit_days),
+                round(float(dc_xi), 5),
+                round(float(sot_blend), 3),
+                round(float(dc_w), 3),
+                round(float(elo_w), 3),
+                round(float(prior_w), 3),
+                ensemble_mode,
+                bool(use_venue_splits),
+            )
             cached_ab = st.session_state.get("_last_ablation_cache")
             if cached_ab and cached_ab[0] == ab_key:
                 ab = cached_ab[1]
             else:
-                prog_bar = st.progress(0.0, text="Starting single-pass walk-forward ablation (M0..M7)...")
+                prog_bar = st.progress(0.0, text="Starting single-pass walk-forward ablation (M0..M10)...")
                 def _on_prog(frac: float, msg: str):
                     prog_bar.progress(max(0.0, min(1.0, float(frac))), text=msg)
                 ab = run_ablation_suite(
@@ -5646,6 +5693,15 @@ with tab_diag:
                     min_train=int(min_train),
                     dc_refit_days=int(dc_refit_days),
                     progress_callback=_on_prog,
+                    config={
+                        "ensemble_dc_weight": dc_w,
+                        "ensemble_elo_weight": elo_w,
+                        "ensemble_prior_weight": prior_w,
+                        "ensemble_mode": ensemble_mode,
+                        "dc_xi": dc_xi,
+                        "dc_sot_blend": sot_blend,
+                        "dc_use_venue_splits": use_venue_splits,
+                    },
                 )
                 prog_bar.empty()
                 st.session_state["_last_ablation_cache"] = (ab_key, ab)
