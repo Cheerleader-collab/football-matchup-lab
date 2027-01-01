@@ -1,10 +1,12 @@
 import csv
 import io
 import json
+import logging
 import math
 import os
 import re
 import random
+import unicodedata
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, datetime, timedelta, timezone
@@ -15,9 +17,14 @@ import streamlit as st
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import A4, landscape
 from reportlab.lib.styles import getSampleStyleSheet
+from reportlab.pdfbase import pdfmetrics
+from reportlab.pdfbase.pdfmetrics import registerFontFamily
+from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 
-APP_BUILD_ID = "MODEL-CAL-20270101-R7-H2H"
+logger = logging.getLogger("analysis_room")
+
+APP_BUILD_ID = "MODEL-CAL-20270101-R8"
 
 st.set_page_config(page_title="Analysis Room | Global Match Analytics", page_icon="⚽", layout="centered")
 
@@ -144,22 +151,25 @@ TEAM_ALIASES = {
 }
 
 
+def _clean_name(name: str) -> str:
+    low = name.lower()
+    for k, v in {"ø": "o", "ı": "i", "ß": "ss"}.items():
+        low = low.replace(k, v)
+    low = unicodedata.normalize("NFKD", low).encode("ascii", "ignore").decode()
+    low = re.sub(r"[-/&]", " ", low)
+    clean = re.sub(r"[^a-z0-9\s]", "", low)
+    clean = re.sub(r"\b(and|fc|cf|sc|ac|afc|fk|sk|sv|vfb|vfl|tsg|fsv|rc|rcd|cd|ud|sd|ca|ec|bk|if|ik|club)\b", "", clean)
+    return re.sub(r"\s+", " ", clean).strip()
+
+
+_CLEAN_ALIASES = {_clean_name(k): _clean_name(v) for k, v in TEAM_ALIASES.items()}
+
+
 def _norm_name(name: str) -> str:
     if not name:
         return ""
-    char_map = {
-        "ø": "o", "ö": "o", "ó": "o", "ò": "o", "ô": "o",
-        "å": "a", "ä": "a", "á": "a", "à": "a", "â": "a",
-        "ü": "u", "ú": "u", "ù": "u", "é": "e", "è": "e", "ê": "e",
-        "í": "i", "ì": "i", "ñ": "n", "ç": "c", "ş": "s", "ğ": "g", "ı": "i",
-    }
-    low = name.lower()
-    for k, v in char_map.items():
-        low = low.replace(k, v)
-    clean = re.sub(r"[^a-z0-9\s]", "", low).strip()
-    clean = re.sub(r"\b(fc|cf|sc|ac|afc|fk|sk|sv|vfb|vfl|tsg|fsv|rc|rcd|cd|ud|sd|ca|ec|bk|if|ik|club)\b", "", clean)
-    clean = re.sub(r"\s+", " ", clean).strip()
-    return TEAM_ALIASES.get(clean, clean)
+    clean = _clean_name(name)
+    return _CLEAN_ALIASES.get(clean, clean)
 
 
 def _teams_equal(a: str, b: str) -> bool:
@@ -176,6 +186,7 @@ def _ml_to_decimal(ml):
         decimal = 1.0 + (val / 100.0) if val > 0 else 1.0 + (100.0 / abs(val))
         return round(decimal, 2) if math.isfinite(decimal) and 1.01 <= decimal <= 100.0 else None
     except Exception:
+        logger.warning("Handled error in _ml_to_decimal", exc_info=True)
         return None
 
 
@@ -266,6 +277,7 @@ def check_primary_sources():
         payload = json.loads(txt)
         status["Sofascore"] = isinstance(payload, dict) and isinstance(payload.get("events"), list)
     except Exception:
+        logger.warning("Handled error in check_primary_sources", exc_info=True)
         status["Sofascore"] = False
     return status
 
@@ -299,6 +311,7 @@ def fetch_sofascore_events(date_iso: str):
                 "home_score": home_score, "away_score": away_score,
             }
     except Exception:
+        logger.warning("Handled error in fetch_sofascore_events", exc_info=True)
         pass
     return events_map
 
@@ -325,10 +338,14 @@ def _sofascore_odds_for_event(event_id):
                     name = str(choice.get("name", "")).strip().lower()
                     raw = choice.get("decimalValue") or choice.get("odds") or choice.get("fractionalValue")
                     try:
-                        value = float(raw)
+                        if isinstance(raw, str) and "/" in raw:
+                            num, den = raw.split("/", 1)
+                            value = round(1.0 + float(num) / float(den), 2)
+                        else:
+                            value = float(raw)
                         if value > 1.0:
                             vals[name] = value
-                    except (TypeError, ValueError):
+                    except (TypeError, ValueError, ZeroDivisionError):
                         continue
                 if any(k in market_name for k in ("full time", "1x2", "match winner", "winner")):
                     one = vals.get("1") or vals.get("home")
@@ -351,6 +368,7 @@ def _sofascore_odds_for_event(event_id):
                                         if "under" in cn: result["u25"] = v
                         return result
         except Exception:
+            logger.warning("Handled error in _sofascore_odds_for_event", exc_info=True)
             continue
     return None
 
@@ -369,16 +387,17 @@ def _sofa_event_matches_league(event, league_name):
     country_terms = country_aliases.get(country.lower(), (country_norm,))
     country_ok = any(term and (term in category or term in tournament) for term in country_terms)
 
-    comp_norm = re.sub(r"[^a-z0-9]+", " ", competition.lower()).strip()
-    stop_words = {"league", "division", "football", "the", "of", "cup", "men", "women"}
-    comp_terms = [word for word in comp_norm.split() if word not in stop_words and len(word) >= 3]
-    if comp_terms:
-        # Require every competition-specific token to be present in the tournament
-        # label. Do not let the generic word 'league' match a different division.
-        comp_ok = all(term in tournament for term in comp_terms)
-    else:
-        comp_ok = bool(comp_norm and comp_norm in tournament)
-    return country_ok and comp_ok
+    def tokens(text):
+        text = unicodedata.normalize("NFKD", str(text).lower()).encode("ascii", "ignore").decode()
+        text = text.replace("laliga", "la liga")
+        return set(re.findall(r"[a-z0-9]+", text))
+
+    stop_words = {"league", "division", "football", "the", "of", "cup", "men"}
+    wanted = tokens(competition) - stop_words
+    found = tokens(event.get("tournament", ""))
+    # Reject other divisions, women's and youth competitions.
+    extra = (found - wanted) & {"2", "b", "ii", "women", "u19", "u21", "u23", "youth", "reserve", "reserves"}
+    return country_ok and bool(wanted) and wanted <= found and not extra
 
 
 @st.cache_data(ttl=900)
@@ -393,6 +412,7 @@ def fetch_transfermarkt_fixtures():
         for h, a in pairs:
             tm_fixtures.add((_norm_name(h), _norm_name(a)))
     except Exception:
+        logger.warning("Handled error in fetch_transfermarkt_fixtures", exc_info=True)
         pass
     return tm_fixtures
 
@@ -431,6 +451,7 @@ def _mackolik_match_odds(match_id):
                     return {"ms1": prices[0], "ms0": prices[1], "ms2": prices[2],
                             "u25": None, "o25": None, "provider": "Mackolik archive"}
     except Exception:
+        logger.warning("Handled error in _mackolik_match_odds", exc_info=True)
         pass
     return None
 
@@ -464,8 +485,10 @@ def fetch_fallback_odds_sources(date_iso: str, fixture_pairs: tuple = ()):
                 if prices:
                     odds_map[(_norm_name(home), _norm_name(away))] = prices
             except Exception:
+                logger.warning("Handled error in fetch_fallback_odds_sources", exc_info=True)
                 continue
     except Exception:
+        logger.warning("Handled error in fetch_fallback_odds_sources", exc_info=True)
         pass
 
     # Oddstake publishes a single recommended-tip price (not a complete 1/X/2
@@ -505,6 +528,7 @@ def fetch_soccerstats_standings(ss_code: str):
                 except ValueError:
                     continue
     except Exception:
+        logger.warning("Handled error in fetch_soccerstats_standings", exc_info=True)
         pass
     return standings
 
@@ -562,6 +586,7 @@ def fetch_fixtures_for_league(league_name: str, date_yyyymmdd: str, date_iso: st
                 "home_score": home_score, "away_score": away_score,
             }
     except Exception:
+        logger.warning("Handled error in fetch_fixtures_for_league", exc_info=True)
         pass
 
     # SofaScore can supply fixtures even when ESPN has none for the selected date.
@@ -660,6 +685,7 @@ def fetch_all_teams_in_league(league_name: str):
                     if t_name:
                         teams.add(t_name)
     except Exception:
+        logger.warning("Handled error in fetch_all_teams_in_league", exc_info=True)
         pass
     return sorted(teams)
 
@@ -687,9 +713,9 @@ def _parse_fduk_csv(text: str, league_name: str, season_tag: str):
                 continue
 
             raw_prices = (
-                r.get("B365H") or r.get("AvgH") or r.get("MaxH"),
-                r.get("B365D") or r.get("AvgD") or r.get("MaxD"),
-                r.get("B365A") or r.get("AvgA") or r.get("MaxA"),
+                r.get("B365H") or r.get("AvgH") or r.get("MaxH") or r.get("B365CH") or r.get("AvgCH") or r.get("PSCH") or r.get("MaxCH"),
+                r.get("B365D") or r.get("AvgD") or r.get("MaxD") or r.get("B365CD") or r.get("AvgCD") or r.get("PSCD") or r.get("MaxCD"),
+                r.get("B365A") or r.get("AvgA") or r.get("MaxA") or r.get("B365CA") or r.get("AvgCA") or r.get("PSCA") or r.get("MaxCA"),
             )
             parsed_prices = []
             for raw_price in raw_prices:
@@ -744,6 +770,7 @@ def fetch_historical_odds_for_league(league_name: str):
                 try:
                     by_season[s] = _parse_fduk_csv(fut.result(), league_name, s)
                 except Exception:
+                    logger.warning("Handled error in fetch_historical_odds_for_league", exc_info=True)
                     by_season[s] = []
             for s in SEASONS:
                 rows.extend(by_season.get(s, []))
@@ -751,6 +778,7 @@ def fetch_historical_odds_for_league(league_name: str):
         try:
             rows.extend(_parse_fduk_csv(fetch_url_content(f"{FDUK_BASE}/new/{code}.csv", 4), league_name, "latest"))
         except Exception:
+            logger.warning("Handled error in fetch_historical_odds_for_league", exc_info=True)
             pass
     return rows
 
@@ -799,6 +827,7 @@ def fetch_h2h_archive_for_country(country: str):
         try:
             rows.extend(fetch_historical_odds_for_league(league_name))
         except Exception:
+            logger.warning("Handled error in fetch_h2h_archive_for_country", exc_info=True)
             continue
 
     # Fetch five older seasons in parallel for every coded division.
@@ -816,6 +845,7 @@ def fetch_h2h_archive_for_country(country: str):
                 try:
                     rows.extend(_parse_fduk_csv(future.result(), league_name, season))
                 except Exception:
+                    logger.warning("Handled error in fetch_h2h_archive_for_country", exc_info=True)
                     continue
     return _merge_h2h_history(rows)
 
@@ -830,6 +860,7 @@ def load_global_historical_pool():
             try:
                 pool.extend(fut.result())
             except Exception:
+                logger.warning("Handled error in load_global_historical_pool", exc_info=True)
                 continue
     return pool
 
@@ -854,6 +885,7 @@ def _footyferret_json(path: str):
             return {}
         return payload if isinstance(payload, dict) else {}
     except Exception:
+        logger.warning("Handled error in _footyferret_json", exc_info=True)
         return {}
 
 
@@ -1066,6 +1098,16 @@ def _lineup_comparison(predicted, confirmed):
 # ==========================================
 # 3. STANDINGS, H2H, POISSON xG & ODDS-INDEPENDENT 1X2 ENGINE
 # ==========================================
+def _current_season_matches(dated_rows, kind):
+    """Rows that feed the standings; shared by the live forecast and backtest."""
+    if not dated_rows:
+        return []
+    if kind == "euro":
+        season = dated_rows[-1].get("season", "")
+        return [r for r in dated_rows if r.get("season") == season]
+    return dated_rows[-306:]
+
+
 def build_standings_from_matches(season_matches):
     """Build standings and venue-neutral Elo from completed matches.
 
@@ -1711,176 +1753,61 @@ def walk_forward_full_model_backtest(matches, min_train=40):
         return None
     valid.sort(key=lambda item: item[0])
 
-    def new_stats():
-        return {"hp": 0, "ap": 0, "hgf": 0, "hga": 0, "agf": 0, "aga": 0,
-                "pts": 0, "p": 0, "hpts": 0, "apts": 0, "elo": 1500.0, "form": []}
-
-    history, h2h, scored = {}, {}, []
-    # Calibration samples contain only predictions that were made before their
-    # results became known. Same-day samples are added after that date's batch.
-    calibration_history = {}
-    calibration_models_running = {}
-    calibration_fit_sizes = {}
-    raw_scored = []
-    league_outcome_counts = {}
-    league_goal_totals = {}
-    league_match_counts = {}
+    scored, raw_scored = [], []
+    # Calibration samples contain only forecasts made before their results.
+    calibration_history, models, fit_sizes = {}, {}, {}
+    played, outcome_counts, totals = {}, {}, {}
     idx = 0
     while idx < len(valid):
         day = valid[idx][0]
         batch = []
         while idx < len(valid) and valid[idx][0] == day:
             batch.append(valid[idx]); idx += 1
-        day_predictions = []
-        day_raw_predictions = []
-        day_calibration_examples = []
+        day_tables, new_examples = {}, []
         for _, row, hg, ag in batch:
-            league, home, away = str(row.get("league", "Unknown league")), row["home"], row["away"]
-            hs = history.get((league, _norm_name(home)), new_stats())
-            aws = history.get((league, _norm_name(away)), new_stats())
-            hn, an = hs["hp"], aws["ap"]
-            # Estimate league scoring baselines from earlier matches only. A
-            # modest prior stabilizes the first few rounds without assuming
-            # that home scoring must exceed away scoring by a fixed amount.
-            gt = league_goal_totals.get(league, {"home": 0.0, "away": 0.0, "n": 0})
-            prior_n = 20.0
-            league_home_avg = (gt["home"] + 1.25 * prior_n) / (gt["n"] + prior_n)
-            league_away_avg = (gt["away"] + 1.25 * prior_n) / (gt["n"] + prior_n)
-            h_att0 = hs["hgf"] / hn if hn else league_home_avg
-            h_def0 = hs["hga"] / hn if hn else league_away_avg
-            a_att0 = aws["agf"] / an if an else league_away_avg
-            a_def0 = aws["aga"] / an if an else league_home_avg
-            hr, ar = hn/(hn+8.0), an/(an+8.0)
-            h_att = hr*h_att0+(1-hr)*league_home_avg
-            h_def = hr*h_def0+(1-hr)*league_away_avg
-            a_att = ar*a_att0+(1-ar)*league_away_avg
-            a_def = ar*a_def0+(1-ar)*league_home_avg
-            # Equal cold-start priors prevent the home side receiving an
-            # artificial points-per-game or venue-PpG head start.
-            h_ppg = hs["pts"]/hs["p"] if hs["p"] else 1.35
-            a_ppg = aws["pts"]/aws["p"] if aws["p"] else 1.35
-            h_home_ppg = hs["hpts"]/hn if hn else 1.35
-            a_away_ppg = aws["apts"]/an if an else 1.35
-            prior_counts = league_outcome_counts.get(league, [1.0, 1.0, 1.0])
-            outcome_total = sum(prior_counts)
-            league_home_ppg = (3.0 * prior_counts[0] + prior_counts[1]) / outcome_total
-            league_away_ppg = (3.0 * prior_counts[2] + prior_counts[1]) / outcome_total
-            attack_strength_diff = (h_att / max(league_home_avg, .5)) - (a_att / max(league_away_avg, .5))
-            defence_strength_diff = (a_def / max(league_home_avg, .5)) - (h_def / max(league_away_avg, .5))
-            venue_strength_diff = (h_home_ppg / max(league_home_ppg, .5)) - (a_away_ppg / max(league_away_ppg, .5))
-            hrow = {"Home GF/G":h_att,"Home GA/G":h_def,"HP":hn}
-            arow = {"Away GF/G":a_att,"Away GA/G":a_def,"AP":an}
-            dc = dixon_coles_1x2(
-                hrow, arow, league_home_avg=league_home_avg,
-                league_away_avg=league_away_avg,
+            league = str(row.get("league", "Unknown league"))
+            prior = played.get(league, [])
+            if len(prior) < min_train:
+                continue
+            if league not in day_tables:
+                kind = LEAGUES.get(league, (None, None, "euro"))[2]
+                table = build_standings_from_matches(_current_season_matches(prior, kind))
+                day_tables[league] = {_norm_name(r["Team"]): r for r in table}
+            home, away = row["home"], row["away"]
+            n_prior = len(prior)
+            t = totals[league]
+            baselines = {"home_goals": t[0] / n_prior, "away_goals": t[1] / n_prior,
+                         "home_ppg": t[2] / n_prior, "away_ppg": t[3] / n_prior}
+            res = compute_match_metrics(
+                [], {}, h_row=day_tables[league].get(_norm_name(home)),
+                a_row=day_tables[league].get(_norm_name(away)),
+                h2h_list=_recent_h2h_matches(prior, home, away),
+                league_baselines=baselines,
+                league_outcome_counts=outcome_counts[league],
             )
-            match_draw_base = _match_specific_draw_base(dc, fallback=0.30)
-            feature_diffs = [
-                (.18, attack_strength_diff, 1.25, match_draw_base),
-                (.18, defence_strength_diff, 1.25, match_draw_base),
-                (.12, venue_strength_diff, 1.45, match_draw_base),
-                (.20, (hs["elo"]-aws["elo"])/400.0, 1.35, match_draw_base),
-                (.10, (h_ppg-a_ppg)/2.0, 1.25, match_draw_base),
-            ]
-            factors = [(w, _symmetric_1x2_curve(d, scale=sc, base_draw=bd)) for w,d,sc,bd in feature_diffs]
-            hp_form, ap_form = hs["form"][-5:], aws["form"][-5:]
-            if hp_form and ap_form:
-                points = {"W":3,"D":1,"L":0}
-                hform = sum(points[x] for x in hp_form)/len(hp_form)
-                aform = sum(points[x] for x in ap_form)/len(ap_form)
-                factors.append((.12, _symmetric_1x2_curve((hform-aform)/2, scale=1.25, base_draw=match_draw_base)))
-            hkey = (league, _norm_name(home), _norm_name(away))
-            akey = (league, _norm_name(away), _norm_name(home))
-            meetings = (h2h.get(hkey, []) + h2h.get(akey, []))[-5:]
-            if meetings:
-                hw = dr = aw = 0
-                for mh, ma, gh, ga in meetings:
-                    if gh == ga:
-                        dr += 1
-                    elif mh == home:
-                        hw += 1 if gh > ga else 0
-                        aw += 1 if gh < ga else 0
-                    else:
-                        hw += 1 if gh < ga else 0
-                        aw += 1 if gh > ga else 0
-                den = len(meetings)+3.0
-                factors.append((.02, ((hw+1)/den*100, (dr+1)/den*100, (aw+1)/den*100)))
-            if dc:
-                factors = list(factors)
-                # Dixon-Coles receives a meaningful draw-sensitive role; with
-                # the other base weights totalling 0.92 this is ~17.9% of the blend.
-                factors.append((.20, (dc["p1"],dc["px"],dc["p2"])))
-            tw = sum(w for w,_ in factors) or 1.0
-            probs = tuple(max(1e-6, sum(w/tw * vals[i] for w,vals in factors)/100.0) for i in range(3))
-            norm = sum(probs)
-            probs = tuple(v/norm for v in probs)
-            # Walk-forward prior calibration: blend a modest league outcome-rate
-            # prior learned strictly from earlier results. Dirichlet smoothing
-            # avoids extreme priors in small samples and reduces systematic
-            # home/away base-rate bias without looking ahead.
-            prior_counts = league_outcome_counts.get(league, [1.0, 1.0, 1.0])
-            prior_total = sum(prior_counts)
-            league_prior = tuple(v / prior_total for v in prior_counts)
-            # Keep the league outcome prior as a light calibration anchor. It
-            # must not wash out fixture-specific low-scoring draw evidence.
-            calibration_strength = min(0.10, 0.10 * prior_total / (prior_total + 120.0))
-            probs = tuple((1.0-calibration_strength)*probs[i] + calibration_strength*league_prior[i] for i in range(3))
-            probs_total = sum(probs) or 1.0
-            probs = tuple(v/probs_total for v in probs)
-            raw_probs = probs
-            actual = 0 if hg>ag else (1 if hg==ag else 2)
-            if league_match_counts.get(league, 0) >= min_train:
-                prior_calibration_rows = calibration_history.get(league, [])
-                prior_n = len(prior_calibration_rows)
-                last_fit_n = calibration_fit_sizes.get(league, 0)
-                # Refit every 25 new prior forecasts to keep multi-season
-                # backtests responsive. A fit is still based exclusively on
-                # forecasts/results from dates before the current date.
-                if prior_n >= 120 and (
-                    league not in calibration_models_running or prior_n - last_fit_n >= 25
-                ):
-                    calibration_models_running[league] = _fit_multiclass_platt_calibrator(
-                        prior_calibration_rows, min_samples=120
-                    )
-                    calibration_fit_sizes[league] = prior_n
-                calibrator = calibration_models_running.get(league)
-                calibrated_probs = _apply_multiclass_platt_calibrator(raw_probs, calibrator)
-                day_predictions.append((calibrated_probs, actual, league))
-                day_raw_predictions.append((raw_probs, actual, league))
-                day_calibration_examples.append((league, raw_probs, actual))
+            raw_probs = (res["p1"] / 100.0, res["px"] / 100.0, res["p2"] / 100.0)
+            actual = 0 if hg > ag else (1 if hg == ag else 2)
+            examples = calibration_history.get(league, [])
+            # Refit every 25 new forecasts, using earlier dates only.
+            if len(examples) >= 120 and len(examples) - fit_sizes.get(league, 0) >= 25:
+                models[league] = _fit_multiclass_platt_calibrator(examples, min_samples=120)
+                fit_sizes[league] = len(examples)
+            calibrated = _apply_multiclass_platt_calibrator(raw_probs, models.get(league))
+            scored.append((calibrated, actual, league))
+            raw_scored.append((raw_probs, actual, league))
+            new_examples.append((league, raw_probs, actual))
 
-        # Update only after all fixtures on this date have been predicted.
+        # Results are added only after every fixture on this date is predicted.
         for _, row, hg, ag in batch:
-            league, home, away = str(row.get("league", "Unknown league")), row["home"], row["away"]
-            hs = history.setdefault((league,_norm_name(home)), new_stats())
-            aws = history.setdefault((league,_norm_name(away)), new_stats())
-            rh, ra = hs["elo"], aws["elo"]
-            eh = 1.0 / (1.0 + 10.0 ** ((ra - rh) / 400.0)); ea = 1.0 - eh
-            sh = 1.0 if hg>ag else (.5 if hg==ag else 0.0); sa = 1-sh
-            mult = min(1.5, 1+.15*max(0,abs(hg-ag)-1))
-            hs["elo"] = rh + 20*mult*(sh-eh); aws["elo"] = ra + 20*mult*(sa-ea)
-            hs["hp"] += 1; hs["hgf"] += hg; hs["hga"] += ag
-            aws["ap"] += 1; aws["agf"] += ag; aws["aga"] += hg
-            hs["p"] += 1; aws["p"] += 1
-            if hg>ag:
-                hs["pts"] += 3; hs["hpts"] += 3; hs["form"].append("W"); aws["form"].append("L")
-            elif hg<ag:
-                aws["pts"] += 3; aws["apts"] += 3; hs["form"].append("L"); aws["form"].append("W")
-            else:
-                hs["pts"] += 1; aws["pts"] += 1; hs["hpts"] += 1; aws["apts"] += 1
-                hs["form"].append("D"); aws["form"].append("D")
-            h2h.setdefault((league,_norm_name(home),_norm_name(away)), []).append((home,away,hg,ag))
-            counts = league_outcome_counts.setdefault(league, [1.0, 1.0, 1.0])
+            league = str(row.get("league", "Unknown league"))
+            played.setdefault(league, []).append(row)
+            counts = outcome_counts.setdefault(league, [1.0, 1.0, 1.0])
             counts[0 if hg > ag else (1 if hg == ag else 2)] += 1.0
-            gt = league_goal_totals.setdefault(league, {"home": 0.0, "away": 0.0, "n": 0})
-            gt["home"] += hg
-            gt["away"] += ag
-            gt["n"] += 1
-            league_match_counts[league] = league_match_counts.get(league, 0) + 1
-        scored.extend(day_predictions)
-        raw_scored.extend(day_raw_predictions)
-        # Fit/update only after every fixture on this date has been predicted.
-        for league, raw_probs, actual in day_calibration_examples:
+            t = totals.setdefault(league, [0, 0, 0, 0])
+            t[0] += hg; t[1] += ag
+            t[2] += 3 if hg > ag else (1 if hg == ag else 0)
+            t[3] += 3 if ag > hg else (1 if hg == ag else 0)
+        for league, raw_probs, actual in new_examples:
             calibration_history.setdefault(league, []).append((raw_probs, actual))
 
     evaluated = scored
@@ -2105,6 +2032,7 @@ def estimate_odds_from_standings(h_row, a_row):
         est_u25 = round(max(1.25, min(4.50, 1.0 / ((1.0 - over_p) * margin))), 2)
         return est_1, est_x, est_2, est_u25, est_o25
     except Exception:
+        logger.warning("Handled error in estimate_odds_from_standings", exc_info=True)
         return 2.60, 3.25, 2.60, 1.85, 1.85
 
 
@@ -2412,11 +2340,30 @@ def convert_to_csv(rows):
     return buf.getvalue()
 
 
+def _pdf_fonts():
+    """Use DejaVu Sans (Turkish and other letters) when the font files exist."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    for folder in (here, "/usr/share/fonts/truetype/dejavu"):
+        regular = os.path.join(folder, "DejaVuSans.ttf")
+        bold = os.path.join(folder, "DejaVuSans-Bold.ttf")
+        if os.path.isfile(regular) and os.path.isfile(bold):
+            pdfmetrics.registerFont(TTFont("DejaVu", regular))
+            pdfmetrics.registerFont(TTFont("DejaVu-Bold", bold))
+            registerFontFamily("DejaVu", normal="DejaVu", bold="DejaVu-Bold",
+                               italic="DejaVu", boldItalic="DejaVu-Bold")
+            return "DejaVu", "DejaVu-Bold"
+    logger.warning("DejaVu font files not found; some PDF letters may not display")
+    return "Helvetica", "Helvetica-Bold"
+
+
 def generate_match_pdf(home_team, away_team, league_name, match_date_str, display_rows, res, primary_pick, secondary_note):
     """Build a landscape A4 PDF report matching the comparison table and English summary card."""
     buf = io.BytesIO()
     doc = SimpleDocTemplate(buf, pagesize=landscape(A4), leftMargin=24, rightMargin=24, topMargin=24, bottomMargin=24)
     styles = getSampleStyleSheet()
+    font, font_bold = _pdf_fonts()
+    styles["Normal"].fontName = font
+    styles["Title"].fontName = styles["Heading3"].fontName = font_bold
     safe_home = xml_escape(str(home_team).upper())
     safe_away = xml_escape(str(away_team).upper())
     safe_league = xml_escape(str(league_name))
@@ -2431,17 +2378,21 @@ def generate_match_pdf(home_team, away_team, league_name, match_date_str, displa
     if display_rows:
         headers = list(dict.fromkeys(key for row in display_rows for key in row.keys()))
         table_data = [headers] + [[str(row.get(h, "-")) for h in headers] for row in display_rows]
-        tbl = Table(table_data, repeatRows=1)
+        small = styles["Normal"].clone("cell", fontSize=6, leading=7, alignment=1)
+        head = small.clone("head", textColor=colors.white, fontName=font_bold)
+        table_data = [[Paragraph(xml_escape(str(c)), head if i == 0 else small) for c in row]
+                      for i, row in enumerate(table_data)]
+        tbl = Table(table_data, colWidths=[doc.width / len(headers)] * len(headers), repeatRows=1)
         tbl.setStyle(TableStyle([
             ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#1f2937")),
             ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
-            ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
+            ("FONTNAME", (0, 0), (-1, 0), font_bold),
             ("FONTSIZE", (0, 0), (-1, -1), 8),
             ("ALIGN", (0, 0), (-1, -1), "CENTER"),
             ("GRID", (0, 0), (-1, -1), 0.4, colors.HexColor("#cbd5e1")),
             ("ROWBACKGROUNDS", (0, 1), (-1, -2), [colors.white, colors.HexColor("#f8fafc")]),
             ("BACKGROUND", (0, -1), (-1, -1), colors.HexColor("#fef3c7")),
-            ("FONTNAME", (0, -1), (-1, -1), "Helvetica-Bold"),
+            ("FONTNAME", (0, -1), (-1, -1), font_bold),
         ]))
         story.extend([tbl, Spacer(1, 14)])
     o25_cnt, o25_pct = res["o25"]
@@ -2475,7 +2426,8 @@ def generate_match_pdf(home_team, away_team, league_name, match_date_str, displa
         b_tbl.setStyle(TableStyle([
             ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#334155")),
             ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
-            ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
+            ("FONTNAME", (0, 0), (-1, 0), font_bold),
+            ("FONTNAME", (0, 1), (-1, -1), font),
             ("FONTSIZE", (0, 0), (-1, -1), 8),
             ("ALIGN", (1, 0), (-1, -1), "CENTER"),
             ("GRID", (0, 0), (-1, -1), 0.4, colors.HexColor("#cbd5e1")),
@@ -2507,7 +2459,8 @@ st.caption("Provider note: Oddstake and The Odds API are not currently wired int
 
 with st.container(border=True):
     col_date, col_league = st.columns([1, 2])
-    selected_date = col_date.date_input("Match Date", value=datetime.now(timezone.utc).date(), key="match_date_picker")
+    st.session_state.setdefault("match_date_picker", datetime.now(timezone.utc).date())
+    selected_date = col_date.date_input("Match Date", key="match_date_picker")
     selected_league = col_league.selectbox("Select League (1st & 2nd Divisions Globally)", list(LEAGUES.keys()), index=0)
 
     # Find the next date with a scheduled fixture so users can review matches
@@ -2517,7 +2470,7 @@ with st.container(border=True):
         found_date = None
         found_fixtures = []
         with st.spinner("Searching upcoming fixtures for this league..."):
-            for day_offset in range(0, 31):
+            for day_offset in range(1, 31):
                 candidate_date = selected_date + timedelta(days=day_offset)
                 candidate_iso = candidate_date.strftime("%Y-%m-%d")
                 candidate_yyyymmdd = candidate_date.strftime("%Y%m%d")
@@ -2560,11 +2513,7 @@ with st.container(border=True):
     ]
     dated_prior_rows.sort(key=lambda r: _parse_match_date(r.get("date")))
     if dated_prior_rows:
-        if kind == "euro":
-            asof_season = dated_prior_rows[-1].get("season", "")
-            current_matches = [r for r in dated_prior_rows if r.get("season") == asof_season]
-        else:
-            current_matches = dated_prior_rows[-306:]
+        current_matches = _current_season_matches(dated_prior_rows, kind)
         standings = build_standings_from_matches(current_matches)
     elif selected_date > datetime.now(timezone.utc).date():
         # Current standings are acceptable only for a strictly future fixture.
@@ -2573,13 +2522,12 @@ with st.container(border=True):
         standings = fetch_soccerstats_standings(ss_code)
     else:
         standings = []
-    team_set = set(fetch_all_teams_in_league(selected_league))
-    for s in standings:
-        team_set.add(s["Team"])
-    for fx in day_fixtures:
-        team_set.add(fx["home"])
-        team_set.add(fx["away"])
-    all_league_teams = sorted(team_set) if team_set else ["Home Team", "Away Team"]
+    team_names = {}
+    for name in ([t for fx in day_fixtures for t in (fx["home"], fx["away"])]
+                 + fetch_all_teams_in_league(selected_league)
+                 + [row["Team"] for row in standings]):
+        team_names.setdefault(_norm_name(name), name)
+    all_league_teams = sorted(team_names.values()) or ["Home Team", "Away Team"]
     fixture_options = [fx["label"] for fx in day_fixtures] + ["✍️ Search / Select Any Teams in League"]
     chosen_label = st.selectbox(
         f"Available Matches on {selected_date.strftime('%d %b %Y')} ({len(day_fixtures)} scheduled)",
@@ -2596,6 +2544,9 @@ with st.container(border=True):
     if _teams_equal(home_team, away_team):
         st.error("Choose two different teams before generating a match prediction.")
         st.stop()
+    if selected_fx and not (_teams_equal(home_team, selected_fx["home"])
+                            and _teams_equal(away_team, selected_fx["away"])):
+        selected_fx = None  # never attach another match's odds or score
     now_utc = datetime.now(timezone.utc)
     historical_or_started = selected_date < now_utc.date()
     if selected_fx and (selected_fx.get("completed") or selected_fx.get("in_progress")):
@@ -2671,13 +2622,13 @@ with st.container(border=True):
         st.caption("1X2 probabilities are independent of bookmaker odds and similar-match final scores.")
         st.caption("Weights are normalized across available factors. Odds and similar-match scores never enter 1X2.")
         wc1, wc2, wc3 = st.columns(3)
-        w_attack = wc1.slider("Attack strength %", 0, 100, 20, 5)
-        w_defence = wc1.slider("Defensive strength %", 0, 100, 20, 5)
-        w_venue = wc2.slider("Home/away performance %", 0, 100, 20, 5)
-        w_form = wc2.slider("Recent form %", 0, 100, 15, 5)
-        w_elo = wc3.slider("Elo team strength %", 0, 100, 15, 5)
-        w_overall = wc3.slider("Overall season %", 0, 100, 5, 5)
-        w_h2h = wc3.slider("Recent H2H %", 0, 100, 5, 5)
+        w_attack = wc1.slider("Attack strength %", 0, 100, 18, 1)
+        w_defence = wc1.slider("Defensive strength %", 0, 100, 18, 1)
+        w_venue = wc2.slider("Home/away performance %", 0, 100, 12, 1)
+        w_form = wc2.slider("Recent form %", 0, 100, 12, 1)
+        w_elo = wc3.slider("Elo team strength %", 0, 100, 20, 1)
+        w_overall = wc3.slider("Overall season %", 0, 100, 10, 1)
+        w_h2h = wc3.slider("Recent H2H %", 0, 100, 2, 1)
 
 custom_weights = None
 if use_custom_w:
@@ -2820,6 +2771,7 @@ with st.spinner("Calculating odds-independent 1X2 probabilities and separate goa
             else:
                 h2h_archive_status = "Extended historical archive returned no usable match rows"
         except Exception as exc:
+            logger.warning("Handled error in _optional_float", exc_info=True)
             h2h_archive_status = f"Extended H2H archive unavailable ({type(exc).__name__})"
     # Keep the user-facing table focused on the most recent 20 prior meetings.
     h2h_matches = h2h_matches[-20:]
@@ -2868,7 +2820,7 @@ with st.spinner("Calculating odds-independent 1X2 probabilities and separate goa
         h2h_list=h2h_matches, has_live_odds=has_live,
         custom_weights=custom_weights, league_baselines=league_baselines,
         league_outcome_counts=league_outcome_counts,
-        multiclass_calibration=multiclass_calibration,
+        multiclass_calibration=None if custom_weights else multiclass_calibration,
     )
     base_1x2 = (res["p1"], res["px"], res["p2"])
     context_result = apply_match_intelligence(base_1x2, match_context)
@@ -2881,6 +2833,8 @@ with st.spinner("Calculating odds-independent 1X2 probabilities and separate goa
             f"{res.get('calibration_training_examples', 0)} earlier out-of-sample forecasts. "
             "No results from the selected date or later are used."
         )
+    elif custom_weights:
+        st.caption("Calibration is off because it was fitted on the default weights.")
     else:
         st.caption(
             "Historical probability calibration is not yet available for this league "
