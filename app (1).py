@@ -1100,6 +1100,12 @@ def _lineup_comparison(predicted, confirmed):
 # ==========================================
 # 3. STANDINGS, H2H, POISSON xG & ODDS-INDEPENDENT 1X2 ENGINE
 # ==========================================
+
+# Elo update correction: historical fixtures are played at a home venue, not neutral.
+# Applying this only in the Elo expected-score update prevents home wins from
+# being mislearned as extra team strength. The main 1X2 blend models venue effects
+# separately through venue splits and Dixon-Coles, so do not add it again there.
+ELO_HOME_ADVANTAGE_POINTS = 65.0
 def _current_season_matches(dated_rows, kind):
     """Rows that feed the standings; shared by the live forecast and backtest."""
     if not dated_rows:
@@ -1140,7 +1146,10 @@ def build_standings_from_matches(season_matches):
                 }
                 elo[team] = 1500.0
         rh, ra = elo[h], elo[a]
-        expected_h = 1.0 / (1.0 + 10.0 ** ((ra - rh) / 400.0))
+        # The home side receives venue advantage in the expected score. Without
+        # this correction, ordinary home wins inflate home-team Elo and depress
+        # away-team Elo, creating a persistent home-favourite bias downstream.
+        expected_h = 1.0 / (1.0 + 10.0 ** ((ra - (rh + ELO_HOME_ADVANTAGE_POINTS)) / 400.0))
         expected_a = 1.0 - expected_h
         if hg > ag:
             score_h, score_a = 1.0, 0.0
@@ -1530,7 +1539,8 @@ def walk_forward_elo_backtest(matches, min_train=10):
             rh = ratings.get(home_key, 1500.0)
             ra = ratings.get(away_key, 1500.0)
             probs = tuple(x / 100.0 for x in _symmetric_1x2_curve(
-                (rh - ra) / 400.0, scale=1.35, base_draw=0.30
+                (rh - ra + ELO_HOME_ADVANTAGE_POINTS) / 400.0,
+                scale=1.35, base_draw=0.30
             ))
             actual = 0 if hg > ag else (1 if hg == ag else 2)
             if league_matches_seen.get(league, 0) >= min_train:
@@ -1542,7 +1552,7 @@ def walk_forward_elo_backtest(matches, min_train=10):
             away_key = (league, _norm_name(row["away"]))
             rh = ratings.get(home_key, 1500.0)
             ra = ratings.get(away_key, 1500.0)
-            expected_h = 1.0 / (1.0 + 10.0 ** ((ra - rh) / 400.0))
+            expected_h = 1.0 / (1.0 + 10.0 ** ((ra - (rh + ELO_HOME_ADVANTAGE_POINTS)) / 400.0))
             score_h = 1.0 if hg > ag else (0.5 if hg == ag else 0.0)
             margin_mult = min(1.5, 1.0 + 0.15 * max(0, abs(hg - ag) - 1))
             ratings[home_key] = rh + 20.0 * margin_mult * (score_h - expected_h)
