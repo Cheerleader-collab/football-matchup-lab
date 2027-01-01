@@ -152,7 +152,7 @@ DEFAULT_MODEL_CONFIG = {
     "dc_l2_venue_split": 1.50, # Stronger shrinkage tying venue deltas toward shared strength
     "dc_max_goals": 10,        # Poisson scoreline truncation ceiling
     "dc_use_venue_splits": False, # Shared attack/defence beat venue-split by 0.0107 LL on real data!
-    "dc_promoted_prior": -0.10, # Negative log-strength prior for unseen newly promoted teams
+    "dc_promoted_prior": 0.0, # Neutral prior until team-specific evidence exists
     "dc_sot_blend": 0.35,      # Blend weight on Shots-on-Target xG proxy (used by M8_dc_sot / M10)
     "dc_diagonal_inflation": True, # Fit Karlis-Ntzoufras excess diagonal p_d strictly from data
     "draw_model_min_samples": 120, # Min prior out-of-sample matches before fitting draw layer
@@ -161,7 +161,7 @@ DEFAULT_MODEL_CONFIG = {
     "prior_xi": 0.0019,        # Exponential time decay for league scoring/1X2 baselines
     "elo_k": 20.0,             # Base Elo update step
     "elo_season_revert": 0.75, # Carryover fraction toward 1500 between seasons
-    "elo_promoted_rating": 1440.0, # Starting Elo for newly promoted clubs entering in Season 2+
+    "elo_promoted_rating": 1500.0, # Neutral starting Elo; avoid assuming all promoted clubs are weak
     "elo_default_ha": 55.0,    # Initial prior only; updated per league from history
     "elo_default_nu": 0.35,    # Davidson draw prior; updated per league from history
     "ensemble_dc_weight": 0.60,    # Balanced DC-SoT + Elo across both high-parity & top-heavy leagues
@@ -949,11 +949,11 @@ def fetch_soccerstats_standings(ss_code: Optional[str]) -> List[dict]:
                     standings.append({
                         "Pos": pos, "Team": cells[1], "P": gp, "W": w, "D": d, "L": l,
                         "GF:GA": f"{gf}:{ga}", "GD": f"{gf - ga:+d}", "Pts": pts,
-                        "PPG": f"{ppg:.2f}", "Home PPG": f"{ppg:.2f}",
-                        "Home GF/G": f"{gfg:.2f}", "Home GA/G": f"{gag:.2f}",
-                        "Away PPG": f"{ppg:.2f}", "Away GF/G": f"{gfg:.2f}",
-                        "Away GA/G": f"{gag:.2f}", "Last 5": "-",
-                        "Venue Split Source": "Overall stats proxy; venue split unavailable",
+                        "PPG": f"{ppg:.2f}",
+                        "Overall GF/G": f"{gfg:.2f}", "Overall GA/G": f"{gag:.2f}",
+                        "Last 5": "-",
+                        # Do not fabricate home/away splits from overall rates.
+                        "Venue Split Source": "Unavailable; overall rates only",
                     })
                 except ValueError:
                     continue
@@ -1377,7 +1377,7 @@ class CrossSeasonElo:
         season_revert: float = DEFAULT_MODEL_CONFIG["elo_season_revert"],
         default_ha: float = DEFAULT_MODEL_CONFIG["elo_default_ha"],
         default_nu: float = DEFAULT_MODEL_CONFIG["elo_default_nu"],
-        promoted_rating: float = DEFAULT_MODEL_CONFIG.get("elo_promoted_rating", 1440.0),
+        promoted_rating: float = DEFAULT_MODEL_CONFIG.get("elo_promoted_rating", 1500.0),
     ):
         self.k_factor = float(k_factor)
         self.season_revert = max(0.0, min(1.0, float(season_revert)))
@@ -3709,21 +3709,27 @@ def compute_class_calibration_bins(
 
 
 def diagnose_bias(records: Sequence[Tuple[Tuple[float, float, float], int]]) -> dict:
-    """Automated Home-bias, Draw-bias, and Away-bias diagnostics."""
+    """Symmetric multiclass calibration diagnostics using paired residual uncertainty."""
     n = len(records)
     if n == 0:
-        return {"flags": [], "outcomes": []}
+        return {"flags": [], "outcomes": [], "n": 0}
 
-    pred_classes = [max(range(3), key=lambda i: p[i]) for p, _ in records]
     flags: List[dict] = []
     outcome_diag: List[dict] = []
+    pred_classes = [max(range(3), key=lambda i: p[i]) for p, _ in records]
 
     for c, label in enumerate(OUTCOME_LABELS):
-        mean_pred = sum(p[c] for p, _ in records) / n
+        residuals = [float(p[c]) - (1.0 if y == c else 0.0) for p, y in records]
+        mean_pred = sum(float(p[c]) for p, _ in records) / n
         actual_rate = sum(1 for _, y in records if y == c) / n
-        prob_bias_pp = (mean_pred - actual_rate) * 100.0
-        se = math.sqrt(max(1e-9, actual_rate * (1.0 - actual_rate)) / n)
-        z_score = (mean_pred - actual_rate) / se if se > 0 else 0.0
+        bias = mean_pred - actual_rate
+        prob_bias_pp = bias * 100.0
+        if n > 1:
+            variance = sum((r - bias) ** 2 for r in residuals) / (n - 1)
+            se = math.sqrt(max(0.0, variance) / n)
+        else:
+            se = 0.0
+        z_score = bias / se if se > 1e-12 else 0.0
 
         pred_cnt = sum(1 for pc in pred_classes if pc == c)
         actual_cnt = sum(1 for _, y in records if y == c)
@@ -3731,70 +3737,37 @@ def diagnose_bias(records: Sequence[Tuple[Tuple[float, float, float], int]]) -> 
         actual_share_pp = actual_cnt / n * 100.0
         sel_ratio = pred_cnt / max(1, actual_cnt)
 
-        if abs(prob_bias_pp) >= 3.0:
+        if abs(prob_bias_pp) >= 3.0 and abs(z_score) >= 2.0:
             severity = "SEVERE"
-        elif abs(prob_bias_pp) >= 1.5:
+        elif abs(prob_bias_pp) >= 1.5 and abs(z_score) >= 1.5:
             severity = "MODERATE"
+        elif abs(prob_bias_pp) >= 3.0:
+            severity = "POTENTIAL (LOW POWER)"
         else:
             severity = "OK"
 
         outcome_diag.append({
-            "Outcome": label,
-            "Mean predicted %": round(mean_pred * 100.0, 2),
+            "Outcome": label, "Mean predicted %": round(mean_pred * 100.0, 2),
             "Actual %": round(actual_rate * 100.0, 2),
-            "Prob bias (pp)": round(prob_bias_pp, 2),
-            "z-score": round(z_score, 2),
-            "Bias severity": severity,
-            "Argmax picks": pred_cnt,
-            "Argmax %": round(pred_share_pp, 1),
-            "Selection ratio": round(sel_ratio, 2),
+            "Prob bias (pp)": round(prob_bias_pp, 2), "z-score": round(z_score, 2),
+            "Bias severity": severity, "Argmax picks": pred_cnt,
+            "Argmax %": round(pred_share_pp, 1), "Selection ratio": round(sel_ratio, 2),
         })
 
-        if c == 0 and prob_bias_pp >= 1.5:
+        # Detect over- and under-prediction for every outcome, symmetrically.
+        if abs(prob_bias_pp) >= 1.5:
             flags.append({
-                "code": "HOME_BIAS",
-                "severity": "SEVERE" if prob_bias_pp >= 3.0 else "MODERATE",
-                "message": (
-                    f"Home probability bias {prob_bias_pp:+.2f} pp (z={z_score:+.2f}); "
-                    f"Home picked {pred_share_pp:.1f}% vs actual {actual_share_pp:.1f}%."
-                ),
-            })
-        elif c == 0 and (pred_share_pp - actual_share_pp) >= 15.0:
-            flags.append({
-                "code": "HOME_ARGMAX_INFO",
-                "severity": "INFO",
-                "message": (
-                    f"Probability calibration is OK ({prob_bias_pp:+.2f} pp, z={z_score:+.2f}). "
-                    f"Home is argmax on {pred_share_pp:.1f}% vs actual {actual_share_pp:.1f}% — normal when "
-                    "a calibrated league's base rate favours Home (~43/27/30; closing market is ~70% Home argmax)."
-                ),
-            })
-        if c == 1 and (pred_cnt == 0 or pred_share_pp < 2.0):
-            flags.append({
-                "code": "DRAW_COLLAPSE",
-                "severity": "SEVERE" if abs(prob_bias_pp) >= 3.0 else ("MODERATE" if abs(prob_bias_pp) >= 1.5 else "INFO"),
-                "message": (
-                    f"Draw argmax picked {pred_cnt}/{n} times ({pred_share_pp:.2f}%) vs actual {actual_share_pp:.1f}% "
-                    f"(probability bias is {prob_bias_pp:+.2f} pp, z={z_score:+.2f}). "
-                    "Zero/low Draw argmax picks are expected for calibrated models in balanced football leagues."
-                ),
-            })
-        if c == 1 and abs(prob_bias_pp) >= 1.5:
-            flags.append({
-                "code": "DRAW_PROB_BIAS",
+                "code": f"{label.upper().replace(' ', '_')}_PROBABILITY_BIAS",
                 "severity": severity,
-                "message": f"Draw probability bias {prob_bias_pp:+.2f} pp (z={z_score:+.2f}).",
-            })
-        if c == 2 and prob_bias_pp <= -1.5:
-            flags.append({
-                "code": "AWAY_UNDERPREDICTED",
-                "severity": severity,
-                "message": f"Away probability bias {prob_bias_pp:+.2f} pp (z={z_score:+.2f}).",
+                "message": (
+                    f"{label} probability bias {prob_bias_pp:+.2f} pp "
+                    f"(paired-residual z={z_score:+.2f}); predicted argmax "
+                    f"{pred_share_pp:.1f}% vs observed {actual_share_pp:.1f}%."
+                ),
             })
 
     return {
-        "flags": flags,
-        "outcomes": outcome_diag,
+        "flags": flags, "outcomes": outcome_diag, "n": n,
         "home_prob_bias_pp": outcome_diag[0]["Prob bias (pp)"],
         "draw_prob_bias_pp": outcome_diag[1]["Prob bias (pp)"],
         "away_prob_bias_pp": outcome_diag[2]["Prob bias (pp)"],
@@ -4131,7 +4104,7 @@ def walk_forward_backtest(
                             l2_venue_split=cfg["dc_l2_venue_split"],
                             use_venue_splits=use_venue_splits,
                             max_goals=cfg["dc_max_goals"],
-                            promoted_prior=cfg.get("dc_promoted_prior", -0.10),
+                            promoted_prior=cfg.get("dc_promoted_prior", 0.0),
                             sot_blend=(
                                 0.0
                                 if model_id in ("M2_dc_mle_shared", "M3_dc_mle_venue")
@@ -4444,7 +4417,7 @@ def run_ablation_suite(
                         l2_venue_split=cfg["dc_l2_venue_split"],
                         use_venue_splits=False,
                         max_goals=cfg["dc_max_goals"],
-                        promoted_prior=cfg.get("dc_promoted_prior", -0.10),
+                        promoted_prior=cfg.get("dc_promoted_prior", 0.0),
                     ).fit(prior_rows, as_of_date=day, warm_start=dc_shared_models.get(league))
                     dc_shared_last_fit[league] = day
                 dc_shared_res = dc_shared_models[league].predict(home, away)
@@ -4459,7 +4432,7 @@ def run_ablation_suite(
                         l2_venue_split=cfg["dc_l2_venue_split"],
                         use_venue_splits=True,
                         max_goals=cfg["dc_max_goals"],
-                        promoted_prior=cfg.get("dc_promoted_prior", -0.10),
+                        promoted_prior=cfg.get("dc_promoted_prior", 0.0),
                     ).fit(prior_rows, as_of_date=day, warm_start=dc_venue_models.get(league))
                     dc_venue_last_fit[league] = day
                 dc_venue_res = dc_venue_models[league].predict(home, away)
@@ -4474,7 +4447,7 @@ def run_ablation_suite(
                         l2_venue_split=cfg["dc_l2_venue_split"],
                         use_venue_splits=False,
                         max_goals=cfg["dc_max_goals"],
-                        promoted_prior=cfg.get("dc_promoted_prior", -0.10),
+                        promoted_prior=cfg.get("dc_promoted_prior", 0.0),
                         sot_blend=cfg.get("dc_sot_blend", 0.35),
                     ).fit(prior_rows, as_of_date=day, warm_start=dc_sot_models.get(league))
                     dc_sot_last_fit[league] = day
@@ -5321,7 +5294,7 @@ else:
         a_row,
         league_home_avg=league_priors["home_goals"],
         league_away_avg=league_priors["away_goals"],
-        rho=-0.05,
+        rho=0.0,
         max_goals=DEFAULT_MODEL_CONFIG["dc_max_goals"],
     )
 
