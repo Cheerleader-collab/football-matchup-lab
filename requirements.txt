@@ -1,2 +1,6 @@
 streamlit>=1.36.0
-reportlab>=4.1.0
+reportlab>=4.0.0
+pandas>=2.0.0
+numpy>=1.24.0
+# Optional (accelerates Dixon-Coles MLE; pure-Python solver is built in as fallback)
+scipy>=1.11.0
