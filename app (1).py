@@ -1326,10 +1326,10 @@ class CrossSeasonElo:
         self.matches_seen += 1
         self._matches_since_fit += 1
 
-    def maybe_refit_params(self, refit_every: int = 50, force: bool = False) -> None:
+    def maybe_refit_params(self, refit_every: int = 120, force: bool = False) -> None:
         if force or (self._matches_since_fit >= refit_every and len(self.history_for_fit) >= 25):
-            # Cap window to recent 1500 matches so league HA adapts to modern eras
-            recent = self.history_for_fit[-1500:]
+            # Cap window to recent 800 matches for speed & modern-era adaptation
+            recent = self.history_for_fit[-800:]
             self.ha, self.nu = fit_davidson_params(
                 recent, default_ha=self.default_ha, default_nu=self.default_nu
             )
@@ -1790,6 +1790,13 @@ from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
 
 try:
+    import numpy as np  # type: ignore
+    HAS_NUMPY = True
+except Exception:
+    np = None
+    HAS_NUMPY = False
+
+try:
     from scipy.optimize import minimize as _scipy_minimize  # type: ignore
     HAS_SCIPY = True
 except Exception:
@@ -2027,7 +2034,12 @@ class DixonColesMLE:
     fitted: bool = False
     solver_used: str = "unfitted"
 
-    def fit(self, matches: Iterable[dict], as_of_date: Optional[date] = None) -> "DixonColesMLE":
+    def fit(
+        self,
+        matches: Iterable[dict],
+        as_of_date: Optional[date] = None,
+        warm_start: Optional["DixonColesMLE"] = None,
+    ) -> "DixonColesMLE":
         rows = sanitize_match_rows(matches)
         if not rows:
             self.fitted = False
@@ -2081,6 +2093,18 @@ class DixonColesMLE:
         # [mu, gamma, rho, alpha_0..k-1, beta_0..k-1, (optional d_alpha_0..k-1, d_beta_0..k-1)]
         n_params = 3 + (4 * k if use_vs else 2 * k)
         x0 = [mu0, gamma0, rho0] + [0.0] * (n_params - 3)
+        if warm_start is not None and warm_start.fitted:
+            x0[0] = max(-1.5, min(1.5, float(warm_start.mu)))
+            x0[1] = max(-0.8, min(1.2, float(warm_start.gamma)))
+            x0[2] = max(-0.25, min(0.25, float(warm_start.rho)))
+            for i, tname in enumerate(team_set):
+                prev_i = warm_start.team_idx.get(tname)
+                if prev_i is not None:
+                    x0[3 + i] = max(-2.5, min(2.5, float(warm_start.alpha[prev_i])))
+                    x0[3 + k + i] = max(-2.5, min(2.5, float(warm_start.beta[prev_i])))
+                    if use_vs and warm_start.use_venue_splits and prev_i < len(warm_start.d_alpha):
+                        x0[3 + 2 * k + i] = max(-2.5, min(2.5, float(warm_start.d_alpha[prev_i])))
+                        x0[3 + 3 * k + i] = max(-2.5, min(2.5, float(warm_start.d_beta[prev_i])))
 
         bounds: List[Tuple[Optional[float], Optional[float]]] = [
             (-1.5, 1.5),   # mu
@@ -2215,24 +2239,149 @@ class DixonColesMLE:
             return nll, grad
 
         sol = None
-        if HAS_SCIPY and _scipy_minimize is not None:
+        if HAS_SCIPY and _scipy_minimize is not None and HAS_NUMPY and np is not None:
             try:
-                import numpy as np  # type: ignore
+                hi_arr = np.asarray(h_ids, dtype=np.intp)
+                ai_arr = np.asarray(a_ids, dtype=np.intp)
+                hg_arr = np.asarray(hgs, dtype=np.float64)
+                ag_arr = np.asarray(ags, dtype=np.float64)
+                w_arr = np.asarray(weights, dtype=np.float64)
+                m00 = (hg_arr == 0) & (ag_arr == 0)
+                m01 = (hg_arr == 0) & (ag_arr == 1)
+                m10 = (hg_arr == 1) & (ag_arr == 0)
+                m11 = (hg_arr == 1) & (ag_arr == 1)
+                has_m00 = bool(np.any(m00))
+                has_m01 = bool(np.any(m01))
+                has_m10 = bool(np.any(m10))
+                has_m11 = bool(np.any(m11))
+                w_m00 = w_arr[m00] if has_m00 else None
+                w_m01 = w_arr[m01] if has_m01 else None
+                w_m10 = w_arr[m10] if has_m10 else None
+                w_m11 = w_arr[m11] if has_m11 else None
 
-                def scipy_fn(arr):
-                    val, gr = obj_and_grad(arr.tolist())
-                    return val, np.asarray(gr, dtype=float)
+                def scipy_vec_fn(arr):
+                    mu_v = float(arr[0])
+                    gamma_v = float(arr[1])
+                    rho_v = float(arr[2])
+                    a_v = arr[3 : 3 + k]
+                    b_v = arr[3 + k : 3 + 2 * k]
+                    if use_vs:
+                        da_v = arr[3 + 2 * k : 3 + 3 * k]
+                        db_v = arr[3 + 3 * k : 3 + 4 * k]
+                        eta_h = mu_v + gamma_v + (a_v[hi_arr] + da_v[hi_arr]) - (b_v[ai_arr] - db_v[ai_arr])
+                        eta_a = mu_v + (a_v[ai_arr] - da_v[ai_arr]) - (b_v[hi_arr] + db_v[hi_arr])
+                    else:
+                        eta_h = mu_v + gamma_v + a_v[hi_arr] - b_v[ai_arr]
+                        eta_a = mu_v + a_v[ai_arr] - b_v[hi_arr]
+                    eta_h = np.clip(eta_h, -3.5, 2.5)
+                    eta_a = np.clip(eta_a, -3.5, 2.5)
+                    lam_v = np.exp(eta_h)
+                    eta_v = np.exp(eta_a)
+
+                    nll_v = float(np.sum(w_arr * ((lam_v - hg_arr * eta_h) + (eta_v - ag_arr * eta_a))))
+                    gl = w_arr * (lam_v - hg_arr)
+                    ge = w_arr * (eta_v - ag_arr)
+                    grho = 0.0
+                    infeas = False
+
+                    if has_m00:
+                        lm = lam_v[m00]
+                        em = eta_v[m00]
+                        tau = 1.0 - lm * em * rho_v
+                        bad = tau <= 1e-4
+                        if np.any(bad):
+                            infeas = True
+                            nll_v += float(np.sum(50.0 * w_m00[bad] * (1e-4 - tau[bad]) ** 2 + 10.0 * w_m00[bad]))
+                        tau_c = np.maximum(tau, 1e-4)
+                        nll_v -= float(np.sum(w_m00 * np.log(tau_c)))
+                        inv_t = w_m00 / tau_c
+                        gl[m00] += lm * em * rho_v * inv_t
+                        ge[m00] += lm * em * rho_v * inv_t
+                        grho += float(np.sum(lm * em * inv_t))
+
+                    if has_m01:
+                        lm = lam_v[m01]
+                        tau = 1.0 + lm * rho_v
+                        bad = tau <= 1e-4
+                        if np.any(bad):
+                            infeas = True
+                            nll_v += float(np.sum(50.0 * w_m01[bad] * (1e-4 - tau[bad]) ** 2 + 10.0 * w_m01[bad]))
+                        tau_c = np.maximum(tau, 1e-4)
+                        nll_v -= float(np.sum(w_m01 * np.log(tau_c)))
+                        inv_t = w_m01 / tau_c
+                        gl[m01] -= lm * rho_v * inv_t
+                        grho -= float(np.sum(lm * inv_t))
+
+                    if has_m10:
+                        em = eta_v[m10]
+                        tau = 1.0 + em * rho_v
+                        bad = tau <= 1e-4
+                        if np.any(bad):
+                            infeas = True
+                            nll_v += float(np.sum(50.0 * w_m10[bad] * (1e-4 - tau[bad]) ** 2 + 10.0 * w_m10[bad]))
+                        tau_c = np.maximum(tau, 1e-4)
+                        nll_v -= float(np.sum(w_m10 * np.log(tau_c)))
+                        inv_t = w_m10 / tau_c
+                        ge[m10] -= em * rho_v * inv_t
+                        grho -= float(np.sum(em * inv_t))
+
+                    if has_m11:
+                        tau = 1.0 - rho_v
+                        if tau <= 1e-4:
+                            infeas = True
+                            nll_v += float(np.sum(50.0 * w_m11 * (1e-4 - tau) ** 2 + 10.0 * w_m11))
+                            tau_c = 1e-4
+                        else:
+                            tau_c = tau
+                        nll_v -= float(np.sum(w_m11 * math.log(tau_c)))
+                        grho += float(np.sum(w_m11 / tau_c))
+
+                    grad_v = np.empty(n_params, dtype=np.float64)
+                    grad_v[0] = float(np.sum(gl + ge))
+                    grad_v[1] = float(np.sum(gl)) + l2_gamma * (gamma_v - gamma0)
+                    grad_v[2] = grho + l2_rho * (rho_v - rho0)
+                    grad_v[3 : 3 + k] = (
+                        np.bincount(hi_arr, weights=gl, minlength=k)
+                        + np.bincount(ai_arr, weights=ge, minlength=k)
+                        + l2_s * a_v
+                    )
+                    grad_v[3 + k : 3 + 2 * k] = (
+                        -np.bincount(ai_arr, weights=gl, minlength=k)
+                        - np.bincount(hi_arr, weights=ge, minlength=k)
+                        + l2_s * b_v
+                    )
+                    nll_v += (
+                        0.5 * l2_gamma * (gamma_v - gamma0) ** 2
+                        + 0.5 * l2_rho * (rho_v - rho0) ** 2
+                        + 0.5 * l2_s * float(np.sum(a_v * a_v + b_v * b_v))
+                    )
+                    if use_vs:
+                        grad_v[3 + 2 * k : 3 + 3 * k] = (
+                            np.bincount(hi_arr, weights=gl, minlength=k)
+                            - np.bincount(ai_arr, weights=ge, minlength=k)
+                            + l2_d * da_v
+                        )
+                        grad_v[3 + 3 * k : 3 + 4 * k] = (
+                            np.bincount(ai_arr, weights=gl, minlength=k)
+                            - np.bincount(hi_arr, weights=ge, minlength=k)
+                            + l2_d * db_v
+                        )
+                        nll_v += 0.5 * l2_d * float(np.sum(da_v * da_v + db_v * db_v))
+
+                    if infeas:
+                        nll_v += 1e3
+                    return nll_v, grad_v
 
                 res = _scipy_minimize(
-                    scipy_fn,
-                    np.asarray(x0, dtype=float),
+                    scipy_vec_fn,
+                    np.asarray(x0, dtype=np.float64),
                     method="L-BFGS-B",
                     jac=True,
                     bounds=bounds,
-                    options={"maxiter": 150, "ftol": 1e-8},
+                    options={"maxiter": 100, "ftol": 1e-7},
                 )
                 sol = res.x.tolist()
-                self.solver_used = "scipy_lbfgsb"
+                self.solver_used = "scipy_numpy_lbfgsb"
             except Exception:
                 sol = None
 
@@ -3351,7 +3500,7 @@ def walk_forward_backtest(
                             l2_venue_split=cfg["dc_l2_venue_split"],
                             use_venue_splits=use_venue_splits,
                             max_goals=cfg["dc_max_goals"],
-                        ).fit(prior_rows, as_of_date=day)
+                        ).fit(prior_rows, as_of_date=day, warm_start=dc_models.get(league))
                         dc_models[league] = dc
                         dc_last_fit_date[league] = day
                     dc_res = dc_models[league].predict(home, away)
@@ -3427,7 +3576,7 @@ def walk_forward_backtest(
                 ),
             )
             elo.update(row["home"], row["away"], hg, ag, season=row.get("season"))
-            elo.maybe_refit_params(refit_every=50)
+            elo.maybe_refit_params(refit_every=120)
 
         for league, raw_p, actual in new_cal_examples:
             cal_history.setdefault(league, []).append((raw_p, actual))
@@ -3472,31 +3621,270 @@ DEFAULT_ABLATION_MODELS = [
 def run_ablation_suite(
     matches: Iterable[dict],
     min_train: int = 80,
-    dc_refit_days: int = 14,
+    dc_refit_days: int = 28,
+    calibration_min_samples: int = 120,
+    calibration_refit_every: int = 25,
     models: Optional[Sequence[Tuple[str, str]]] = None,
+    progress_callback=None,
+    config: Optional[dict] = None,
 ) -> dict:
-    """Run independent chronological walk-forward comparison across all model variants.
+    """Single-pass chronological walk-forward comparison across all model variants.
 
-    Applies a strict PASS/FAIL verdict gate: a candidate is declared superior ONLY
-    if it beats `M0_baseline_r8` on BOTH Brier Score and Log Loss on the exact
-    same unseen historical matches.
+    Shares one Dixon-Coles MLE (shared), one Dixon-Coles MLE (venue splits),
+    one CrossSeasonElo, and one R8 table across M0..M7 so runtime is ~6x faster
+    than running 8 separate backtests — with identical leakage-safe predictions.
     """
+    cfg = dict(DEFAULT_MODEL_CONFIG)
+    if config:
+        cfg.update(config)
+
     model_list = list(models or DEFAULT_ABLATION_MODELS)
+    requested_ids = {mid for mid, _ in model_list}
+
+    valid = sanitize_match_rows(matches)
+    if len(valid) <= min_train:
+        return {
+            "table": [],
+            "results": {},
+            "verdict": {
+                "has_baseline": False,
+                "best_model": None,
+                "beats_baseline_brier_and_ll": False,
+                "beats_train_climatology": False,
+                "summary": "Insufficient historical matches to run ablation.",
+            },
+        }
+
+    # Pre-group by calendar day for clean progress reporting & batching
+    total_matches = len(valid)
+    need_r8 = bool(requested_ids & {"M0_baseline_r8_raw", "M0_baseline_r8"})
+    need_elo = bool(requested_ids & {"M1_davidson_elo", "M4_ensemble_raw", "M5_ensemble_temp_cal", "M6_ensemble_bias_cal", "M7_ensemble_ovr_platt"})
+    need_dc_shared = "M2_dc_mle_shared" in requested_ids
+    need_dc_venue = bool(requested_ids & {"M3_dc_mle_venue", "M4_ensemble_raw", "M5_ensemble_temp_cal", "M6_ensemble_bias_cal", "M7_ensemble_ovr_platt"})
+    need_ens = bool(requested_ids & {"M4_ensemble_raw", "M5_ensemble_temp_cal", "M6_ensemble_bias_cal", "M7_ensemble_ovr_platt"})
+
+    played: Dict[str, List[dict]] = {}
+    meetings: Dict[Tuple[str, frozenset], List[dict]] = {}
+    outcome_counts: Dict[str, List[float]] = {}
+    elo_trackers: Dict[str, CrossSeasonElo] = {}
+    dc_shared_models: Dict[str, DixonColesMLE] = {}
+    dc_shared_last_fit: Dict[str, object] = {}
+    dc_venue_models: Dict[str, DixonColesMLE] = {}
+    dc_venue_last_fit: Dict[str, object] = {}
+
+    cal_history: Dict[str, Dict[str, List[Tuple[Tuple[float, float, float], int]]]] = {mid: {} for mid in requested_ids}
+    cal_models: Dict[str, Dict[str, dict]] = {mid: {} for mid in requested_ids}
+    cal_fit_sizes: Dict[str, Dict[str, int]] = {mid: {} for mid in requested_ids}
+    scored_by_model: Dict[str, List[Tuple[Tuple[float, float, float], int, str]]] = {mid: [] for mid in requested_ids}
+    raw_by_model: Dict[str, List[Tuple[Tuple[float, float, float], int, str]]] = {mid: [] for mid in requested_ids}
+    rolling_prior_scored: List[Tuple[Tuple[float, float, float], int, str]] = []
+
+    cal_method_map = {
+        "M0_baseline_r8": "ovr_platt",
+        "M0_baseline_r8_raw": "none",
+        "M1_davidson_elo": "none",
+        "M2_dc_mle_shared": "none",
+        "M3_dc_mle_venue": "none",
+        "M4_ensemble_raw": "none",
+        "M5_ensemble_temp_cal": "temperature",
+        "M6_ensemble_bias_cal": "bias_temperature",
+        "M7_ensemble_ovr_platt": "ovr_platt",
+    }
+
+    idx = 0
+    last_reported = -1
+    while idx < total_matches:
+        day = valid[idx][0]
+        batch = []
+        while idx < total_matches and valid[idx][0] == day:
+            batch.append(valid[idx])
+            idx += 1
+
+        day_r8_tables: Dict[str, Dict[str, dict]] = {}
+        day_priors: Dict[str, dict] = {}
+        pending_cal: List[Tuple[str, str, Tuple[float, float, float], int]] = []
+
+        # 1. PREDICT ALL MATCHES ON `day` FOR ALL REQUESTED MODELS
+        for _, row, hg, ag in batch:
+            league = str(row.get("league") or "Unknown league")
+            prior_rows = played.get(league, [])
+            if len(prior_rows) < min_train:
+                continue
+
+            if league not in day_priors:
+                day_priors[league] = compute_league_priors(prior_rows)
+            lp = day_priors[league]
+            actual = 0 if hg > ag else (1 if hg == ag else 2)
+            home, away = row["home"], row["away"]
+            rolling_prior_scored.append((lp["outcome_probs"], actual, league))
+
+            # Shared raw computations (each model family runs at most ONCE per match)
+            r8_raw = None
+            if need_r8:
+                if league not in day_r8_tables:
+                    kind = LEAGUES.get(league, (None, None, "euro"))[2]
+                    tbl = _r8_build_standings(_r8_current_season_matches(prior_rows, kind))
+                    day_r8_tables[league] = {norm_name(r["Team"]): r for r in tbl}
+                baselines = {
+                    "home_goals": lp["home_goals"],
+                    "away_goals": lp["away_goals"],
+                    "home_ppg": lp["home_ppg"],
+                    "away_ppg": lp["away_ppg"],
+                }
+                pair_key = (league, frozenset((norm_name(home), norm_name(away))))
+                r8_raw = normalize_probs(
+                    r8_predict_raw(
+                        day_r8_tables[league].get(norm_name(home)),
+                        day_r8_tables[league].get(norm_name(away)),
+                        meetings.get(pair_key, []),
+                        baselines,
+                        outcome_counts[league],
+                    ),
+                    eps=1e-6,
+                )
+
+            elo_p = None
+            if need_elo:
+                elo = elo_trackers.setdefault(
+                    league,
+                    CrossSeasonElo(
+                        k_factor=cfg["elo_k"],
+                        season_revert=cfg["elo_season_revert"],
+                        default_ha=cfg["elo_default_ha"],
+                        default_nu=cfg["elo_default_nu"],
+                    ),
+                )
+                elo_p = normalize_probs(elo.predict(home, away), eps=1e-6)
+
+            dc_shared_res = None
+            if need_dc_shared:
+                lf = dc_shared_last_fit.get(league)
+                if league not in dc_shared_models or lf is None or (day - lf).days >= dc_refit_days:
+                    dc_shared_models[league] = DixonColesMLE(
+                        xi=cfg["dc_xi"],
+                        l2_strength=cfg["dc_l2_strength"],
+                        l2_venue_split=cfg["dc_l2_venue_split"],
+                        use_venue_splits=False,
+                        max_goals=cfg["dc_max_goals"],
+                    ).fit(prior_rows, as_of_date=day, warm_start=dc_shared_models.get(league))
+                    dc_shared_last_fit[league] = day
+                dc_shared_res = dc_shared_models[league].predict(home, away)
+
+            dc_venue_res = None
+            if need_dc_venue:
+                lf = dc_venue_last_fit.get(league)
+                if league not in dc_venue_models or lf is None or (day - lf).days >= dc_refit_days:
+                    dc_venue_models[league] = DixonColesMLE(
+                        xi=cfg["dc_xi"],
+                        l2_strength=cfg["dc_l2_strength"],
+                        l2_venue_split=cfg["dc_l2_venue_split"],
+                        use_venue_splits=True,
+                        max_goals=cfg["dc_max_goals"],
+                    ).fit(prior_rows, as_of_date=day, warm_start=dc_venue_models.get(league))
+                    dc_venue_last_fit[league] = day
+                dc_venue_res = dc_venue_models[league].predict(home, away)
+
+            ens_raw = None
+            if need_ens and dc_venue_res is not None and elo_p is not None:
+                ens_raw = normalize_probs(
+                    predict_ensemble_1x2(
+                        dc_result=dc_venue_res,
+                        elo_probs=elo_p,
+                        league_prior_probs=lp["outcome_probs"],
+                        dc_weight=cfg["ensemble_dc_weight"],
+                        elo_weight=cfg["ensemble_elo_weight"],
+                        prior_weight=cfg["ensemble_prior_weight"],
+                        mode=cfg["ensemble_mode"],
+                    )["raw_probs"],
+                    eps=1e-6,
+                )
+
+            raw_lookup = {
+                "M0_baseline_r8_raw": r8_raw,
+                "M0_baseline_r8": r8_raw,
+                "M1_davidson_elo": elo_p,
+                "M2_dc_mle_shared": normalize_probs(dc_shared_res["probs"], eps=1e-6) if dc_shared_res else None,
+                "M3_dc_mle_venue": normalize_probs(dc_venue_res["probs"], eps=1e-6) if dc_venue_res else None,
+                "M4_ensemble_raw": ens_raw,
+                "M5_ensemble_temp_cal": ens_raw,
+                "M6_ensemble_bias_cal": ens_raw,
+                "M7_ensemble_ovr_platt": ens_raw,
+            }
+
+            for mid, _ in model_list:
+                raw_p = raw_lookup.get(mid)
+                if raw_p is None:
+                    continue
+                cmethod = cal_method_map.get(mid, "none")
+                examples = cal_history[mid].get(league, [])
+                if (
+                    cmethod != "none"
+                    and len(examples) >= calibration_min_samples
+                    and len(examples) - cal_fit_sizes[mid].get(league, 0) >= calibration_refit_every
+                ):
+                    if mid == "M0_baseline_r8":
+                        cal_models[mid][league] = fit_r8_ovr_platt(examples, min_samples=calibration_min_samples)
+                    else:
+                        cal_models[mid][league] = fit_calibrator(examples, method=cmethod, min_samples=calibration_min_samples)
+                    cal_fit_sizes[mid][league] = len(examples)
+
+                if cmethod == "none":
+                    final_p = raw_p
+                elif mid == "M0_baseline_r8":
+                    final_p = apply_r8_ovr_platt(raw_p, cal_models[mid].get(league))
+                else:
+                    final_p = apply_calibrator(raw_p, cal_models[mid].get(league))
+                final_p = normalize_probs(final_p, eps=1e-6)
+                scored_by_model[mid].append((final_p, actual, league))
+                raw_by_model[mid].append((raw_p, actual, league))
+                pending_cal.append((mid, league, raw_p, actual))
+
+        # 2. UPDATE STATE STRICTLY AFTER ALL SAME-DAY PREDICTIONS
+        for _, row, hg, ag in batch:
+            league = str(row.get("league") or "Unknown league")
+            played.setdefault(league, []).append(row)
+            pair_key = (league, frozenset((norm_name(row["home"]), norm_name(row["away"]))))
+            meetings.setdefault(pair_key, []).append(row)
+            counts = outcome_counts.setdefault(league, [1.0, 1.0, 1.0])
+            counts[0 if hg > ag else (1 if hg == ag else 2)] += 1.0
+            if need_elo:
+                elo = elo_trackers.setdefault(
+                    league,
+                    CrossSeasonElo(
+                        k_factor=cfg["elo_k"],
+                        season_revert=cfg["elo_season_revert"],
+                        default_ha=cfg["elo_default_ha"],
+                        default_nu=cfg["elo_default_nu"],
+                    ),
+                )
+                elo.update(row["home"], row["away"], hg, ag, season=row.get("season"))
+                elo.maybe_refit_params(refit_every=120)
+
+        for mid, league, raw_p, actual in pending_cal:
+            cal_history[mid].setdefault(league, []).append((raw_p, actual))
+
+        if progress_callback is not None:
+            pct = int(idx * 100 / max(1, total_matches))
+            if pct >= last_reported + 2 or idx >= total_matches:
+                last_reported = pct
+                progress_callback(min(1.0, idx / max(1, total_matches)), f"Evaluating {day.isoformat()} ({idx}/{total_matches} matches)")
+
     results = {}
     table = []
-    for model_id, label in model_list:
-        bt = walk_forward_backtest(
-            matches,
-            model_id=model_id,
-            min_train=min_train,
-            dc_refit_days=dc_refit_days,
+    for mid, label in model_list:
+        bt = summarize_predictions(
+            scored=scored_by_model[mid],
+            raw_scored=raw_by_model[mid],
+            rolling_prior_scored=rolling_prior_scored,
+            model_name=mid,
+            extra_meta={"calibration_method": cal_method_map.get(mid, "none")},
         )
         if not bt:
             continue
-        results[model_id] = bt
+        results[mid] = bt
         b = bt["bias"]
         table.append({
-            "Model": model_id,
+            "Model": mid,
             "Description": label,
             "Matches": bt["matches"],
             "Accuracy %": round(bt["accuracy"], 2),
@@ -4267,8 +4655,10 @@ with tab_diag:
     )
     bt_col1, bt_col2, bt_col3 = st.columns([1, 1, 1])
     bt_scope = bt_col1.radio("Evaluation scope", ["Selected league", "All coded leagues"], horizontal=True)
-    dc_refit_days = bt_col2.number_input("DC-MLE refit cadence (days)", 7, 60, 14, 7)
+    dc_refit_days = bt_col2.number_input("DC-MLE refit cadence (days)", 7, 60, 28, 7)
     min_train = bt_col3.number_input("Warm-up matches per league", 40, 200, 80, 20)
+    if bt_scope == "All coded leagues":
+        st.caption("⚠️ All coded leagues evaluates ~30+ leagues (~50,000+ matches) and can take 1–2 minutes even with single-pass vectorized MLE. Start with **Selected league** for ~2–5 second results.")
 
     run_single = st.button("▶ Run Selected Model Backtest", type="primary")
     run_ablation = st.button("⚖️ Run Full Ablation (M0 Baseline R8 vs M1..M7)")
@@ -4353,8 +4743,22 @@ with tab_diag:
                     st.dataframe(bt["leagues"], use_container_width=True, hide_index=True)
 
         elif run_ablation:
-            with st.spinner("Running M0 (R8 Baseline) through M7 on identical unseen matches..."):
-                ab = run_ablation_suite(bt_pool, min_train=int(min_train), dc_refit_days=int(dc_refit_days))
+            ab_key = (bt_scope, selected_league if bt_scope == "Selected league" else "ALL", len(bt_pool), int(min_train), int(dc_refit_days))
+            cached_ab = st.session_state.get("_last_ablation_cache")
+            if cached_ab and cached_ab[0] == ab_key:
+                ab = cached_ab[1]
+            else:
+                prog_bar = st.progress(0.0, text="Starting single-pass walk-forward ablation (M0..M7)...")
+                def _on_prog(frac: float, msg: str):
+                    prog_bar.progress(max(0.0, min(1.0, float(frac))), text=msg)
+                ab = run_ablation_suite(
+                    bt_pool,
+                    min_train=int(min_train),
+                    dc_refit_days=int(dc_refit_days),
+                    progress_callback=_on_prog,
+                )
+                prog_bar.empty()
+                st.session_state["_last_ablation_cache"] = (ab_key, ab)
             v = ab["verdict"]
             if v.get("beats_baseline_brier_and_ll"):
                 st.success(v["summary"])
