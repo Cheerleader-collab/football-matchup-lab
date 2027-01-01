@@ -44,6 +44,63 @@ MACKOLIK_LIVE_DATA = "https://goapi.mackolik.com/livedata"
 MACKOLIK_MATCH_URL = "https://arsiv.mackolik.com/Match/Default.aspx?id={}"
 ODDSTAKE_TIPS_URL = "https://oddstake.com/tips/"
 SOFASCORE_BASE = "https://www.sofascore.com/api/v1"
+THE_ODDS_API_BASE = "https://api.the-odds-api.com/v4/sports"
+API_FOOTBALL_BASE = "https://v3.football.api-sports.io"
+
+# Small alias map for API-Football /leagues matching (avoids hardcoded stale IDs)
+API_FOOTBALL_COUNTRY_MAP = {
+    "South Korea": "South-Korea",
+    "Saudi Arabia": "Saudi-Arabia",
+}
+API_FOOTBALL_NAME_ALIASES = {
+    "mls": ("major league soccer",),
+    "la liga": ("la liga", "primera division"),
+    "segunda division": ("segunda division", "laliga 2", "la liga 2"),
+    "pro league": ("jupiler pro league", "pro league"),
+    "challenger pro league": ("challenger pro league", "first division b"),
+    "a-league men": ("a-league", "a-league men"),
+    "liga profesional": ("liga profesional argentina", "liga profesional"),
+    "primera nacional": ("primera nacional", "primera b nacional"),
+    "serie a": ("serie a",),
+    "serie b": ("serie b",),
+    "super lig": ("super lig",),
+    "super league": ("super league 1", "super league"),
+    "1. lig": ("1. lig", "tff 1. lig"),
+    "j1 league": ("j1 league",),
+    "j2 league": ("j2 league",),
+    "k league 1": ("k league 1",),
+    "k league 2": ("k league 2",),
+    "liga 1": ("liga i", "liga 1"),
+    "liga 2": ("liga ii", "liga 2"),
+    "liga de expansion mx": ("liga de expansion mx",),
+    "ekstraklasa": ("ekstraklasa",),
+    "i liga": ("i liga",),
+    "first league": ("first league", "fnl"),
+}
+
+# Verified The Odds API v4 soccer sport keys (used when ODDS_API_KEY is supplied)
+THE_ODDS_API_KEYS = {
+    "England - Premier League": "soccer_epl",
+    "England - Championship": "soccer_efl_champ",
+    "England - League One": "soccer_england_league1",
+    "England - League Two": "soccer_england_league2",
+    "Scotland - Premiership": "soccer_spl",
+    "Spain - La Liga": "soccer_spain_la_liga",
+    "Spain - Segunda Division": "soccer_spain_segunda_division",
+    "Italy - Serie A": "soccer_italy_serie_a",
+    "Italy - Serie B": "soccer_italy_serie_b",
+    "Germany - Bundesliga": "soccer_germany_bundesliga",
+    "Germany - 2. Bundesliga": "soccer_germany_bundesliga2",
+    "France - Ligue 1": "soccer_france_ligue_one",
+    "France - Ligue 2": "soccer_france_ligue_two",
+    "Netherlands - Eredivisie": "soccer_netherlands_eredivisie",
+    "Portugal - Primeira Liga": "soccer_portugal_primeira_liga",
+    "Belgium - Pro League": "soccer_belgium_first_div",
+    "Turkey - Super Lig": "soccer_turkey_super_league",
+    "USA - MLS": "soccer_usa_mls",
+    "Brazil - Serie A": "soccer_brazil_campeonato",
+    "Brazil - Serie B": "soccer_brazil_serie_b",
+}
 
 ALL_SEASONS = ["2627", "2526", "2425", "2324", "2223", "2122", "2021", "1920", "1819", "1718"]
 
@@ -262,13 +319,15 @@ def match_is_completed(status_value) -> bool:
     return bool(re.search(r"(?:^| )(?:finished|complete|final|ft|full time|aet|after extra time|after penalties)(?:$| )", status_text))
 
 
-def fetch_url_content(url: str, timeout: int = 6) -> str:
+def fetch_url_content(url: str, timeout: int = 6, extra_headers: dict | None = None) -> str:
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/125.0 Safari/537.36",
         "Accept": "application/json,text/plain,text/html,*/*",
         "Accept-Language": "en-US,en;q=0.9",
         "Accept-Encoding": "gzip, identity",
     }
+    if extra_headers:
+        headers.update(extra_headers)
     req = urllib.request.Request(url, headers=headers)
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         raw = resp.read()
@@ -690,9 +749,312 @@ def fetch_oddstake_tips(date_iso: str) -> dict:
     return out
 
 
+@st.cache_data(ttl=21600, show_spinner=False)
+def fetch_the_odds_api_league(league_name: str, api_key: str) -> dict:
+    """Fetch upcoming pre-match 1X2 + O/U 2.5 odds from The Odds API v4.
+
+    One cached call covers ALL upcoming fixtures for the league (6h TTL) so
+    browsing match dates does not burn extra free-tier credits (2 credits/call:
+    h2h + totals in region=eu). Never fabricates missing outcomes.
+    """
+    out: dict[tuple[str, str, str], dict] = {}
+    sport_key = THE_ODDS_API_KEYS.get(league_name)
+    key = (api_key or "").strip()
+    if not sport_key or not key:
+        return out
+    params = urlencode({
+        "apiKey": key,
+        "regions": "eu",
+        "markets": "h2h,totals",
+        "oddsFormat": "decimal",
+    })
+    url = f"{THE_ODDS_API_BASE}/{sport_key}/odds/?{params}"
+    try:
+        payload = json.loads(fetch_url_content(url, timeout=8))
+    except Exception:
+        return out
+    if not isinstance(payload, list):
+        return out
+
+    preferred_books = ("pinnacle", "betfair_ex_eu", "marathonbet", "onexbet", "unibet_eu")
+    for ev in payload:
+        home = str(ev.get("home_team") or "").strip()
+        away = str(ev.get("away_team") or "").strip()
+        commence = str(ev.get("commence_time") or "").strip()
+        if not home or not away or len(commence) < 10:
+            continue
+        ev_date = commence[:10]
+        try:
+            dt = datetime.fromisoformat(commence.replace("Z", "+00:00"))
+            dt = dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+            kickoff = dt.strftime("%H:%M UTC")
+        except (TypeError, ValueError):
+            kickoff = "Scheduled"
+        books = ev.get("bookmakers") or []
+        if not isinstance(books, list) or not books:
+            continue
+        books_sorted = sorted(
+            books,
+            key=lambda b: preferred_books.index(b.get("key", "")) if b.get("key", "") in preferred_books else len(preferred_books),
+        )
+        ms1 = ms0 = ms2 = u25 = o25 = None
+        provider_name = None
+        for bk in books_sorted:
+            mkts = bk.get("markets") or []
+            b_title = str(bk.get("title") or bk.get("key") or "The Odds API")
+            if ms1 is None:
+                h2h = next((m for m in mkts if m.get("key") == "h2h"), None)
+                if h2h:
+                    outs = h2h.get("outcomes") or []
+                    p1 = px = p2 = None
+                    for o in outs:
+                        nm = str(o.get("name") or "").strip()
+                        pr = parse_price(o.get("price"))
+                        if not pr:
+                            continue
+                        if nm.lower() == "draw":
+                            px = pr
+                        elif teams_equal(nm, home):
+                            p1 = pr
+                        elif teams_equal(nm, away):
+                            p2 = pr
+                    if p1 and px and p2:
+                        ms1, ms0, ms2 = p1, px, p2
+                        provider_name = f"{b_title} (The Odds API)"
+            if u25 is None or o25 is None:
+                tot = next((m for m in mkts if m.get("key") == "totals"), None)
+                if tot:
+                    bu = bo = None
+                    for o in tot.get("outcomes") or []:
+                        try:
+                            pt = float(o.get("point"))
+                        except (TypeError, ValueError):
+                            continue
+                        if abs(pt - 2.5) > 1e-6:
+                            continue
+                        nm = str(o.get("name") or "").strip().lower()
+                        pr = parse_price(o.get("price"))
+                        if not pr:
+                            continue
+                        if nm == "under":
+                            bu = pr
+                        elif nm == "over":
+                            bo = pr
+                    if bu and bo:
+                        u25, o25 = bu, bo
+            if ms1 is not None and u25 is not None and o25 is not None:
+                break
+        if (ms1 and ms0 and ms2) or (u25 and o25):
+            out[(ev_date, norm_name(home), norm_name(away))] = {
+                "home": home, "away": away, "kickoff": kickoff,
+                "ms1": ms1, "ms0": ms0, "ms2": ms2,
+                "u25": u25, "o25": o25,
+                "provider": provider_name or "The Odds API",
+            }
+    return out
+
+
+@st.cache_data(ttl=604800, show_spinner=False)
+def _api_football_resolve_league(league_name: str, api_key: str) -> tuple[int | None, int | None]:
+    """Resolve current API-Football (league_id, season) dynamically (7-day cache).
+
+    Avoids stale hardcoded IDs and covers all 64 global & lower-tier leagues.
+    Uses 1 request per country/league per week.
+    """
+    key = (api_key or "").strip()
+    if not key or " - " not in league_name:
+        return None, None
+    country_raw, target_raw = [p.strip() for p in league_name.split(" - ", 1)]
+    country_q = API_FOOTBALL_COUNTRY_MAP.get(country_raw, country_raw)
+    headers = {"x-apisports-key": key}
+    url = f"{API_FOOTBALL_BASE}/leagues?{urlencode({'country': country_q, 'current': 'true'})}"
+    try:
+        payload = json.loads(fetch_url_content(url, timeout=8, extra_headers=headers))
+    except Exception:
+        return None, None
+    items = payload.get("response") if isinstance(payload, dict) else None
+    if not isinstance(items, list) or not items:
+        return None, None
+
+    t_norm = norm_name(target_raw)
+    alias_norms = tuple(norm_name(a) for a in API_FOOTBALL_NAME_ALIASES.get(target_raw.lower(), ()))
+    best_score = -1
+    best_pair: tuple[int | None, int | None] = (None, None)
+    for item in items:
+        lg = item.get("league") or {}
+        if str(lg.get("type") or "").lower() != "league":
+            continue
+        lid = lg.get("id")
+        a_name = str(lg.get("name") or "")
+        a_norm = norm_name(a_name)
+        if not lid or not a_norm:
+            continue
+        seasons = item.get("seasons") or []
+        cur_season = next((s.get("year") for s in seasons if s.get("current") is True and s.get("year")), None)
+        if cur_season is None and seasons:
+            cur_season = max((int(s.get("year")) for s in seasons if s.get("year")), default=None)
+        if cur_season is None:
+            continue
+
+        score = -1
+        if a_norm == t_norm:
+            score = 100
+        elif a_norm in alias_norms:
+            score = 95
+        elif t_norm and t_norm in a_norm:
+            score = 80 - min(40, abs(len(a_norm) - len(t_norm)))
+        elif alias_norms and any(al in a_norm for al in alias_norms):
+            score = 70 - min(30, abs(len(a_norm) - len(t_norm)))
+
+        if score > best_score:
+            best_score = score
+            best_pair = (int(lid), int(cur_season))
+    return best_pair
+
+
+@st.cache_data(ttl=21600, show_spinner=False)
+def fetch_api_football_date(league_name: str, date_iso: str, api_key: str) -> dict:
+    """Fetch fixtures + pre-match 1X2 & O/U 2.5 odds from API-Football v3.
+
+    Uses ~2 requests per league/date (1 /fixtures + 1 /odds for the whole
+    league slate), cached 6h to preserve the 100 req/day free tier.
+    Joins odds strictly by fixture_id and never fabricates missing outcomes.
+    """
+    out: dict[tuple[str, str], dict] = {}
+    key = (api_key or "").strip()
+    if not key:
+        return out
+    lid, season = _api_football_resolve_league(league_name, key)
+    if lid is None or season is None:
+        return out
+    headers = {"x-apisports-key": key}
+
+    # 1. Fixtures for league + season + date
+    fx_url = f"{API_FOOTBALL_BASE}/fixtures?{urlencode({'league': lid, 'season': season, 'date': date_iso})}"
+    try:
+        fx_payload = json.loads(fetch_url_content(fx_url, timeout=8, extra_headers=headers))
+    except Exception:
+        return out
+    fx_list = fx_payload.get("response") if isinstance(fx_payload, dict) else None
+    if not isinstance(fx_list, list) or not fx_list:
+        return out
+
+    by_id: dict[int, dict] = {}
+    for row in fx_list:
+        fx = row.get("fixture") or {}
+        fid = fx.get("id")
+        teams = row.get("teams") or {}
+        home = str((teams.get("home") or {}).get("name") or "").strip()
+        away = str((teams.get("away") or {}).get("name") or "").strip()
+        if not fid or not home or not away:
+            continue
+        date_str = str(fx.get("date") or "")
+        try:
+            dt = datetime.fromisoformat(date_str.replace("Z", "+00:00"))
+            dt = dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+            kickoff = dt.strftime("%H:%M UTC")
+        except (TypeError, ValueError):
+            kickoff = "Scheduled"
+        st_short = str((fx.get("status") or {}).get("short") or "").upper()
+        goals = row.get("goals") or {}
+        done = st_short in ("FT", "AET", "PEN")
+        by_id[int(fid)] = {
+            "home": home, "away": away, "kickoff": kickoff,
+            "completed": done,
+            "home_score": parse_score(goals.get("home")) if done else None,
+            "away_score": parse_score(goals.get("away")) if done else None,
+            "ms1": None, "ms0": None, "ms2": None,
+            "u25": None, "o25": None,
+            "provider": None,
+        }
+    if not by_id:
+        return out
+
+    # 2. Pre-match odds for the whole league date in ONE request
+    odds_url = f"{API_FOOTBALL_BASE}/odds?{urlencode({'league': lid, 'season': season, 'date': date_iso})}"
+    try:
+        odds_payload = json.loads(fetch_url_content(odds_url, timeout=8, extra_headers=headers))
+    except Exception:
+        odds_payload = {}
+    odds_list = odds_payload.get("response") if isinstance(odds_payload, dict) else []
+    preferred_books = ("pinnacle", "bet365", "1xbet", "marathonbet", "unibet", "bwin")
+    if isinstance(odds_list, list):
+        for o_row in odds_list:
+            fid = (o_row.get("fixture") or {}).get("id")
+            if fid is None or int(fid) not in by_id:
+                continue
+            entry = by_id[int(fid)]
+            books = o_row.get("bookmakers") or []
+            if not isinstance(books, list):
+                continue
+            books_sorted = sorted(
+                books,
+                key=lambda b: next(
+                    (idx for idx, pb in enumerate(preferred_books) if pb in str(b.get("name") or "").lower()),
+                    len(preferred_books),
+                ),
+            )
+            for bk in books_sorted:
+                b_name = str(bk.get("name") or "API-Football")
+                for bet in bk.get("bets") or []:
+                    bid = bet.get("id")
+                    bname = str(bet.get("name") or "").strip().lower()
+                    vals = bet.get("values") or []
+                    if entry["ms1"] is None and (bid == 1 or bname == "match winner"):
+                        p1 = px = p2 = None
+                        for v in vals:
+                            vl = str(v.get("value") or "").strip().lower()
+                            pr = parse_price(v.get("odd"))
+                            if not pr:
+                                continue
+                            if vl in ("home", "1"):
+                                p1 = pr
+                            elif vl in ("draw", "x", "0"):
+                                px = pr
+                            elif vl in ("away", "2"):
+                                p2 = pr
+                        if p1 and px and p2:
+                            entry["ms1"], entry["ms0"], entry["ms2"] = p1, px, p2
+                            entry["provider"] = f"{b_name} (API-Football)"
+                    elif (entry["u25"] is None or entry["o25"] is None) and (bid == 5 or bname == "goals over/under"):
+                        bu = bo = None
+                        for v in vals:
+                            vl = str(v.get("value") or "").strip().lower()
+                            hc = str(v.get("handicap") or "").strip()
+                            pr = parse_price(v.get("odd"))
+                            if not pr:
+                                continue
+                            if vl == "over 2.5" or (vl == "over" and hc in ("2.5", "2.50")):
+                                bo = pr
+                            elif vl == "under 2.5" or (vl == "under" and hc in ("2.5", "2.50")):
+                                bu = pr
+                        if bu and bo:
+                            entry["u25"], entry["o25"] = bu, bo
+                if entry["ms1"] is not None and entry["u25"] is not None and entry["o25"] is not None:
+                    break
+
+    for entry in by_id.values():
+        out[(norm_name(entry["home"]), norm_name(entry["away"]))] = entry
+    return out
+
+
 @st.cache_data(ttl=900, show_spinner=False)
-def fetch_fixtures_for_league(league_name: str, date_yyyymmdd: str, date_iso: str) -> list[dict]:
+def fetch_fixtures_for_league(
+    league_name: str,
+    date_yyyymmdd: str,
+    date_iso: str,
+    odds_api_key: str = "",
+    api_football_key: str = "",
+) -> list[dict]:
     slug, _, _ = LEAGUES[league_name]
+    odds_api_map = fetch_the_odds_api_league(league_name, odds_api_key) if odds_api_key else {}
+    has_oa_for_date = any(ev_d == date_iso for (ev_d, _, _) in odds_api_map)
+    # Conserve API-Football 100/day quota: call it for lower/unmapped leagues or when The Odds API returned nothing for this date
+    api_fb_map = (
+        fetch_api_football_date(league_name, date_iso, api_football_key)
+        if (api_football_key and not has_oa_for_date)
+        else {}
+    )
     sofa_events = fetch_sofascore_events(date_iso)
     oddstake_map = fetch_oddstake_tips(date_iso)
     by_pair: dict[tuple, dict] = {}
@@ -748,6 +1110,26 @@ def fetch_fixtures_for_league(league_name: str, date_yyyymmdd: str, date_iso: st
                 "home_score": sofa.get("home_score"), "away_score": sofa.get("away_score"),
             }
 
+    for (ev_date, _, _), oa in odds_api_map.items():
+        if ev_date != date_iso:
+            continue
+        existing = next((k for k, v in by_pair.items() if teams_equal(v["home"], oa["home"]) and teams_equal(v["away"], oa["away"])), None)
+        if existing is None:
+            by_pair[(norm_name(oa["home"]), norm_name(oa["away"]))] = {
+                "home": oa["home"], "away": oa["away"], "kickoff": oa.get("kickoff", "Scheduled"),
+                "odds": None, "completed": False,
+                "home_score": None, "away_score": None,
+            }
+
+    for _, af in api_fb_map.items():
+        existing = next((k for k, v in by_pair.items() if teams_equal(v["home"], af["home"]) and teams_equal(v["away"], af["away"])), None)
+        if existing is None:
+            by_pair[(norm_name(af["home"]), norm_name(af["away"]))] = {
+                "home": af["home"], "away": af["away"], "kickoff": af.get("kickoff", "Scheduled"),
+                "odds": None, "completed": af.get("completed", False),
+                "home_score": af.get("home_score"), "away_score": af.get("away_score"),
+            }
+
     fallback = fetch_mackolik_odds(date_iso, tuple((v["home"], v["away"]) for v in by_pair.values()))
     fixtures = []
     for item in by_pair.values():
@@ -757,11 +1139,35 @@ def fetch_fixtures_for_league(league_name: str, date_yyyymmdd: str, date_iso: st
             item["completed"] = True
             item["home_score"] = sofa["home_score"]
             item["away_score"] = sofa["away_score"]
-        # Priority: 1. Oddstake (primary), 2. ESPN, 3. SofaScore, 4. Mackolik
+        # Priority: 1. The Odds API, 2. API-Football (all 64 / lower leagues), 3. Oddstake, 4. ESPN, 5. SofaScore, 6. Mackolik
+        oa_entry = next(
+            (v for (ev_d, h_k, a_k), v in odds_api_map.items() if ev_d == date_iso and teams_equal(h_k, home) and teams_equal(a_k, away)),
+            None,
+        )
+        af_entry = next(
+            (v for (h_k, a_k), v in api_fb_map.items() if teams_equal(h_k, home) and teams_equal(a_k, away)),
+            None,
+        )
+        if af_entry and af_entry.get("completed") and af_entry.get("home_score") is not None and af_entry.get("away_score") is not None:
+            item["completed"] = True
+            item["home_score"] = af_entry["home_score"]
+            item["away_score"] = af_entry["away_score"]
         os_key = next((k for k in oddstake_map if teams_equal(k[0], home) and teams_equal(k[1], away)), None)
         os_entry = oddstake_map[os_key] if os_key else None
         odds = None
-        if os_entry and os_entry.get("ms1") and os_entry.get("ms0") and os_entry.get("ms2"):
+        if oa_entry and oa_entry.get("ms1") and oa_entry.get("ms0") and oa_entry.get("ms2"):
+            odds = {
+                "ms1": oa_entry["ms1"], "ms0": oa_entry["ms0"], "ms2": oa_entry["ms2"],
+                "u25": oa_entry.get("u25"), "o25": oa_entry.get("o25"),
+                "provider": oa_entry.get("provider", "The Odds API"),
+            }
+        if not odds and af_entry and af_entry.get("ms1") and af_entry.get("ms0") and af_entry.get("ms2"):
+            odds = {
+                "ms1": af_entry["ms1"], "ms0": af_entry["ms0"], "ms2": af_entry["ms2"],
+                "u25": af_entry.get("u25"), "o25": af_entry.get("o25"),
+                "provider": af_entry.get("provider") or "API-Football",
+            }
+        if not odds and os_entry and os_entry.get("ms1") and os_entry.get("ms0") and os_entry.get("ms2"):
             odds = {
                 "ms1": os_entry["ms1"], "ms0": os_entry["ms0"], "ms2": os_entry["ms2"],
                 "u25": os_entry.get("u25"), "o25": os_entry.get("o25"),
@@ -775,19 +1181,28 @@ def fetch_fixtures_for_league(league_name: str, date_yyyymmdd: str, date_iso: st
             mk = next((k for k in fallback if teams_equal(k[0], home) and teams_equal(k[1], away)), None)
             if mk:
                 odds = fallback[mk]
-        # Fill missing O/U 2.5 from Oddstake if Oddstake supplied it separately
-        if odds and os_entry:
-            if not odds.get("u25") and os_entry.get("u25"):
-                odds["u25"] = os_entry["u25"]
-            if not odds.get("o25") and os_entry.get("o25"):
-                odds["o25"] = os_entry["o25"]
+        # Fill missing O/U 2.5 from any higher-priority source that supplied it separately
+        for extra in (oa_entry, af_entry, os_entry):
+            if odds and extra:
+                if not odds.get("u25") and extra.get("u25"):
+                    odds["u25"] = extra["u25"]
+                if not odds.get("o25") and extra.get("o25"):
+                    odds["o25"] = extra["o25"]
         if odds:
             ms1, ms0, ms2, u25, o25 = odds["ms1"], odds["ms0"], odds["ms2"], odds.get("u25"), odds.get("o25")
             has_live, src = True, odds.get("provider", "Live odds")
         else:
             ms1 = ms0 = ms2 = None
-            u25 = os_entry.get("u25") if os_entry else None
-            o25 = os_entry.get("o25") if os_entry else None
+            u25 = (
+                (oa_entry.get("u25") if oa_entry else None)
+                or (af_entry.get("u25") if af_entry else None)
+                or (os_entry.get("u25") if os_entry else None)
+            )
+            o25 = (
+                (oa_entry.get("o25") if oa_entry else None)
+                or (af_entry.get("o25") if af_entry else None)
+                or (os_entry.get("o25") if os_entry else None)
+            )
             has_live, src = False, "Manual / unavailable"
         ft_label = f" • FT {item['home_score']}-{item['away_score']}" if item.get("completed") and item.get("home_score") is not None and item.get("away_score") is not None else ""
         odds_label = f" • 1:{ms1:.2f} | X:{ms0:.2f} | 2:{ms2:.2f}" if has_live else " • odds unavailable"
@@ -950,10 +1365,11 @@ def summarize_sample(
     signal_threshold: float = 0.70,
     league_1x2: tuple[float, float, float] | None = None,
     target_odds: tuple[float, float, float] | None = None,
-    smooth_prior: float = 8.0,
+    smooth_prior: float = 0.0,
 ) -> dict:
     lg_r = league_1x2 if league_1x2 is not None else (0.44, 0.26, 0.30)
     mkt_p = fair_probs_1x2(*target_odds) if target_odds is not None else None
+    alpha = max(0.0, float(smooth_prior))
     n = len(matches)
     if n == 0:
         fb = fair_round_100(*lg_r)
@@ -961,6 +1377,7 @@ def summarize_sample(
             "n": 0, "o25_cnt": 0, "o25_pct": None, "o35_cnt": 0, "o35_pct": None,
             "o45_cnt": 0, "o45_pct": None, "btts_cnt": 0, "btts_pct": None,
             "avg_goals": None, "h_cnt": 0, "d_cnt": 0, "a_cnt": 0,
+            "h2h_rev_cnt": 0, "smooth_prior": alpha,
             "h_pct": None, "d_pct": None, "a_pct": None,
             "pred_1x2_probs": lg_r, "pred_1x2_pct": fb,
             "mkt_1x2_probs": mkt_p,
@@ -981,8 +1398,7 @@ def summarize_sample(
     h2h_rev_cnt = sum(1 for m in matches if m.get("_h2h_rev"))
     o25_rate = o25_cnt / n
 
-    # Dirichlet-smoothed 1X2 prediction (prevents 0% / 100% swings on small N, sums to 100%)
-    alpha = max(0.0, float(smooth_prior))
+    # Optional Dirichlet smoothing (alpha=0 uses pure raw matched sample, sums to 100%)
     denom = n + alpha
     p1 = (h_cnt + alpha * lg_r[0]) / denom
     px = (d_cnt + alpha * lg_r[1]) / denom
@@ -993,6 +1409,9 @@ def summarize_sample(
 
     ordered = sorted(zip(("Home Win (1)", "Draw (X)", "Away Win (2)"), pred_pct), key=lambda x: x[1], reverse=True)
     top_lbl, top_val = ordered[0]
+    tied_leaders = [lbl for lbl, val in ordered if val == top_val]
+    if len(tied_leaders) > 1:
+        top_lbl = "Tie: " + " / ".join(tied_leaders)
     gap = top_val - ordered[1][1]
     if top_val >= 58 and gap >= 12:
         conf_1x2 = "Strong lean"
@@ -1024,7 +1443,7 @@ def summarize_sample(
         "btts_cnt": btts_cnt, "btts_pct": round(btts_cnt / n * 100.0, 1),
         "avg_goals": round(tot_goals / n, 2),
         "h_cnt": h_cnt, "d_cnt": d_cnt, "a_cnt": a_cnt,
-        "h2h_rev_cnt": h2h_rev_cnt,
+        "h2h_rev_cnt": h2h_rev_cnt, "smooth_prior": alpha,
         "h_pct": round(h_cnt / n * 100.0, 1),
         "d_pct": round(d_cnt / n * 100.0, 1),
         "a_pct": round(a_cnt / n * 100.0, 1),
@@ -1163,8 +1582,10 @@ def export_styled_xlsx(df: pd.DataFrame, summary: dict, target: dict) -> bytes:
     ws.cell(row=sr, column=1, value=f"MATCH SUMMARY: {target['home']} - {target['away']}").font = Font(bold=True, size=11)
     if summary["n"] > 0:
         p1_i, px_i, p2_i = summary["pred_1x2_pct"]
+        a_val = summary.get("smooth_prior", 0.0)
+        mode_lbl = f"smoothed α={a_val:g}" if a_val > 0 else "raw sample α=0"
         lines = [
-            f"1X2 PREDICTION (smoothed, sums to 100%): 1: {p1_i}% | X: {px_i}% | 2: {p2_i}% ({summary['pick_1x2_label']} - {summary['pick_1x2_confidence']})",
+            f"1X2 PREDICTION ({mode_lbl}, sums to 100%): 1: {p1_i}% | X: {px_i}% | 2: {p2_i}% ({summary['pick_1x2_label']} - {summary['pick_1x2_confidence']})",
             f"Raw Filtered 1X2: 1={summary['h_cnt']}/{summary['n']} ({summary['h_pct']:.0f}%) | X={summary['d_cnt']}/{summary['n']} ({summary['d_pct']:.0f}%) | 2={summary['a_cnt']}/{summary['n']} ({summary['a_pct']:.0f}%)",
             f"OVER 2.5 GOALS: {summary['o25_cnt']}/{summary['n']} ({summary['o25_pct']:.0f}%)",
             f"OVER 3.5 GOALS: {summary['o35_cnt']}/{summary['n']} ({summary['o35_pct']:.0f}%)",
@@ -1257,8 +1678,10 @@ def export_pdf(df: pd.DataFrame, summary: dict, target: dict, filter_label: str)
 
     if summary["n"] > 0:
         p1_i, px_i, p2_i = summary["pred_1x2_pct"]
+        a_val = summary.get("smooth_prior", 0.0)
+        mode_lbl = f"smoothed α={a_val:g}" if a_val > 0 else "raw sample α=0"
         for line in (
-            f"<b>1X2 PREDICTION (smoothed):</b> 1: {p1_i}% | X: {px_i}% | 2: {p2_i}% &nbsp;({xml_escape(summary['pick_1x2_label'])} — {xml_escape(summary['pick_1x2_confidence'])})",
+            f"<b>1X2 PREDICTION ({mode_lbl}):</b> 1: {p1_i}% | X: {px_i}% | 2: {p2_i}% &nbsp;({xml_escape(summary['pick_1x2_label'])} — {xml_escape(summary['pick_1x2_confidence'])})",
             f"<b>RAW FILTERED 1X2:</b> 1: {summary['h_cnt']}/{summary['n']} ({summary['h_pct']:.0f}%) | X: {summary['d_cnt']}/{summary['n']} ({summary['d_pct']:.0f}%) | 2: {summary['a_cnt']}/{summary['n']} ({summary['a_pct']:.0f}%)",
             f"<b>OVER 2.5 GOALS:</b> {summary['o25_cnt']}/{summary['n']} ({summary['o25_pct']:.0f}%)",
             f"<b>OVER 3.5 GOALS:</b> {summary['o35_cnt']}/{summary['n']} ({summary['o35_pct']:.0f}%)",
@@ -1281,6 +1704,7 @@ def run_filter_backtest(
     signal_threshold: float,
     same_venue_h2h: bool = False,
     sort_h2h_by_date: bool = True,
+    smooth_prior: float = 0.0,
     eval_matches: int = 380,
     min_prior: int = 200,
 ) -> dict | None:
@@ -1330,8 +1754,13 @@ def run_filter_backtest(
                 over_signals.append(actual)
             elif rate <= (1.0 - signal_threshold):
                 under_signals.append(1 - actual)
-            # 1X2 smoothed prediction evaluation
-            sm = summarize_sample(matched, signal_threshold=signal_threshold, league_1x2=lg_1x2)
+            # 1X2 prediction evaluation (matches sidebar smoothing setting)
+            sm = summarize_sample(
+                matched,
+                signal_threshold=signal_threshold,
+                league_1x2=lg_1x2,
+                smooth_prior=smooth_prior,
+            )
             res_preds.append(sm["pred_1x2_probs"])
             res_actuals.append(m["result"])
 
@@ -1403,6 +1832,53 @@ with st.sidebar:
         help="In Head-to-Head Only mode, shows the latest meetings first instead of reordering by odds similarity.",
     )
     signal_thresh = st.slider("Primary signal threshold (%)", 60, 90, 70, 5) / 100.0
+    smooth_alpha = st.slider(
+        "1X2 smoothing strength (α)",
+        min_value=0,
+        max_value=16,
+        value=0,
+        step=1,
+        help="0 = pure raw matched sample (no league-prior pull toward Home). Higher values blend toward the league's historical 1X2 average.",
+    )
+
+    st.divider()
+    st.header("🔑 Live Odds APIs (Optional)")
+    try:
+        _secret_odds_key = str(st.secrets.get("ODDS_API_KEY", "") or "").strip()
+    except Exception:
+        _secret_odds_key = ""
+    if not _secret_odds_key:
+        _secret_odds_key = str(os.environ.get("ODDS_API_KEY", "") or "").strip()
+    if _secret_odds_key:
+        odds_api_key = _secret_odds_key
+        st.caption("The Odds API key loaded from secrets/env (20 major leagues, 6h cache).")
+    else:
+        odds_api_key = st.text_input(
+            "The Odds API Key",
+            type="password",
+            key="odds_api_key_input",
+            help="Free tier (500 credits/mo) at the-odds-api.com. Covers 20 major leagues with 1X2 + O/U 2.5 (6h cache).",
+        ).strip()
+
+    try:
+        _secret_af_key = str(st.secrets.get("API_FOOTBALL_KEY", "") or "").strip()
+    except Exception:
+        _secret_af_key = ""
+    if not _secret_af_key:
+        _secret_af_key = str(os.environ.get("API_FOOTBALL_KEY", "") or "").strip()
+    if _secret_af_key:
+        api_football_key = _secret_af_key
+        st.caption("API-Football key loaded from secrets/env (all 64 / lower leagues, 6h cache).")
+    else:
+        api_football_key = st.text_input(
+            "API-Football Key (lower leagues)",
+            type="password",
+            key="api_football_key_input",
+            help="Free tier (100 req/day) at api-sports.io. Covers all 64 leagues dynamically (~2 req/league/date, 6h cache).",
+        ).strip()
+
+    if not odds_api_key and not api_football_key:
+        st.caption("No API keys set — uses Oddstake / ESPN / SofaScore / Mackolik fallbacks.")
 
     st.divider()
     st.header("📂 Upload CSV / Excel")
@@ -1453,7 +1929,13 @@ with st.container(border=True):
         day_fixtures = []
         failed_seasons = []
     else:
-        day_fixtures = fetch_fixtures_for_league(selected_league, date_ymd, date_iso)
+        day_fixtures = fetch_fixtures_for_league(
+            selected_league,
+            date_ymd,
+            date_iso,
+            odds_api_key=odds_api_key,
+            api_football_key=api_football_key,
+        )
         all_rows, failed_seasons = fetch_league_history(selected_league, n_seasons=n_seasons)
         if failed_seasons:
             st.warning(f"Missing/empty seasons for {selected_league}: `{', '.join(failed_seasons)}`.")
@@ -1565,6 +2047,7 @@ summary = summarize_sample(
     signal_threshold=signal_thresh,
     league_1x2=lg_1x2,
     target_odds=target_odds_triple,
+    smooth_prior=float(smooth_alpha),
 )
 display_df = build_display_df(matched, target)
 
@@ -1591,7 +2074,8 @@ with st.container(border=True):
         m4.metric("BTTS (Both Score)", f"{summary['btts_cnt']}/{summary['n']} ({summary['btts_pct']:.0f}%)")
         m5.metric("Goal Average", f"{summary['avg_goals']:.2f}")
 
-        st.markdown("#### 1X2 Prediction (Smoothed, Sums to 100%)")
+        hdr_mode = f"Smoothed, α={smooth_alpha}" if smooth_alpha > 0 else "Raw Sample, α=0"
+        st.markdown(f"#### 1X2 Prediction ({hdr_mode}, Sums to 100%)")
         p1_i, px_i, p2_i = summary["pred_1x2_pct"]
         mkt_p = summary.get("mkt_1x2_probs")
         pcols = st.columns(3)
@@ -1611,10 +2095,17 @@ with st.container(border=True):
             col.metric(lbl, f"{pct_i}%", delta_txt)
             col.progress(pct_i / 100.0)
             col.caption(f"Raw sample: {raw_c}/{summary['n']} ({raw_pct:.0f}%)")
+        if smooth_alpha > 0:
+            prior_note = (
+                f"Smoothed with league prior "
+                f"(`{lg_1x2[0]*100:.1f}% / {lg_1x2[1]*100:.1f}% / {lg_1x2[2]*100:.1f}%`, α={smooth_alpha}) "
+                "to dampen 0%/100% swings on small samples."
+            )
+        else:
+            prior_note = "Raw filtered sample (α=0 — no league prior smoothing applied)."
         st.caption(
             f"1X2 Leader: **{summary['pick_1x2_label']} ({summary['pick_1x2_pct']}%)** · "
-            f"**{summary['pick_1x2_confidence']}** · Smoothed with league prior "
-            f"(`{lg_1x2[0]*100:.1f}% / {lg_1x2[1]*100:.1f}% / {lg_1x2[2]*100:.1f}%`, α=8) to avoid 0%/100% swings on small samples."
+            f"**{summary['pick_1x2_confidence']}** · {prior_note}"
         )
         if filter_mode == "Head-to-Head Only" and summary.get("h2h_rev_cnt", 0) > 0:
             st.caption(
@@ -1671,6 +2162,7 @@ with tab_bt:
                 signal_threshold=signal_thresh,
                 same_venue_h2h=same_venue_h2h,
                 sort_h2h_by_date=sort_h2h_by_date,
+                smooth_prior=float(smooth_alpha),
                 eval_matches=eval_n,
             )
         if not bt:
@@ -1693,7 +2185,8 @@ with tab_bt:
                 f"O2.5 Brier score — Filter: **`{bt['brier_filter']:.4f}`** vs League baseline: **`{bt['brier_baseline']:.4f}`** "
                 "(lower is better; small `N` like 5 is naturally noisier than `N=20–50`)."
             )
-            st.markdown("#### 1X2 Backtest (Smoothed Filtered Sample)")
+            bt_hdr = f"Smoothed α={smooth_alpha}" if smooth_alpha > 0 else "Raw Sample α=0"
+            st.markdown(f"#### 1X2 Backtest ({bt_hdr})")
             x1, x2, x3, x4 = st.columns(4)
             x1.metric("1X2 Accuracy", f"{bt['acc_1x2']:.1f}%")
             x2.metric("1X2 Brier", f"{bt['brier_1x2']:.4f}")
