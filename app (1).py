@@ -3391,8 +3391,11 @@ def classify_prediction_confidence(probabilities_pct: Sequence[float]) -> dict:
     winner_idx, top = ordered[0]
     second = ordered[1][1]
     gap = top - second
-    if top < 45.0 or gap < 7.0:
+    if gap < 5.0 or top < 40.0:
         level = "Highly competitive — no clear prediction"
+        color = "warning"
+    elif gap < 8.0 or top < 48.0:
+        level = "Competitive — slight edge only"
         color = "warning"
     elif top >= 60.0:
         level = "Strong favourite"
@@ -3862,6 +3865,45 @@ def diagnose_bias(records: Sequence[Tuple[Tuple[float, float, float], int]]) -> 
     }
 
 
+
+def diagnose_prediction_segments(
+    scored: Sequence[Tuple[Tuple[float, float, float], int, str]],
+) -> dict:
+    """Out-of-sample diagnostics for close matches and home-underdog fixtures."""
+    def summarize_subset(rows):
+        if not rows:
+            return {"matches": 0, "home_prob_pct": None, "home_actual_pct": None,
+                    "home_bias_pp": None, "log_loss": None, "brier": None}
+        pairs = [(p, y) for p, y, _ in rows]
+        mean_home = sum(p[0] for p, _ in pairs) / len(pairs)
+        actual_home = sum(y == 0 for _, y in pairs) / len(pairs)
+        return {
+            "matches": len(pairs),
+            "home_prob_pct": round(mean_home * 100.0, 2),
+            "home_actual_pct": round(actual_home * 100.0, 2),
+            "home_bias_pp": round((mean_home - actual_home) * 100.0, 2),
+            "log_loss": round(compute_log_loss(pairs), 4),
+            "brier": round(compute_brier(pairs), 4),
+        }
+
+    home_underdogs = [
+        item for item in scored
+        if item[0][0] < item[0][2]
+    ]
+    close_matches = [
+        item for item in scored
+        if sorted(item[0], reverse=True)[0] - sorted(item[0], reverse=True)[1] <= 0.05
+    ]
+    close_home_underdogs = [
+        item for item in close_matches if item[0][0] < item[0][2]
+    ]
+    return {
+        "home_underdog_segment": summarize_subset(home_underdogs),
+        "close_match_segment": summarize_subset(close_matches),
+        "close_home_underdog_segment": summarize_subset(close_home_underdogs),
+    }
+
+
 def summarize_predictions(
     scored: Sequence[Tuple[Tuple[float, float, float], int, str]],
     raw_scored: Optional[Sequence[Tuple[Tuple[float, float, float], int, str]]] = None,
@@ -4021,6 +4063,8 @@ def summarize_predictions(
         "draw_prediction_precision": outcome_rows[1]["Precision %"],
         "draw_prediction_recall": outcome_rows[1]["Recall %"],
     }
+
+    out["segment_diagnostics"] = diagnose_prediction_segments(scored)
 
     if raw_scored:
         raw_pairs = [(p, y) for p, y, _ in raw_scored]
@@ -5726,6 +5770,23 @@ with tab_diag:
                 m3.metric("Brier Score", f"{bt['brier']:.4f}", f"{bt['brier'] - bt['train_climatology']['brier']:+.4f} vs clim")
                 m4.metric("Log Loss", f"{bt['log_loss']:.4f}", f"{bt['log_loss'] - bt['train_climatology']['log_loss']:+.4f} vs clim")
                 m5.metric("RPS / ECE", f"{bt['rps']:.4f}", f"ECE {bt['ece']:.4f}")
+                seg = bt.get("segment_diagnostics", {})
+                if seg:
+                    st.markdown("#### Home-underdog and close-match diagnostics")
+                    st.caption(
+                        "These segments test whether the model systematically undervalues home teams "
+                        "when the away side has the higher predicted probability. They are diagnostics, "
+                        "not automatic probability boosts."
+                    )
+                    st.dataframe(
+                        [
+                            {"Segment": "All home underdogs", **seg.get("home_underdog_segment", {})},
+                            {"Segment": "Close matches (top-two gap ≤ 5 pp)", **seg.get("close_match_segment", {})},
+                            {"Segment": "Close home underdogs", **seg.get("close_home_underdog_segment", {})},
+                        ],
+                        use_container_width=True,
+                        hide_index=True,
+                    )
 
                 if bt.get("raw_metrics"):
                     rm = bt["raw_metrics"]
