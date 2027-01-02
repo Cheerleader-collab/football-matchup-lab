@@ -1413,8 +1413,10 @@ def summarize_sample(
     if len(tied_leaders) > 1:
         top_lbl = "Tie: " + " / ".join(tied_leaders)
     gap = top_val - ordered[1][1]
-    if top_val >= 58 and gap >= 12:
-        conf_1x2 = "Strong lean"
+    if n < 10:
+        conf_1x2 = f"Small sample (n={n}) — unreliable"
+    elif top_val >= 58 and gap >= 12:
+        conf_1x2 = "Strong lean" if n >= 20 else f"Moderate lean (limited n={n})"
     elif top_val >= 48 and gap >= 7:
         conf_1x2 = "Moderate lean"
     elif gap >= 5:
